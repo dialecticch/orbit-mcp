@@ -9,6 +9,10 @@ const APPROVAL = '[data-approve="wallet"]', PRESENT = '/api/console/present_batc
 const STANDS = 10_000;
 /** Presses that fail one after the other for a minute stop the test: at least five, and never more than 20 s between two. */
 const FAILING = 60_000, FAILURES = 5, APART = 20_000;
+/** The page's message when Orbit couldn't check the setup before asking for its approval. */
+export const UNCHECKED = 'Orbit couldn’t check your setup safely just now';
+/** Every button but that message's “Check again”: it asks for a few minutes' wait, so only the step that waits presses it. */
+const NOT_UNCHECKED = `xpath=//button[not(normalize-space()="Check again" and ancestor::*[*[@role="alert" and contains(., "${UNCHECKED}")]])]`;
 const time = () => new Date().toISOString().slice(11, 19);
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
 
@@ -50,11 +54,15 @@ export class Retry {
     return this.page.locator(`body:not(:has(${APPROVAL}))`).getByRole('button', { name, exact: typeof name === 'string', disabled: false }).first();
   }
 
-  /** While the test does something else: the page's retry is pressed first when it offers one, except when `unless` says no. */
+  /**
+   * While the test does something else: the page's retry is pressed first when it offers one, except when `unless` says no,
+   * and never the “Check again” of `UNCHECKED`.
+   */
   async whileActing(unless: () => Promise<boolean>) {
-    await this.page.addLocatorHandler(this.elsewhere(), async () => {
+    const offered = () => this.page.locator(`body:not(:has(${APPROVAL}))`).getByRole('button', { name: RETRY, disabled: false }).and(this.page.locator(NOT_UNCHECKED)).first();
+    await this.page.addLocatorHandler(offered(), async () => {
       if (this.pressing || await unless()) return;
-      await this.press(this.elsewhere());
+      await this.press(offered());
     }, { noWaitAfter: true, times: 200 });
   }
 

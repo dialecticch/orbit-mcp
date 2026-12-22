@@ -7,7 +7,7 @@ import type { RpcCall } from '../src/faults.js';
 import type { Owner } from '../src/owner.js';
 import { Finish, nothingSentTwice } from '../src/finish.js';
 import { Protect } from '../src/protect.js';
-import { Retry } from '../src/retry.js';
+import { Retry, UNCHECKED } from '../src/retry.js';
 
 test.use({ chains: ['base'] });
 
@@ -88,8 +88,6 @@ function composedIn(v: unknown, out: Record<string, unknown>[] = []): Record<str
 /** Orbit's words when a simulation did not start within its time. */
 const NOT_STARTED = /waiting for node to spawn|did not start within/;
 
-/** The page's message when Orbit couldn't check the setup before asking for its approval. */
-const UNCHECKED = 'Orbit couldn’t check your setup safely just now';
 /** It asks to check again in a few minutes: a person waits a minute first, and gives up after five tries. */
 const UNCHECKED_WAIT = 60_000, UNCHECKED_PRESSES = 5;
 
@@ -100,9 +98,15 @@ function checkAgain(page: Page) {
   return async () => {
     if (!await button.isVisible()) { since = 0; return; }
     since ||= Date.now();
-    if (Date.now() - since < UNCHECKED_WAIT || !await button.isEnabled()) return;
+    if (Date.now() - since < UNCHECKED_WAIT || !await button.isEnabled({ timeout: 1_000 }).catch(() => false)) return;
     if (presses >= UNCHECKED_PRESSES) throw new Error(`Orbit still couldn’t check the setup after ${presses} presses of “Check again”`);
-    await button.click({ timeout: 5_000 });
+    try { await button.click({ timeout: 5_000 }); } catch (e) {
+      // The message can go away by itself between the look and the press: the page went on, and nothing was pressed.
+      if (await button.isVisible()) throw e;
+      note('check again', `${new Date().toISOString().slice(11, 19)} not pressed: the message went away by itself`);
+      since = 0;
+      return;
+    }
     presses++;
     const said = `${new Date().toISOString().slice(11, 19)} press ${presses}, ${Math.round((Date.now() - since) / 1000)} s after “${UNCHECKED}” appeared`;
     console.log(`check again ${said}`);
