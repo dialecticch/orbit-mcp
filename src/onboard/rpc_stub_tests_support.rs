@@ -81,6 +81,10 @@ pub struct StubState {
     pub logs_refuse_for: usize,
     /// Answer every `eth_getLogs` with -32602 "invalid block range".
     pub logs_always_refuse: bool,
+    /// Refuse an `eth_getLogs` over more than this many blocks, as a provider's range limit does.
+    pub logs_max_range: Option<u64>,
+    /// Answer an `eth_getLogs` that ends past this block with -32000 ("not served").
+    pub logs_fail_past: Option<u64>,
     /// `eth_getLogs` requests received.
     pub logs_requests: usize,
     /// Every `eth_call` asked, as (to, calldata), in order (inside a Multicall3 batch too).
@@ -404,6 +408,23 @@ pub async fn serve(stub: Stub) -> String {
                             return Json(serde_json::json!({"jsonrpc":"2.0","id":id.clone(),
                                 "error":{"code":-32602,"message":"invalid block range"}}))
                             .into_response();
+                        }
+                        let block = |key: &str| {
+                            req["params"][0][key].as_str().and_then(|h| {
+                                u64::from_str_radix(h.trim_start_matches("0x"), 16).ok()
+                            })
+                        };
+                        if let (Some(from), Some(to)) = (block("fromBlock"), block("toBlock")) {
+                            if let Some(max) = st.logs_max_range.filter(|max| to - from + 1 > *max)
+                            {
+                                let m = format!("maximum block range is {max}");
+                                return Json(serde_json::json!({"jsonrpc":"2.0","id":id.clone(),
+                                    "error":{"code":-32602,"message":m}}))
+                                .into_response();
+                            }
+                            if st.logs_fail_past.is_some_and(|last| to > last) {
+                                return fail();
+                            }
                         }
                         ok(serde_json::json!([]))
                     }
