@@ -5,7 +5,8 @@ import { eventually, isOwner, moduleEnabled, moduleOf, safeOf } from '../src/cha
 import { setupDoneByOrbit } from '../src/onboard.js';
 import type { RpcCall } from '../src/faults.js';
 import type { Owner } from '../src/owner.js';
-import { Finish, nothingSentTwice } from '../src/finish.js';
+import { Again } from '../src/again.js';
+import { Finish, nothingSentTwice, oneSafe } from '../src/finish.js';
 import { Protect } from '../src/protect.js';
 import { Retry, UNCHECKED } from '../src/retry.js';
 
@@ -149,7 +150,7 @@ const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.metho
  * approval couldn't be sent, its own Try again, until the wallet is asked. (A locator handler doesn't fire while
  * a poll waits, so the presses are made here.)
  */
-async function approveThroughFaults(owner: Owner, page: Page, retry: Retry) {
+async function approveThroughFaults(owner: Owner, page: Page, retry: Retry, again: Again) {
   // After limits signed from “Approve with your wallet”, the setup approval (step 2 of 2) starts by itself once Orbit
   // has prepared it: nothing is pressed for it, only the page's “Try again” when offered, or the
   // approval's own button once the page had started it and it stands there again. Otherwise the owner presses.
@@ -163,6 +164,7 @@ async function approveThroughFaults(owner: Owner, page: Page, retry: Retry) {
     if (Date.now() > end) throw new Error(`${bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup'}; pressed: ${retry.said()}`);
     await retry.pressOffered('Try again');
     await unchecked();
+    await again.look();
     await page.waitForTimeout(3_000);
   }
 }
@@ -184,14 +186,18 @@ async function waitPressingRetries<T>(retry: Retry, what: string, f: () => T | n
 }
 
 /** The first setup up to the limits screen, the same steps a person takes. */
-async function upToLimits(owner: Owner, world: World, retry: Retry) {
+async function upToLimits(owner: Owner, world: World, retry: Retry, again: Again) {
   await owner.open();
   await owner.accessCode();
   await owner.connectWallet();
   await owner.continueWithWallet();
   await owner.createAgentWalletAndBackup();
   await owner.fundAgent();
-  const safe = await waitPressingRetries(retry, 'Orbit to record the new Safe', () => safeOf(world, 'base'), 600_000);
+  const safe = await waitPressingRetries(retry, 'Orbit to record the new Safe', async () => {
+    const made = safeOf(world, 'base');
+    if (!made) await again.look(true);
+    return made;
+  }, 600_000);
   expect(await isOwner(world, 'base', safe, OWNER)).toBe(true);
   await owner.choosePackages();
   await owner.limits('1000', 'Cautious');
@@ -232,7 +238,10 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   // The owner is asked to approve protection: that is pressed (or about to be), not “Check again” beside it.
   await retry.whileActing(() => protect.shown());
 
-  const safe = await upToLimits(owner, world, retry);
+  // The same for a step's own button when a cut connection brings it back.
+  const again = new Again(page);
+  owner.patient = true;
+  const safe = await upToLimits(owner, world, retry, again);
 
   // (a) The limits are signed once. Orbit's first check of the signature can't read the owners (every
   // eth_blockNumber dropped, its own second read too), says retryable, and the page sends the same signature again.
@@ -263,15 +272,18 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   steady();
   note('forced', `limits approvals ${seen.approvals.map(a => a.status).join(',')}; setup runs ${seen.runs}, composition lost its connection in ${seen.composeRetry}`);
 
-  await approveThroughFaults(owner, page, retry).finally(() => retry.report());
+  await approveThroughFaults(owner, page, retry, again).finally(() => { retry.report(); again.report(); });
   expect(limitSignatures(owner), 'the limits were never asked again').toBe(1);
   protect.watch();
   await waitPressingRetries(retry, 'Orbit to finish setup with protection on', async () => {
     protect.fail();
     await finish.pressIfShown();
+    if (!await protect.shown()) await again.look();
     return (await setupDoneByOrbit(world, 'base').catch(() => false)) || null;
   }, PATIENCE || 900_000, () => protect.shown()).finally(() => {
     retry.report();
+    again.report();
+    if (owner.pressedAgain.length) note('again', owner.pressedAgain.join(' | '));
     if (!finish.worked) note('finish', `pressed: ${finish.presses.join(' | ') || 'never'}`);
     if (protect.presses.length) note('protection', `pressed: ${protect.presses.join(' | ')}`);
   });
@@ -280,6 +292,8 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   note('finish', `${new Date().toISOString().slice(11, 19)} setup done with protection on`);
   expect(await moduleEnabled(world, 'base', safe)).toBe(true);
   await nothingSentTwice(world, 'base', start);
+  await oneSafe(world, 'base', start, safe);
+  expect(owner.wallet.sent.length, 'the owner paid for the setup once').toBe(1);
   await protect.check(start);
 
   note('faults', `${relay.injected.length} of ${relay.methods.length} requests refused or dropped`);
@@ -298,7 +312,7 @@ test('preparation that keeps losing its connection says so, and Try again works 
   test.setTimeout(30 * 60_000);
   const relay = world.forks.base!.relay;
   const seen = listen(page);
-  await upToLimits(owner, world, new Retry(page, NETWORK_WORDS));
+  await upToLimits(owner, world, new Retry(page, NETWORK_WORDS), new Again(page));
   relay.set({ rate429: 0, rateDrop: 1, match: compositionReads(world) });
   await owner.signSetupApproval();
   const words = page.getByText(NETWORK_WORDS);

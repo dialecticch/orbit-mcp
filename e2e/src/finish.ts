@@ -64,6 +64,18 @@ export class Finish {
   }
 }
 
+/** `ProxyCreation`, which the Safe's factory logs for every wallet it creates. */
+const CREATED = '0x4f51faf6c4561ff95f067657e43439f0f856d97c04d9ec9070a6199ad418e235';
+
+/** Exactly one Safe was created since block `from`, and it is `safe`. */
+export async function oneSafe(world: World, chain: Chain, from: number, safe: string): Promise<void> {
+  const logs = await world.rpc(chain, 'eth_getLogs', [{ fromBlock: `0x${(from + 1).toString(16)}`, toBlock: 'latest', topics: [CREATED] }]) as { topics: string[]; data: string }[];
+  // The new wallet is the event's first value: in the topics on newer factories, in the data on older ones.
+  const made = logs.map(l => `0x${(l.topics[1] ?? l.data.slice(0, 66)).slice(-40)}`.toLowerCase());
+  note('sent', `${made.length} Safe(s) created during the setup`);
+  expect(made, 'exactly one Safe was created, the one Orbit recorded').toEqual([safe.toLowerCase()]);
+}
+
 /** Every transaction with an effect since block `from` is there once: same sender, target, value and data never twice. */
 export async function nothingSentTwice(world: World, chain: Chain, from: number): Promise<void> {
   const seen = new Map<string, number>(), end = Number(BigInt(await world.rpc(chain, 'eth_blockNumber')));

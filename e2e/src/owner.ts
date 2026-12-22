@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, type Page } from '@playwright/test';
+import { expect, type Locator, type Page } from '@playwright/test';
 import { ACCESS_CODE, OWNER, type Chain, type World } from './world.js';
 import { WALLET_NAME, type TestWallet } from './wallet.js';
 import { NetworkFees } from './fees.js';
@@ -34,6 +34,35 @@ export class Owner {
    */
   signButton() {
     return this.button(/^(Approve with your wallet|Sign and approve)$/);
+  }
+
+  /** On a flaky connection: a button of a step that comes back after a failed save is pressed again. Off everywhere else. */
+  patient = false;
+  /** Those presses, with the step's own words. */
+  readonly pressedAgain: string[] = [];
+
+  /** Presses `button` and waits for `next`. Only when `patient`: pressed again once it stood there for ten seconds, three times at most. */
+  private async pressOn(button: Locator, next: Locator, what: string, timeout: number) {
+    await button.click();
+    if (!this.patient) return;
+    const end = Date.now() + timeout;
+    let since = 0, more = 0;
+    while (!(await next.isVisible())) {
+      if (Date.now() > end) throw new Error(`timed out waiting for what follows ${what}`);
+      if (!(await button.isVisible()) || !(await button.isEnabled({ timeout: 1_000 }).catch(() => false))) since = 0;
+      else if (!since) since = Date.now();
+      else if (Date.now() - since >= 10_000) {
+        if (more >= 3) throw new Error(`${what} was pressed again 3 times and is offered again`);
+        const words = (await button.evaluate(b => (b.closest('section') as HTMLElement | null)?.innerText ?? '', undefined, { timeout: 1_000 }).catch(() => '')).replace(/\s+/g, ' ').trim();
+        // The step can move on between the look and the press: then nothing was pressed.
+        if (await button.click({ timeout: 5_000 }).then(() => true, () => false)) {
+          this.pressedAgain.push(`${new Date().toISOString().slice(11, 19)} ${what}, ${++more} of at most 3 (${words.slice(-220)})`);
+          console.log(`pressed again ${this.pressedAgain.at(-1)}`);
+        } else if (await button.isVisible()) throw new Error(`${what} could not be pressed again`);
+        since = 0;
+      }
+      await this.page.waitForTimeout(500);
+    }
   }
 
   /** The owner's clicks on the page, by the words on what they pressed (buttons and links, trusted clicks only). */
@@ -144,15 +173,16 @@ export class Owner {
       const box = this.page.getByRole('checkbox', { name: new RegExp(name) });
       if (await box.isChecked()) await box.uncheck();
     }
-    await this.button('Continue').click();
-    await expect(this.page.getByText('What your agent can use')).toBeVisible({ timeout: 300_000 });
+    const allows = this.page.getByText('What your agent can use');
+    await this.pressOn(this.button('Continue'), allows, '“Continue” on the packages', 300_000);
+    await expect(allows).toBeVisible({ timeout: 300_000 });
     await expect(this.page.getByText('Gas Top Up').first()).toBeVisible();
   }
 
   async limits(dollars = '1000', care: 'Cautious' | 'Balanced' | 'Active' = 'Cautious') {
     await this.page.getByLabel('Amount in US dollars').fill(dollars);
     await this.page.getByRole('radio', { name: new RegExp(care) }).check();
-    await this.button('Continue to approve').click();
+    await this.pressOn(this.button('Continue to approve'), this.signButton().first(), '“Continue to approve”', 300_000);
   }
 
   /**
@@ -207,7 +237,9 @@ export class Owner {
    * says they'll add funds later, as a person who funds afterwards does. Then the page must say ready.
    */
   async readyOrFundLater(timeout: number): Promise<boolean> {
-    const later = this.button('I’ll add funds later');
+    // When the balance can't be read, the page offers “Continue” instead, which means the same.
+    const unread = this.page.locator('section[data-stop="funds-unread"]').getByRole('button', { name: 'Continue', exact: true });
+    const later = this.patient ? this.button('I’ll add funds later').or(unread) : this.button('I’ll add funds later');
     if (!(await this.readyHeading().or(later).first().waitFor({ timeout }).then(() => true, () => false))) return false;
     if (await later.isVisible()) await later.click();
     return this.readyHeading().waitFor({ timeout: 60_000 }).then(() => true, () => false);
