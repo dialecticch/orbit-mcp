@@ -34,6 +34,7 @@ test('adding Ethereum and HyperEVM to a Base setup', async ({ owner, world }) =>
       }
       const { ownerShown } = started;
       if (!ownerShown) faults.push(`${network}: the owners screen says the owner addresses come from the Base wallet, but shows none (the address field is empty)`);
+      const askedOnce = owner.fees!.shown || owner.fees!.together ? null : owner.fees!.watchAskedOnce();
       const finished = await owner.finishAddingNetwork(network).catch((e: Error) => e);
       if (finished instanceof Error) {
         if (!/asks for a connection Orbit already has/.test(finished.message)) throw finished;
@@ -57,6 +58,8 @@ test('adding Ethereum and HyperEVM to a Base setup', async ({ owner, world }) =>
         }
         return null;
       }, 900_000).catch((e: Error) => e);
+      await askedOnce?.();
+      await owner.fees!.compare().finally(() => { for (const n of owner.fees!.notes) note('fees', n); });
       if (pressed.length) test.info().annotations.push({ type: 'note', description: `${network}: pressed ${pressed.join(', ')}` });
       if (done instanceof Error) {
         const shown = (await owner.page.locator('body').innerText()).replace(/\s+/g, ' ').slice(0, 200);

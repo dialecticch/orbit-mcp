@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { expect, type Page } from '@playwright/test';
 import { ACCESS_CODE, OWNER, type Chain, type World } from './world.js';
 import { WALLET_NAME, type TestWallet } from './wallet.js';
+import { NetworkFees } from './fees.js';
 
 /**
  * The owner on the owner page: each method is one thing a person does, found
@@ -20,6 +21,8 @@ export class Owner {
 
   /** The owner took “Add <network>”: the agent's Base wallet pays the new network's gas under the approved fees. */
   private feesApproved = false;
+  /** Adding a network: the fees signed for and paid. */
+  fees: NetworkFees | null = null;
 
   constructor(readonly page: Page, readonly world: World, readonly wallet: TestWallet) {}
 
@@ -243,6 +246,7 @@ export class Owner {
    */
   async startAddingNetwork(network: 'Ethereum' | 'HyperEVM'): Promise<{ ownerShown: boolean }> {
     this.feesApproved = false;
+    const paid = this.fees = new NetworkFees(this.page, this.world, this.wallet, network);
     const other = this.button('Send them from another wallet');
     const cont = this.button('Continue');
     const owners = this.page.getByText('Which address will own your Orbit wallet?');
@@ -273,15 +277,22 @@ export class Owner {
     if (await cont.isVisible()) await cont.click();
     else if (await add.isVisible()) {
       // Add approves the fees shown; where Orbit offers it, the plan and the limits go in one signature first.
+      await paid.mark();
       await add.click();
       this.feesApproved = true;
       const sign = this.signButton();
-      await expect(other.or(owners).or(sign).first()).toBeVisible({ timeout: 180_000 });
-      if (await sign.isVisible()) await this.signSetupApproval();
+      await expect(other.or(owners).or(sign).or(paid.dialog()).first()).toBeVisible({ timeout: 180_000 });
+      // Approving the plan on its own asks the wallet once, for exactly these fees.
+      if (await paid.dialog().isVisible()) {
+        await paid.sign();
+        await expect(other.or(owners).or(paid.dialog()).first()).toBeVisible({ timeout: 180_000 });
+        if (await paid.dialog().isVisible()) await paid.sign();
+      } else if (await sign.isVisible()) { paid.together = true; await this.signSetupApproval(); }
     }
     await expect(other.or(owners).first()).toBeVisible({ timeout: 180_000 });
     if (await other.isVisible()) await other.click();
     await expect(owners).toBeVisible({ timeout: 120_000 });
+    paid.chosen();
     const field = this.page.getByLabel('Your wallet address');
     const typed = (await field.count()) ? await field.first().inputValue() : '';
     const ownerShown = typed.toLowerCase() === OWNER.toLowerCase() || await this.page.getByText(OWNER, { exact: false }).first().isVisible();
@@ -310,7 +321,11 @@ export class Owner {
     const field = this.page.getByLabel('Your wallet address');
     if ((await field.count()) && !(await field.first().inputValue())) await field.first().fill(OWNER);
     await this.button('Continue').click();
-    if (this.feesApproved) await this.gasArrives(network === 'Ethereum' ? 'mainnet' : 'hyperevm');
+    if (this.feesApproved) {
+      // Orbit's own transfer first, so it is really made and counted; the arrival is the harness's either way.
+      if (this.fees?.shown) this.fees.notes.push(`${network}: the agent's gas ${await this.fees.gasLeftBase(180_000) ? 'left its Base wallet' : 'did not leave its Base wallet within 3 minutes'}`);
+      await this.gasArrives(network === 'Ethereum' ? 'mainnet' : 'hyperevm');
+    }
     // The steps that follow depend on the network and on where the gas comes from: the owner's wallet
     // (“Fund your agent.”, send) or the agent's Base wallet under the approved fees (no send). Each is done
     // once, as the page shows it.
