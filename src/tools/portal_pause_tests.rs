@@ -300,3 +300,91 @@ fn pairing_a_browser_starts_the_loop() {
         "{paired}"
     );
 }
+
+/// After a move Orbit made, the paired browsers are owed one snapshot without the old Hyperliquid
+/// reading, then one with a reading from after the move. No Hyperliquid read before it settled,
+/// none once told, and none for an old move.
+#[test]
+fn a_move_owes_the_paired_browsers_a_snapshot_and_then_one_read() {
+    use crate::tools::portal_link::{MoveDue, move_due};
+    let m = 1_000;
+    let old = Some(900);
+    assert_eq!(move_due(m, old, None, m + 5), MoveDue::Saved);
+    assert_eq!(move_due(m, old, Some((m, false)), m + 30), MoveDue::No);
+    assert_eq!(move_due(m, old, Some((m, false)), m + 70), MoveDue::Read);
+    assert_eq!(move_due(m, None, Some((m, false)), m + 300), MoveDue::Read);
+    // Someone else's read already shows it.
+    assert_eq!(
+        move_due(m, Some(m + 65), Some((m, false)), m + 70),
+        MoveDue::Saved
+    );
+    assert_eq!(
+        move_due(m, Some(m + 65), Some((m, true)), m + 130),
+        MoveDue::No
+    );
+    // A second move starts again; an old one is left to the ordinary refresh.
+    assert_eq!(
+        move_due(m + 200, old, Some((m, true)), m + 205),
+        MoveDue::Saved
+    );
+    assert_eq!(move_due(m, old, None, m + 3_600), MoveDue::No);
+}
+
+/// Hyperliquid read cut off, then refusing: the paired page's total is never complete, the earlier
+/// reading keeps its own time, and one from before Orbit's own move is not added.
+#[tokio::test]
+async fn hyperliquid_not_answering_never_makes_a_complete_total() {
+    use crate::portal::snapshot::{HoldingKind, Priced};
+    use crate::reads::hypercore_holdings::{HlItem, HlReading, HlRow, note_move, put_reading};
+    let dir = tempfile::tempdir().unwrap();
+    let safe = alloy::primitives::Address::repeat_byte(0xd7);
+    let toml = format!(
+        "[mcp]\nposition_index_db = {:?}\naudit_log = {:?}\n\
+         [rpc_urls]\nhyperevm = \"http://127.0.0.1:9\"\n\
+         [safes.trading]\nchain = \"hyperevm\"\nsafe = \"{safe:#x}\"\nmodule = \"{:#x}\"\n\
+         rootfile = \"local:{}/tests/fixtures/base_rootfile.toml\"\n",
+        dir.path().join("t.db"),
+        dir.path().join("audit.jsonl"),
+        alloy::primitives::Address::repeat_byte(0xd8),
+        env!("CARGO_MANIFEST_DIR"),
+    );
+    let mut settings: crate::settings::Settings = toml::from_str(&toml).unwrap();
+    settings.state_dir = Some(dir.path().to_path_buf());
+    settings.owner.token_file = dir.path().join("owner-token");
+    settings.config_path = Some(dir.path().join("config.toml"));
+    let svc = Service::new(settings).await.unwrap();
+    let now = unix_now() as i64;
+    let earlier = HlReading {
+        rows: vec![HlRow {
+            account: format!("{safe:#x}"),
+            item: HlItem::Equity { dex: 0 },
+            name: "Perp account".into(),
+            asset: String::new(),
+            units: None,
+            value: Some(crate::portfolio::Signed::parse_humanized("1000", 18).unwrap()),
+            last_known: false,
+            counted: true,
+            at_unix: now - 1_200,
+        }],
+        ..Default::default()
+    };
+    put_reading(safe, earlier.clone());
+    let owned = ["trading".to_string()];
+    let shown = || crate::owner::portal_holdings::gather(&svc, &owned, now);
+    let money = |h: &crate::portal::snapshot::Holdings| {
+        let hl = h.rows.iter().filter(|r| r.kind == HoldingKind::HlEquity);
+        hl.map(|r| (r.priced, r.as_of)).collect::<Vec<_>>()
+    };
+
+    // Cut off at once: the earlier reading stays, and says so.
+    svc.portal_read_money(std::time::Duration::ZERO).await;
+    let h = shown().await;
+    assert!(!h.complete);
+    assert_eq!(money(&h), [(Priced::LastKnown, now - 1_200)]);
+
+    // Orbit moved money since: that reading isn't added.
+    note_move(&svc.pipeline().indexer, safe, now - 600);
+    let h = shown().await;
+    assert!(!h.complete && money(&h).is_empty());
+    assert!(h.not_read.iter().any(|n| n.what == "hyperliquid"));
+}

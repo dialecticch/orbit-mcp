@@ -44,6 +44,56 @@ pub struct HlReading {
     pub partial: bool,
 }
 
+/// How long Hyperliquid and HyperEVM get to both show a move between them: only a reading made
+/// this long after it counts as after it.
+#[cfg(feature = "write")]
+pub(crate) const MOVE_SETTLE_S: i64 = 60;
+
+#[cfg(feature = "write")]
+impl HlReading {
+    /// When the oldest part was read; `None` when nothing was.
+    pub(crate) fn read_at(&self) -> Option<i64> {
+        self.rows.iter().map(|r| r.at_unix).min()
+    }
+
+    /// Whether it shows anything of value, or something it couldn't value.
+    pub(crate) fn holds(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|r| r.value.is_none_or(|v| !v.is_zero()))
+    }
+}
+
+#[cfg(feature = "write")]
+fn moved_key(safe: Address) -> String {
+    format!("hyperliquid_moved_at:{safe:#x}")
+}
+
+/// Record that Orbit moved money between `safe`'s Hyperliquid account and HyperEVM. Kept in the
+/// store, so every Orbit process that shows the two together knows. Best effort.
+#[cfg(feature = "write")]
+pub(crate) fn note_move(store: &Mutex<crate::indexer::IndexerStore>, safe: Address, at: i64) {
+    let store = store.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = store.set_flag(&moved_key(safe), &at.to_string()) {
+        tracing::warn!(error = %e, "Hyperliquid move not noted");
+    }
+}
+
+/// When Orbit last moved money between the two, if it did.
+#[cfg(feature = "write")]
+pub(crate) fn last_move(store: &Mutex<crate::indexer::IndexerStore>, safe: Address) -> Option<i64> {
+    let store = store.lock().unwrap_or_else(|p| p.into_inner());
+    store.get_flag(&moved_key(safe)).ok()??.parse().ok()
+}
+
+#[cfg(all(test, feature = "write"))]
+pub(crate) fn put_reading(safe: Address, reading: HlReading) {
+    readings()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(safe, reading);
+}
+
 fn readings() -> &'static Mutex<BTreeMap<Address, HlReading>> {
     static LAST: OnceLock<Mutex<BTreeMap<Address, HlReading>>> = OnceLock::new();
     LAST.get_or_init(|| Mutex::new(BTreeMap::new()))

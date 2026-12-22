@@ -192,6 +192,7 @@ impl Service {
                 service.portal_take_pauses().await;
                 service.portal_watch_flag();
                 service.portal_confirm_onchain().await;
+                service.portal_watch_moves();
             }
         });
     }

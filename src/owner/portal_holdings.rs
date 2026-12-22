@@ -2,6 +2,10 @@
 //! (web/src/console/portfolioModel.ts and coreRows.ts) from the readings Orbit already has. Nothing
 //! here reads a chain or Hyperliquid: each wallet's saved reading, and the last Hyperliquid reading
 //! this Orbit made. What has no reading is named in `not_read`.
+//!
+//! The two are read at different times, so money moved between them could count twice or not at
+//! all. A reading too old for the other is shown as last known, with its own time; one from before
+//! a move Orbit made is left out and named in `not_read`.
 
 use std::collections::BTreeSet;
 
@@ -13,8 +17,11 @@ use crate::portfolio::{
     VALUATION_ACCOUNTING, VALUATION_RECEIPT_TOKEN, VALUATION_UNPRICED,
     display_price::IndicativeValue,
 };
-use crate::reads::hypercore_holdings::{HlItem, HlReading, last_reading};
+use crate::reads::hypercore_holdings::{HlItem, HlReading, MOVE_SETTLE_S, last_move, last_reading};
 use crate::tools::Service;
+
+/// Hyperliquid and wallet readings further apart than this are not one picture of the money.
+pub(crate) const TOGETHER_S: i64 = 300;
 
 /// One configured wallet with its saved reading, `None` when there is none.
 pub(crate) struct WalletReading {
@@ -25,6 +32,8 @@ pub(crate) struct WalletReading {
     pub doc: Option<PortfolioDoc>,
     /// The last Hyperliquid reading; asked for on HyperEVM only.
     pub hyperliquid: Option<HlReading>,
+    /// When Orbit last moved money between Hyperliquid and this wallet.
+    pub moved: Option<i64>,
 }
 
 pub(crate) async fn gather(service: &Service, owned: &[String], now: i64) -> Holdings {
@@ -41,14 +50,16 @@ pub(crate) async fn gather(service: &Service, owned: &[String], now: i64) -> Hol
             continue;
         }
         let doc = service.saved_portfolio(name).await;
+        let on_hyperevm = chain == Some(crate::portal::HYPEREVM_CHAIN_ID);
         wallets.push(WalletReading {
             name: name.clone(),
             chain,
             safe: cfg.safe,
             owned: owned.contains(name),
             doc,
-            hyperliquid: (chain == Some(crate::portal::HYPEREVM_CHAIN_ID))
-                .then(|| last_reading(cfg.safe))
+            hyperliquid: on_hyperevm.then(|| last_reading(cfg.safe)).flatten(),
+            moved: on_hyperevm
+                .then(|| last_move(&service.pipeline().indexer, cfg.safe))
                 .flatten(),
         });
     }
@@ -138,6 +149,53 @@ fn transit_counts(wallets: &[WalletReading], doc: &PortfolioDoc, op_id: &str, de
             .all(|w| w.doc.is_some() && w.chain.is_some_and(|c| c != dest))
 }
 
+fn read_at(doc: &PortfolioDoc, now: i64) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(&doc.as_of)
+        .map_or(now.saturating_sub(doc.data_age_seconds), |t| t.timestamp())
+}
+
+/// How one wallet's reading and its Hyperliquid reading go together.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Apart {
+    /// Left out: from before a move the other may already show.
+    wallet_out: bool,
+    hyperliquid_out: bool,
+    /// Counted as last known: too old to add as current.
+    wallet_old: bool,
+    hyperliquid_old: bool,
+}
+
+fn apart(w: &WalletReading, now: i64) -> Apart {
+    let Some((hl, hl_at)) = w
+        .hyperliquid
+        .as_ref()
+        .and_then(|hl| Some((hl, hl.read_at()?)))
+    else {
+        return Apart::default();
+    };
+    let doc_at = w.doc.as_ref().map(|d| read_at(d, now));
+    let before_move = |at: i64| {
+        w.moved
+            .is_some_and(|m| at < m.saturating_add(MOVE_SETTLE_S))
+    };
+    // The page adds its own current stablecoin balances, so a Hyperliquid reading from before the
+    // move is left out even when Orbit's wallet reading is as old.
+    let hyperliquid_out = before_move(hl_at);
+    let wallet_out = !hyperliquid_out && doc_at.is_some_and(before_move);
+    // An account that holds nothing has nothing to count twice.
+    let hyperliquid_old = !hyperliquid_out && hl.holds() && now.saturating_sub(hl_at) > TOGETHER_S;
+    let wallet_old = !hyperliquid_out
+        && !wallet_out
+        && hl.holds()
+        && doc_at.is_some_and(|at| hl_at.saturating_sub(at) > TOGETHER_S);
+    Apart {
+        wallet_out,
+        hyperliquid_out,
+        wallet_old,
+        hyperliquid_old,
+    }
+}
+
 pub(crate) fn holdings(wallets: &[WalletReading], now: i64) -> Holdings {
     let mut out = Holdings {
         v: 1,
@@ -159,9 +217,19 @@ pub(crate) fn holdings(wallets: &[WalletReading], now: i64) -> Holdings {
             account,
             what,
         };
-        match &w.doc {
+        let apart = apart(w, now);
+        out.complete &= !apart.wallet_old && !apart.hyperliquid_old;
+        match w.doc.as_ref().filter(|_| !apart.wallet_out) {
             Some(doc) => {
+                let start = out.rows.len();
                 wallet_rows(wallets, w, doc, chain, &safe, now, &mut out);
+                if apart.wallet_old {
+                    for r in &mut out.rows[start..] {
+                        if r.priced == Priced::Now {
+                            r.priced = Priced::LastKnown;
+                        }
+                    }
+                }
                 if doc.warnings.iter().any(|w| w == TRANSFERS_UNREADABLE) {
                     out.not_read.push(missing("transfers", None));
                 }
@@ -171,7 +239,7 @@ pub(crate) fn holdings(wallets: &[WalletReading], now: i64) -> Holdings {
         if chain != crate::portal::HYPEREVM_CHAIN_ID {
             continue;
         }
-        let Some(hl) = &w.hyperliquid else {
+        let Some(hl) = w.hyperliquid.as_ref().filter(|_| !apart.hyperliquid_out) else {
             out.not_read.push(missing("hyperliquid", None));
             continue;
         };
@@ -200,7 +268,7 @@ pub(crate) fn holdings(wallets: &[WalletReading], now: i64) -> Holdings {
                 protocol: None,
                 group: None,
                 value_usd: r.value.map(|v| v.humanize(18)),
-                priced: match (r.value, r.last_known) {
+                priced: match (r.value, r.last_known || apart.hyperliquid_old) {
                     (None, _) => Priced::No,
                     (Some(_), true) => Priced::LastKnown,
                     (Some(_), false) => Priced::Now,
@@ -228,8 +296,7 @@ fn wallet_rows(
     out: &mut Holdings,
 ) {
     let start = out.rows.len();
-    let as_of = chrono::DateTime::parse_from_rfc3339(&doc.as_of)
-        .map_or(now.saturating_sub(doc.data_age_seconds), |t| t.timestamp());
+    let as_of = read_at(doc, now);
     // Values add up only in US dollars.
     let dollars = doc.nav.currency == ORACLE_REFERENCE_CURRENCY && doc.nav.decimals == Some(18);
     if !dollars || doc.nav.amount.parse::<f64>().is_err() {

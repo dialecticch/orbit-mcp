@@ -5496,6 +5496,21 @@ async fn confirm_on_core(
     result: &mut ExecutionResult,
 ) -> Option<&'static str> {
     let mut core_headline: Option<&'static str> = None;
+    // Noted before Hyperliquid is asked, and also while the outcome is open: a balance read before
+    // this move is never added to one read after it.
+    if !matches!(target, ExecTarget::Dev)
+        && !matches!(result.status.as_str(), "reverted" | "dropped")
+        && transfer_plan.map_or_else(
+            || core_transfer::is_perp_deposit(ctx, machine, call),
+            |p| matches!(p.kind, core_transfer::TransferKind::WithdrawToEvm { .. }),
+        )
+    {
+        crate::reads::hypercore_holdings::note_move(
+            &ctx.indexer,
+            cfg.safe,
+            chrono::Utc::now().timestamp(),
+        );
+    }
     if result.status == "success" {
         if let Some(plan) = transfer_plan {
             let sent = core_transfer::sent_block(plan);
@@ -14569,6 +14584,16 @@ mod protection_review_tests {
             .await;
             assert_eq!(headline, None, "{status}");
             assert!(r.core_transfer.is_none(), "{status}");
+        }
+        // Orbit notes when it moved money between the two: not for a practice run or a send that
+        // failed, and already while the outcome is open.
+        let noted = || crate::reads::hypercore_holdings::last_move(&ctx.indexer, cfg.safe);
+        assert_eq!(noted(), None);
+        for (status, moved) in [("reverted", false), ("dropped", false), ("pending", true)] {
+            let mut r = sent(status);
+            let live = ExecTarget::Mainnet;
+            confirm_on_core(&ctx, "demo", cfg, &call, live, Some(&plan), &mut r).await;
+            assert_eq!(noted().is_some(), moved, "{status}");
         }
     }
 

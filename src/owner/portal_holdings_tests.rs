@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use super::*;
 use crate::reads::hypercore_holdings::reading;
 
-const NOW: i64 = 1_797_885_600;
+/// When the wallets and Hyperliquid were read, and a minute later.
+const READ: i64 = 1_797_883_200;
+const NOW: i64 = READ + 60;
 const FIXTURE: &str = "src/owner/web/src/console/fixtures/portalHoldings.json";
 
 fn addr(b: u8) -> Address {
@@ -47,6 +49,7 @@ fn wallet(name: &str, chain: u64, b: u8, doc: Option<Value>) -> WalletReading {
         owned: true,
         doc: doc.map(|d| serde_json::from_value(d).unwrap()),
         hyperliquid: None,
+        moved: None,
     }
 }
 
@@ -73,6 +76,13 @@ fn base(nav: &str, extra: Option<Value>, moving: Value) -> Value {
         ]),
         moving,
     )
+}
+
+/// `core`'s reading, made at `at`.
+fn read_then(core: &crate::reads::hypercore::ManagedCore, at: i64) -> HlReading {
+    let mut r = reading(core, 2_000);
+    r.rows.iter_mut().for_each(|r| r.at_unix = at);
+    r
 }
 
 /// (the portfolio answer, the rows made from the same readings)
@@ -113,7 +123,7 @@ fn case(base_doc: Value, borrowed_and_unread_venue: bool) -> (Value, Holdings) {
         }];
     }
     let mut trading = wallet("trading", 999, 2, Some(hyper.clone()));
-    trading.hyperliquid = Some(reading(&core, 2_000));
+    trading.hyperliquid = Some(read_then(&core, READ));
     let rows = holdings(
         &[wallet("main", 8453, 1, Some(base_doc.clone())), trading],
         NOW,
@@ -296,4 +306,92 @@ fn the_shared_fixture_is_current() {
     }
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(FIXTURE).unwrap()).unwrap();
     assert_eq!(saved, now, "run it with ORBIT_WRITE_FIXTURES=1");
+}
+
+fn hl_core(empty: bool) -> crate::reads::hypercore::ManagedCore {
+    let mut core =
+        crate::reads::hypercore::hypercore_nav_determinism_tests::read("5.824019", "1.58772909715");
+    core.issues.clear();
+    if empty {
+        core.accounts[0].spot.rows.clear();
+        core.accounts[0].native_perps.reported_equity_usd = None;
+    }
+    core
+}
+
+/// The HyperEVM wallet read at `wallet_at`, its Hyperliquid account at `hl_at`, shown at `now`.
+fn at_times(empty: bool, wallet_at: i64, hl_at: i64, moved: Option<i64>, now: i64) -> Holdings {
+    let whype = json!([token("WHYPE", 0x21, "1", Some("40"))]);
+    let mut d = doc("trading", "hyperevm", "40", whype, json!([]), json!([]));
+    let at = chrono::DateTime::from_timestamp(wallet_at, 0).unwrap();
+    d["as_of"] = json!(at.to_rfc3339());
+    let mut w = wallet("trading", 999, 2, Some(d));
+    w.hyperliquid = Some(read_then(&hl_core(empty), hl_at));
+    w.moved = moved;
+    holdings(&[w], now)
+}
+
+fn on_hl(h: &Holdings) -> usize {
+    let hl = [HoldingKind::HlSpot, HoldingKind::HlEquity];
+    h.rows.iter().filter(|r| hl.contains(&r.kind)).count()
+}
+
+fn unread(h: &Holdings) -> Vec<&str> {
+    h.not_read.iter().map(|n| n.what).collect()
+}
+
+/// A withdrawal or a deposit Orbit made: a Hyperliquid reading from before it is never added, right
+/// after it or later; one from after it is.
+#[test]
+fn a_reading_from_before_orbits_own_move_is_never_added() {
+    let moved = READ + 10;
+    for empty in [false, true] {
+        for later in [moved + 5, moved + 300, moved + 3_000] {
+            let h = at_times(empty, later, READ, Some(moved), later);
+            assert_eq!((on_hl(&h), unread(&h)), (0, vec!["hyperliquid"]), "{later}");
+            assert!(!h.complete);
+            assert_eq!(h.rows.len(), 1, "the wallet stays");
+        }
+    }
+    // Read during the move: Hyperliquid may not show it yet.
+    let h = at_times(false, moved + 20, moved + 20, Some(moved), moved + 20);
+    assert_eq!(unread(&h), ["hyperliquid"]);
+    // The other way round: Hyperliquid read after the move, the wallet before it.
+    let h = at_times(false, READ, moved + 70, Some(moved), moved + 80);
+    assert_eq!(unread(&h), ["wallet"]);
+    assert!(!h.complete && on_hl(&h) == h.rows.len() && on_hl(&h) > 0);
+    // Both read after it.
+    let h = at_times(false, moved + 70, moved + 70, Some(moved), moved + 80);
+    assert!(h.complete && h.not_read.is_empty() && on_hl(&h) > 0);
+}
+
+/// Without a move of Orbit's own, an older reading still counts, as last known with its time.
+#[test]
+fn readings_of_different_age_never_make_a_complete_total() {
+    let h = at_times(false, READ + 3_000, READ, None, READ + 3_010);
+    assert!(!h.complete && h.not_read.is_empty() && on_hl(&h) > 0);
+    for r in h.rows.iter().filter(|r| r.value_usd.is_some()) {
+        let want = if r.kind == HoldingKind::Token {
+            (Priced::Now, READ + 3_000)
+        } else {
+            (Priced::LastKnown, READ)
+        };
+        assert_eq!((r.priced, r.as_of), want, "{}", r.name);
+    }
+    // Both old: the page's own balances are current, Hyperliquid's are not.
+    assert!(!at_times(false, READ, READ, None, READ + 3_000).complete);
+    // A wallet older than Hyperliquid.
+    let h = at_times(false, READ, READ + 3_000, None, READ + 3_010);
+    assert!(!h.complete);
+    assert_eq!(find(&h, "WHYPE").priced, Priced::LastKnown);
+    assert!(at_times(false, READ + 20, READ, None, READ + TOGETHER_S).complete);
+}
+
+/// Nobody trading on Hyperliquid sees a change, whatever the age of the empty reading.
+#[test]
+fn an_empty_hyperliquid_account_never_makes_the_total_partial() {
+    let h = at_times(true, READ, READ - 3_000, None, NOW);
+    assert!(h.complete, "{h:?}");
+    assert!(h.rows.iter().all(|r| r.priced == Priced::Now));
+    assert!(at_times(true, READ - 3_000, READ, None, NOW).complete);
 }
