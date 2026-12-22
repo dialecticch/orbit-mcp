@@ -1784,7 +1784,8 @@ mod beta {
             "perpDexs": [null],
             "spotMeta": {"universe": [], "tokens": [{"name": "USDC", "index": 0, "szDecimals": 8,
                 "weiDecimals": 8, "tokenId": "0x6d1e7cde53ba9467b783cb7c530ce054",
-                "isCanonical": true, "evmContract": null, "fullName": null}]},
+                "isCanonical": true, "evmContract": {"address": "0x6b9e773128f453f5c2c60935ee2de2cbc5390a24",
+                "evm_extra_wei_decimals": -2}, "fullName": null}]},
             "allMids": {"BTC": "95000.0", "ETH": "3500.0", "HYPE": "40.0"},
         }))
         .await;
