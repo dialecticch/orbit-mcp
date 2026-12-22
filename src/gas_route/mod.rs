@@ -1346,7 +1346,7 @@ impl From<&str> for PlanError {
 
 /// Would a route for the agent's own wallet be planned right now, with the same
 /// simulation, fee and reserve checks as [`prepare`], at a price that may be a
-/// minute old ([`relay_pace::price_to_show`])? The add-network
+/// minute old ([`relay_pace::price_to_offer`])? The add-network
 /// stop offers the route only then. Writes and sends nothing.
 pub async fn route_would_fit(
     ctx: &PipelineCtx,
@@ -1561,9 +1561,34 @@ async fn plan_route_priced(
         amount_out,
     };
     let quoted = if only_shown {
-        relay_pace::price_to_show(&routes.api_base, &contracts, &request)
+        let price = usable_price(
+            source
+                .get_gas_price()
+                .await
+                .map_err(|_| PlanError::Transient("Source gas price unavailable".into()))?,
+        )?;
+        // With nothing above the agent's own reserve the answer is no at any price: Relay, which
+        // answers few requests a minute, isn't asked.
+        let spare = source
+            .get_balance(payer)
             .await
-            .map_err(relay_refusal)?
+            .map_err(|_| PlanError::Transient("Source balance unavailable".into()))?
+            .saturating_sub(gas_floor_wei(GasRole::Operator, price));
+        if spare.is_zero() {
+            return Err(PlanError::Reserve(
+                "The agent's wallet has no gas to spare on the source network.".into(),
+            ));
+        }
+        // Less one action's gas at the plan's ceiling, for the deposit itself.
+        let fee = U256::from(crate::setup::ACTION_GAS_UNITS).saturating_mul(U256::from(price * 2));
+        relay_pace::price_to_offer(
+            &routes.api_base,
+            &contracts,
+            &request,
+            spare.saturating_sub(fee),
+        )
+        .await
+        .map_err(relay_refusal)?
     } else {
         relay::verify_quote(
             &relay::quote(&routes.api_base, &request)
@@ -2446,7 +2471,7 @@ pub(crate) mod tests {
 
     pub(crate) const DEPOSIT: Address = Address::repeat_byte(0x11);
     const HYPER_DEPOSIT: Address = Address::repeat_byte(0x12);
-    const BASE_PRICE: u128 = 1_000_000_000;
+    pub(crate) const BASE_PRICE: u128 = 1_000_000_000;
     pub(crate) const HYPER_PRICE: u128 = 100_000_000;
 
     #[derive(Default)]

@@ -154,6 +154,11 @@ pub(crate) async fn setup(limit: bool) -> (Fixture, Shared) {
     (f, relay)
 }
 
+/// What Relay asks for a transfer from now on.
+fn set_value(relay: &Shared, value: U256) {
+    relay.lock().unwrap().value = value;
+}
+
 /// Forget the pause and the prices of this stand-in.
 fn forget(f: &Fixture) {
     held(&PAUSED_UNTIL).remove(&f.routes.api_base);
@@ -162,9 +167,49 @@ fn forget(f: &Fixture) {
 
 /// The offer to move gas to `to`, as every status read there works it out.
 async fn offer(f: &Fixture, to: &str) -> Value {
+    offer_for(f, to, 10u128.pow(16)).await
+}
+
+async fn offer_for(f: &Fixture, to: &str, need: u128) -> Value {
     let route = GasRoute::Catalog(f.routes.clone());
-    let need = Some(U256::from(10u128.pow(16)));
+    let need = Some(U256::from(need));
     route_offer(&f.ctx, &route, to, f.ctx.operator.unwrap(), None, need).await
+}
+
+/// What two later networks' setups needed in a real first setup, in wei: the figure counts it at
+/// twice today's gas price, the offer at today's.
+const FIGURE_NEEDS: [(&str, u128); 2] = [
+    ("hyperevm", 14_508_807_345_015_850),
+    ("mainnet", 15_569_298_944_692_200),
+];
+const OFFER_NEEDS: [(&str, u128); 2] = [
+    ("hyperevm", 7_563_732_912_865_850),
+    ("mainnet", 8_116_588_500_892_200),
+];
+
+/// The figure's row with those needs.
+async fn figure_for_setup(f: &Fixture) -> Option<U256> {
+    let needs = FIGURE_NEEDS.map(|(c, n)| (c.to_owned(), Ok(U256::from(n))));
+    later_chains_gas(
+        Some(&f.routes),
+        TWO.map(str::to_owned).to_vec(),
+        &f.ctx.providers,
+        f.ctx.operator.unwrap(),
+        &needs.into(),
+        BOUND,
+    )
+    .await
+    .expect("a row")
+    .amount
+}
+
+/// The Base wallet holds `more` above its own reserve and one action's gas.
+fn base_spares(f: &Fixture, more: u128) {
+    use crate::setup::{ACTION_GAS_UNITS, GasRole, gas_floor_wei};
+    let price = crate::gas_route::tests::BASE_PRICE;
+    f.set_base_payer_balance(
+        gas_floor_wei(GasRole::Operator, price) + U256::from(ACTION_GAS_UNITS * price * 2 + more),
+    );
 }
 
 /// Move this stand-in's clock on.
@@ -222,6 +267,61 @@ async fn a_first_setup_with_three_networks_gets_its_plan() {
     assert_eq!(asked(&relay), 2, "the figure: one per later network");
     assert_eq!(plan(&f, &TWO).await, Ok(()));
     assert_eq!(asked(&relay), 4, "the plan: one per later network");
+}
+
+/// The same with what the figure and the offers really need, which differ by about half: figure,
+/// both offers, figure again, then the plan, within a minute. The offers ask nothing, whether the
+/// agent's wallet on Base is still empty or already funded, and nobody's price is thrown away.
+#[tokio::test]
+async fn the_figure_and_the_offers_leave_the_first_plan_its_answers() {
+    for funded in [false, true] {
+        let (f, relay) = setup(true).await;
+        if !funded {
+            f.set_base_payer_balance(U256::ZERO);
+        }
+        assert!(figure_for_setup(&f).await.is_some());
+        pass(&f, 2);
+        for (to, need) in OFFER_NEEDS {
+            let offer = offer_for(&f, to, need).await;
+            assert_eq!(offer["available"], funded, "{to}: {offer}");
+            if !funded {
+                assert_eq!(offer["reason"], "no_spare_source_gas", "{to}: {offer}");
+            }
+        }
+        pass(&f, 5);
+        assert!(figure_for_setup(&f).await.is_some());
+        assert_eq!(asked(&relay), 2, "the figure: one per later network");
+        pass(&f, 24);
+        assert_eq!(plan(&f, &TWO).await, Ok(()), "funded: {funded}");
+        assert_eq!(asked(&relay), 4, "the plan: one per later network");
+    }
+}
+
+/// The figure's price is for more than the offer needs. When the wallet can't pay that, the offer
+/// asks for its own amount and says what that price allows; the figure keeps its own.
+#[tokio::test]
+async fn an_offer_asks_only_when_the_larger_price_does_not_fit() {
+    let (to, need) = OFFER_NEEDS[1];
+    let larger = 10u128.pow(15);
+    for (spare, own_price, asks, fits) in [
+        (larger, larger, false, true),
+        (larger / 2, larger / 4, true, true),
+        (larger / 2, larger * 10, true, false),
+    ] {
+        let (f, relay) = setup(false).await;
+        base_spares(&f, spare);
+        assert!(figure_for_setup(&f).await.is_some());
+        set_value(&relay, U256::from(own_price));
+        for _ in 0..2 {
+            let offer = offer_for(&f, to, need).await;
+            assert_eq!(offer["available"], fits, "{spare} {own_price}: {offer}");
+            if !fits {
+                assert_eq!(offer["reason"], "no_spare_source_gas", "{offer}");
+            }
+        }
+        assert!(figure_for_setup(&f).await.is_some());
+        assert_eq!(asked(&relay), 2 + usize::from(asks), "{spare} {own_price}");
+    }
 }
 
 /// Base and four more networks don't fit into one minute (four for the figure, four for the plan).

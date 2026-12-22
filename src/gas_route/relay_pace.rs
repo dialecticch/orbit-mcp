@@ -1,6 +1,8 @@
 //! Relay answers only a few price requests a minute. A spending plan and a send always ask it
 //! afresh. The setup figure and the route offer are read again and again and only inform, so they
 //! give way: they share a price one of them got a moment ago, and neither asks while Relay refuses.
+//! The figure counts a network's need at twice today's gas price, the offer at today's, so their
+//! amounts differ by about half: prices for both are kept side by side.
 //!
 //! Kept in memory only, for this process, on a clock that never jumps.
 use std::collections::BTreeMap;
@@ -35,7 +37,8 @@ struct Kept {
 
 /// When the pause of each Relay address ends, for all networks together.
 static PAUSED_UNTIL: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
-static KEPT: Mutex<BTreeMap<Key, Kept>> = Mutex::new(BTreeMap::new());
+/// The recent prices for each route, oldest first.
+static KEPT: Mutex<BTreeMap<Key, Vec<Kept>>> = Mutex::new(BTreeMap::new());
 /// One request at a time for the same price: a second read waits for the first one's answer.
 static ASKING: Mutex<BTreeMap<Key, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
@@ -84,18 +87,53 @@ fn kept(key: &Key, need: U256) -> Option<VerifiedQuote> {
     let now = now(&key.0);
     let most = need.saturating_add(need / U256::from(2u8));
     held(&KEPT)
-        .get(key)
+        .get(key)?
+        .iter()
+        .rev()
         .filter(|k| now.saturating_duration_since(k.at) < PRICE_KEPT)
-        .filter(|k| k.amount >= need && k.amount <= most)
+        .find(|k| k.amount >= need && k.amount <= most)
         .map(|k| k.quote.clone())
 }
 
-/// A price for the figure or the offer, whose `amount_out` is what is needed now: a kept one, else
-/// Relay's. [`relay::BUSY`] while Relay refuses. Never for a plan or a send.
+/// A recent price for more than is needed that the wallet can pay from `spare`: then it can pay
+/// for less too, so the offer needn't ask.
+fn kept_within(key: &Key, need: U256, spare: U256) -> Option<VerifiedQuote> {
+    let now = now(&key.0);
+    held(&KEPT)
+        .get(key)?
+        .iter()
+        .filter(|k| now.saturating_duration_since(k.at) < PRICE_KEPT)
+        .filter(|k| k.amount >= need && k.quote.value <= spare)
+        .min_by_key(|k| k.amount)
+        .map(|k| k.quote.clone())
+}
+
+/// A price for the figure, whose `amount_out` is what is needed now: a kept one, else Relay's.
+/// [`relay::BUSY`] while Relay refuses. Never for a plan or a send.
 pub(crate) async fn price_to_show(
     api_base: &str,
     contracts: &[Address],
     request: &QuoteRequest,
+) -> Result<VerifiedQuote, String> {
+    shown(api_base, contracts, request, None).await
+}
+
+/// The same for the offer, which only says whether the wallet can pay: a kept price for a larger
+/// amount answers that too when it fits into `spare`.
+pub(super) async fn price_to_offer(
+    api_base: &str,
+    contracts: &[Address],
+    request: &QuoteRequest,
+    spare: U256,
+) -> Result<VerifiedQuote, String> {
+    shown(api_base, contracts, request, Some(spare)).await
+}
+
+async fn shown(
+    api_base: &str,
+    contracts: &[Address],
+    request: &QuoteRequest,
+    spare: Option<U256>,
 ) -> Result<VerifiedQuote, String> {
     let need = request.amount_out;
     let key: Key = (
@@ -108,7 +146,8 @@ pub(crate) async fn price_to_show(
     );
     let asking = held(&ASKING).entry(key.clone()).or_default().clone();
     let _one = asking.lock().await;
-    if let Some(quote) = kept(&key, need) {
+    if let Some(quote) = kept(&key, need).or_else(|| spare.and_then(|s| kept_within(&key, need, s)))
+    {
         return Ok(quote);
     }
     if paused(api_base) {
@@ -121,14 +160,14 @@ pub(crate) async fn price_to_show(
     let body = relay::quote(api_base, &request).await?;
     let quote = relay::verify_quote(&body, &request, contracts)?;
     let at = now(api_base);
-    held(&KEPT).insert(
-        key,
-        Kept {
-            at,
-            amount: request.amount_out,
-            quote: quote.clone(),
-        },
-    );
+    let mut all = held(&KEPT);
+    let prices = all.entry(key).or_default();
+    prices.retain(|k| at.saturating_duration_since(k.at) < PRICE_KEPT);
+    prices.push(Kept {
+        at,
+        amount: request.amount_out,
+        quote: quote.clone(),
+    });
     Ok(quote)
 }
 
