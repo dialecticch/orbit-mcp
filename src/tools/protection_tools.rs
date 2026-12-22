@@ -3516,6 +3516,8 @@ mod protection_recovery_tests {
         /// on (counted from 1): the guardian's need changes between two reads.
         guardian_reads: usize,
         guardian_balance_from_read: Option<(usize, U256)>,
+        /// Reads of the guardian's balance fail.
+        guardian_unread: bool,
         /// The agent wallet's transaction count.
         nonce: u64,
         /// A receipt that appears right after the next nonce read (mined between two reads).
@@ -3547,6 +3549,10 @@ mod protection_recovery_tests {
             }
             "eth_getBalance" => {
                 let who: Address = request["params"][0].as_str().unwrap().parse().unwrap();
+                if who == state.guardian && state.guardian_unread {
+                    return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
+                        "error":{"code":-32000,"message":"unavailable"}}));
+                }
                 if who == state.guardian {
                     state.guardian_reads += 1;
                     if let Some((from, balance)) = state.guardian_balance_from_read
@@ -3847,6 +3853,7 @@ mod protection_recovery_tests {
             gas_price_step: 0,
             guardian_reads: 0,
             guardian_balance_from_read: None,
+            guardian_unread: false,
             nonce: 7,
             receipt_after_count: None,
             receipts_fail_after_count: false,
@@ -4137,6 +4144,29 @@ mod protection_recovery_tests {
         assert!(err.contains("run_funding_plan"));
         assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing was sent");
         assert_eq!(load(f.dir.path(), revision).unwrap().status, "prepared");
+        // One unit under three pauses: still the plan's to pay.
+        let three = crate::setup::one_pause_wei(1_000_000_000) * U256::from(3u64);
+        f.rpc.lock().unwrap().guardian_balance = Some(three - U256::from(1u64));
+        assert_eq!(f.recover(revision).await.unwrap_err(), PLAN_PAYS_GUARDIAN);
+        // Four pauses: protection starts with them. Nothing is sent, and the plan's line stays open
+        // with the caps the owner approved.
+        let figures = f
+            .service
+            .funding_plan_guardian_figures("mainnet", f.identity.expected_safe);
+        f.rpc.lock().unwrap().guardian_balance = Some(three + three / U256::from(3u64));
+        let answer = f.recover(revision).await.unwrap();
+        assert_eq!(answer["nothing_to_send"], true, "{answer}");
+        assert!(f.rpc.lock().unwrap().sends.is_empty(), "nothing was sent");
+        assert!(
+            f.service
+                .funding_plan_guardian_line_open("mainnet", f.identity.expected_safe)
+        );
+        assert!(figures.is_some());
+        assert_eq!(
+            f.service
+                .funding_plan_guardian_figures("mainnet", f.identity.expected_safe),
+            figures
+        );
     }
 
     #[tokio::test]

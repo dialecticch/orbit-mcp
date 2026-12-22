@@ -379,6 +379,23 @@ async fn an_unread_price_starts_nothing_and_keeps_the_approval() {
     assert_eq!(answer["approved"], true, "{answer}");
 }
 
+/// The same for a balance that can't be read.
+#[tokio::test]
+async fn an_unread_balance_starts_nothing_and_keeps_the_approval() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().guardian_balance = Some(pauses(4, GWEI));
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    let revision: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+    f.rpc.lock().unwrap().guardian_unread = true;
+    assert_eq!(f.recover(revision).await.unwrap_err(), GUARDIAN_GAS_UNREAD);
+    let (current, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    assert_eq!((current, record.status.as_str()), (revision, "prepared"));
+    f.rpc.lock().unwrap().guardian_unread = false;
+    let answer = f.recover(revision).await.unwrap();
+    assert_eq!(answer["revision"], json!(revision), "{answer}");
+    assert_eq!(answer["approved"], true, "{answer}");
+}
+
 /// Protection can start at four pauses, and the owner can still choose to fill the wallet up.
 #[tokio::test]
 async fn a_chosen_top_up_at_four_pauses_is_still_offered() {
