@@ -27,7 +27,7 @@ pub(super) fn candidates(ctx: &PipelineCtx, machine: &str) -> Vec<Address> {
         .collect()
 }
 
-pub(super) struct Inventory {
+pub(crate) struct Inventory {
     pub tokens: Vec<Address>,
     start: u64,
     block: u64,
@@ -54,17 +54,21 @@ impl Inventory {
             note: note.into(),
         }
     }
-    pub async fn verdict(&self, provider: &RootProvider, state: &State) -> (bool, String) {
+    pub async fn verdict(
+        &self,
+        provider: &RootProvider,
+        module_code_hash: B256,
+        feeds: &BTreeMap<Address, FeedRoute>,
+    ) -> (bool, String) {
         let matched = self.complete
-            && self.code_hash == Some(state.module_code_hash)
-            && state
-                .feeds
+            && self.code_hash == Some(module_code_hash)
+            && feeds
                 .iter()
                 .all(|(token, r)| !r.registered || self.routes.get(token) == Some(r))
             && self
                 .routes
                 .iter()
-                .all(|(token, r)| state.feeds.get(token) == Some(r));
+                .all(|(token, r)| feeds.get(token) == Some(r));
         let anchored = if matched {
             tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -110,14 +114,17 @@ async fn block_hash(provider: &RootProvider, block: u64) -> Result<B256> {
         .ok_or_else(|| "block identity unavailable".into())
 }
 
-pub(super) async fn inspect(ctx: &PipelineCtx, machine: &str, block: u64) -> Inventory {
+/// The longest one search of the event history may take.
+pub(super) const LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+pub(super) async fn inspect(
+    ctx: &PipelineCtx,
+    machine: &str,
+    block: u64,
+    limit: std::time::Duration,
+) -> Inventory {
     let tokens = candidates(ctx, machine);
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        scan(ctx, machine, block, tokens.clone()),
-    )
-    .await
-    {
+    match tokio::time::timeout(limit.min(LIMIT), scan(ctx, machine, block, tokens.clone())).await {
         Ok(Ok(found)) => found,
         Ok(Err(note)) => Inventory::partial(tokens, block, note.sentence),
         Err(_) => Inventory::partial(
