@@ -34,6 +34,8 @@ const MODULE: &str = "0x9000000000000000000000000000000000000009"; // DepositFor
 const SAFE: &str = "0x9000000000000000000000000000000000000010"; // mintRecipient
 const BURN_TX: &str = "0x4e22f3c9e735e7fc27527e0584aa58acad6df3a085b71dbbad2ab6971e744554";
 const BURN_BLOCK: u64 = 0x2b8b929;
+/// Where the destination received the message, well before its head.
+const CLAIM_BLOCK: u64 = BURN_BLOCK + 10;
 const NONCE: u64 = 7;
 const NOW: i64 = 1_789_171_554 + 600; // receipt.blockTimestamp + 10 min
 /// The burn carries maxFee 100, so the chain's floor is 999900; the exact path.
@@ -64,6 +66,10 @@ struct Knobs {
     single_burn: AtomicBool,
     /// `usedNonces` on the destination says the message was received.
     nonce_used: AtomicBool,
+    /// Our message was claimed in one transaction with another one: the nonce the scan
+    /// asked for, once it asked.
+    bundled_claim: AtomicBool,
+    claimed_nonce: Mutex<Option<String>>,
     /// The source answers every burn-discovery `eth_getLogs` with
     /// an error that is not a range limit (a dead or refusing endpoint).
     burn_logs_fail: AtomicBool,
@@ -120,6 +126,63 @@ fn destination_call(data: &str, deployments: &Value, used: bool) -> Value {
         "0x".to_string()
     };
     json!(answer)
+}
+
+/// Whether a log query's block window includes `block`.
+fn window_holds(filter: &Value, block: u64) -> bool {
+    let at = |k: &str| {
+        u64::from_str_radix(filter[k].as_str().unwrap().trim_start_matches("0x"), 16).unwrap()
+    };
+    (at("fromBlock")..=at("toBlock")).contains(&block)
+}
+
+/// A claim transaction that delivered another message first and ours second, both to the Safe.
+fn bundled_claim_receipt(source: &Value, deployments: &Value, knobs: &Knobs) -> Value {
+    use alloy::sol_types::SolEvent as _;
+    let at = |k: &str| -> Address { deployments["1"][k].as_str().unwrap().parse().unwrap() };
+    let mint = |amount: U256| {
+        cctp::MintAndWithdraw {
+            mintRecipient: SAFE.parse().unwrap(),
+            mintToken: at("usdc"),
+            amount,
+            feeCollected: U256::ZERO,
+        }
+        .encode_log_data()
+    };
+    let received = |nonce: B256| {
+        alloy::primitives::LogData::new_unchecked(
+            vec![
+                super::cctp_resolve::MESSAGE_RECEIVED_TOPIC0
+                    .parse()
+                    .unwrap(),
+                B256::ZERO,
+                nonce,
+                B256::ZERO,
+            ],
+            Default::default(),
+        )
+    };
+    let ours: B256 = knobs
+        .claimed_nonce
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut r = source.clone();
+    r["transactionHash"] = json!(B256::repeat_byte(0xc1));
+    r["blockNumber"] = json!(format!("{CLAIM_BLOCK:#x}"));
+    r["logs"] = json!([]);
+    for (address, log) in [
+        (at("token_messenger"), mint(U256::from(7u64))),
+        (at("message_transmitter"), received(B256::repeat_byte(0x71))),
+        (at("token_messenger"), mint(EXACT_AMOUNT.parse().unwrap())),
+        (at("message_transmitter"), received(ours)),
+    ] {
+        crate::onboard::rpc_stub_tests_support::push_log(&mut r, address, log);
+    }
+    r
 }
 
 fn fixture() -> (Value, Value) {
@@ -270,6 +333,20 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                             "chainId": "0x3e7", "type": "0x2", "accessList": [],
                             "v": "0x0", "yParity": "0x0", "r": "0x1", "s": "0x1"
                         }))
+                    }
+                    "eth_getTransactionReceipt" if chain_id == 1 && knobs.claimed_nonce.lock().unwrap().is_some() => {
+                        Some(bundled_claim_receipt(&receipt, &deployments, &knobs))
+                    }
+                    "eth_getLogs"
+                        if chain_id == 1
+                            && knobs.bundled_claim.load(Ordering::SeqCst)
+                            && req["params"][0]["topics"][2].is_string()
+                            && window_holds(&req["params"][0], CLAIM_BLOCK) =>
+                    {
+                        *knobs.claimed_nonce.lock().unwrap() =
+                            req["params"][0]["topics"][2].as_str().map(str::to_string);
+                        let r = bundled_claim_receipt(&receipt, &deployments, &knobs);
+                        Some(json!([r["logs"][3]]))
                     }
                     // Source discovery sees the real burn logs only in a window
                     // that contains the burn block, so chunked scans cannot
@@ -1015,6 +1092,68 @@ mod claims_159 {
         let third = c.fresh_store();
         c.one_shot(&third, NOW + 3_600).await;
         assert_eq!(c.sends(), 1, "a received message is never claimed again");
+    }
+
+    /// Our message claimed in one transaction with another one settles with its own mint and
+    /// leaves the transfers in transit, whether the scan meets the claim for the first time
+    /// or an earlier version already read past it (with or without noting that it arrived).
+    #[tokio::test]
+    async fn a_transfer_claimed_in_a_bundle_settles_with_its_own_mint() {
+        let read_past = Some(BURN_BLOCK + 21);
+        for (scan_from, noted) in [
+            (None, None),
+            (read_past, None),
+            (read_past, Some(crate::bridges::RECEIVED_MINT_UNREAD)),
+        ] {
+            let c = claims().await;
+            c.h.knobs.bundled_claim.store(true, Ordering::SeqCst);
+            c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+            let mut p = c.detail();
+            p.dest_scan_from = scan_from;
+            p.settled_by = noted.map(str::to_string);
+            let mut row = c.h.row(OP);
+            row.detail_json = serde_json::to_string(&p).unwrap();
+            c.h.persist(row);
+            let listed = || {
+                crate::portfolio::in_flight_entries(&c.h.store, "source")
+                    .0
+                    .len()
+            };
+            assert_eq!(listed(), 1);
+            for pass in 0..2 {
+                c.one_shot(&c.h.store, NOW + 10 * pass).await;
+            }
+            let (row, p) = (c.h.row(OP), c.detail());
+            assert_eq!(row.status, status::EXECUTED, "{noted:?}: {:?}", row.reason);
+            assert_eq!(p.state, crate::bridges::BridgeState::Credited);
+            assert_eq!(p.received_amount.as_deref(), Some(EXACT_AMOUNT));
+            assert_eq!(p.shortfall.as_deref(), Some("0"));
+            assert_eq!(listed(), 0, "{noted:?}: no longer in transit");
+            assert_eq!(c.sends(), 0, "a received message is never claimed again");
+        }
+    }
+
+    /// A received message whose mint can't be found is searched from the send on once more,
+    /// not on every pass; it stays pending.
+    #[tokio::test]
+    async fn an_unmatched_arrival_is_searched_again_only_once() {
+        let c = claims().await;
+        c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+        c.one_shot(&c.h.store, NOW).await;
+        assert_eq!(
+            c.detail().dest_scan_from,
+            None,
+            "searched again from the send"
+        );
+        for pass in 1..3 {
+            c.one_shot(&c.h.store, NOW + 10 * pass).await;
+            assert!(
+                c.detail().dest_scan_from > Some(BURN_BLOCK),
+                "then carries on"
+            );
+        }
+        assert_eq!(c.h.row(OP).status, status::PENDING);
+        assert!(c.detail().settled_by.is_some(), "noted as received");
     }
 
     /// A real second process holding the acting role: the one-shot runs
