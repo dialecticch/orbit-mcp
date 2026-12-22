@@ -225,13 +225,17 @@ enum FillCheck {
     NotFound {
         scanned_to: u64,
     },
+    /// The pass used up its requests or time before the head; the next one goes on from there.
+    Partial,
     Unavailable(TrackingCause),
 }
 
-/// Chunked getLogs scan for the fill, mirroring `event_sync::sync_machine`'s
-/// windowing so a long-idle destination chain never blows the RPC in one call.
+/// Chunked getLogs scan for the fill. A range the connection refuses is asked again in
+/// smaller ones, and every range read moves `dest_scan_from` forward on the row, so a pass
+/// that is cut short goes on from there. Only a scan that reached the head is a witness for
+/// a timeout ([`entitled_to_time_out`]).
 async fn check_fill(
-    p: &PendingBridge,
+    p: &mut PendingBridge,
     providers: &Providers,
     settings: &Settings,
     op: &OperationRow,
@@ -266,10 +270,10 @@ async fn check_fill(
         .dest_scan_from
         .unwrap_or_else(|| initial_scan_start(head, p.sent_unix, now, chunk))
         .min(head);
-    while cursor <= head {
-        let to = (cursor + chunk - 1).min(head);
+    let mut scan = super::log_scan::Scan::new(p.dest_scan_window.unwrap_or(chunk).min(chunk));
+    while let Some(to) = scan.end(cursor, head) {
         let filter = fill_filter(spoke, deposit_id, origin_chain_id, cursor).to_block(to);
-        match dest_provider.get_logs(&filter).await {
+        match super::log_scan::read(dest_provider, &filter).await {
             Ok(logs) => {
                 if let Some(fill) = decode_fill_logs(&logs, deposit_id, origin_chain_id) {
                     // `to`, not `head`: the scan completed exactly this far.
@@ -281,9 +285,14 @@ async fn check_fill(
                     };
                 }
                 cursor = to + 1;
+                p.dest_scan_from = Some(cursor);
             }
+            Err(e) if scan.retry_smaller(&e) => p.dest_scan_window = Some(scan.window()),
             Err(_) => return FillCheck::Unavailable(TrackingCause::RpcError), // retry next pass
         }
+    }
+    if cursor <= head {
+        return FillCheck::Partial;
     }
     FillCheck::NotFound { scanned_to: head }
 }
@@ -311,8 +320,14 @@ fn refund_filter(
 /// Outcome of the source-chain refund scan (step 7 of [`resolve`]); mirrors [`FillCheck`]'s
 /// shape, causes included. It is never itself a resolution.
 enum RefundCheck {
-    Found { tx: String },
-    NotFound { scanned_to: u64 },
+    Found {
+        tx: String,
+    },
+    NotFound {
+        scanned_to: u64,
+    },
+    /// As [`FillCheck::Partial`].
+    Partial,
     Unavailable(TrackingCause),
 }
 
@@ -340,7 +355,7 @@ fn correlated_refund_tx(logs: &[alloy::rpc::types::Log], input_amount: U256) -> 
 /// Chunked getLogs scan for the source-side refund, mirroring [`check_fill`]'s windowing.
 /// Resumes from `p.refund_scan_from` (persisted by the caller) once past the first pass.
 async fn check_refund(
-    p: &PendingBridge,
+    p: &mut PendingBridge,
     providers: &Providers,
     settings: &Settings,
     op: &OperationRow,
@@ -381,8 +396,8 @@ async fn check_refund(
         return RefundCheck::NotFound { scanned_to: head };
     }
     let mut cursor = start;
-    while cursor <= head {
-        let to = (cursor + chunk - 1).min(head);
+    let mut scan = super::log_scan::Scan::new(chunk);
+    while let Some(to) = scan.end(cursor, head) {
         let filter = refund_filter(
             source_spoke,
             input_token,
@@ -391,7 +406,7 @@ async fn check_refund(
             cursor,
             to,
         );
-        match source_provider.get_logs(&filter).await {
+        match super::log_scan::read(source_provider, &filter).await {
             // A non-empty chunk is not a match: keep scanning until a transfer whose amount ties
             // it to this deposit, or run out of blocks.
             Ok(logs) => {
@@ -399,9 +414,14 @@ async fn check_refund(
                     return RefundCheck::Found { tx };
                 }
                 cursor = to + 1;
+                p.refund_scan_from = Some(cursor);
             }
+            Err(e) if scan.retry_smaller(&e) => {}
             Err(_) => return RefundCheck::Unavailable(TrackingCause::RpcError), // retry next pass
         }
+    }
+    if cursor <= head {
+        return RefundCheck::Partial;
     }
     RefundCheck::NotFound { scanned_to: head }
 }
@@ -465,7 +485,8 @@ pub async fn resolve(
     // pass learned something worth persisting, including that it cannot see.
     let scan_advanced;
     let previous_gap = p.tracking.clone();
-    match check_fill(&p, providers, settings, op, now).await {
+    let scan_before = (p.dest_scan_from, p.dest_scan_window);
+    match check_fill(&mut p, providers, settings, op, now).await {
         FillCheck::Found { fill, scanned_to } => {
             let (mut updated, new_status, reason) = apply_fill(&p, &fill, now);
             // A settled bridge is not an untracked one: clear the gap so a row
@@ -491,6 +512,11 @@ pub async fn resolve(
             p.tracking = None;
             scan_advanced = true;
         }
+        // Reading, not blind, and not at the head yet: no timestamp, so no timeout.
+        FillCheck::Partial => {
+            p.tracking = None;
+            scan_advanced = true;
+        }
         FillCheck::Unavailable(cause) => {
             // We could not look. Say so, on the row, with a remedy — and keep
             // the original `since_unix` while the same gap persists so the row
@@ -506,7 +532,7 @@ pub async fn resolve(
                 Some(prev) if prev.same_gap_as(&gap) => prev.clone(),
                 _ => gap,
             });
-            scan_advanced = changed;
+            scan_advanced = changed || (p.dest_scan_from, p.dest_scan_window) != scan_before;
         }
     }
 
@@ -545,7 +571,10 @@ pub async fn resolve(
     // A pass that neither found a refund nor advanced the scan cursor returns `None`, so a
     // timed-out op with unreachable RPCs does not rewrite its row every tick; a pass that
     // advanced the cursor still returns `Some`.
-    match check_refund(&p, providers, settings, op).await {
+    let refund_from = p.refund_scan_from;
+    let refund = check_refund(&mut p, providers, settings, op).await;
+    let scan_advanced = scan_advanced || p.refund_scan_from != refund_from;
+    match refund {
         RefundCheck::Found { tx } => {
             p.state = BridgeState::Refunded;
             p.tracking = None;
@@ -570,6 +599,11 @@ pub async fn resolve(
                 None
             }
         }
+        RefundCheck::Partial => Some((
+            status::PENDING,
+            gap_reason(&p),
+            serde_json::to_string(&p).ok(),
+        )),
         // The same rule, applied to the refund watcher: a refund scan that cannot run
         // is disclosed like a fill scan that cannot run. It does not overwrite a
         // destination-fill gap — that one is about whether the money ARRIVED,
@@ -1742,6 +1776,107 @@ guardian_address = "0x28C6c06298d514Db089934071355E5743bf21d60"
             detail.tracking.as_ref().map(|g| g.since_unix),
             "`since_unix` is when the blind spot OPENED, not when it was last seen"
         );
+    }
+
+    /// Base answers from `stub`; its fill scan starts at block 1,000.
+    async fn scan_pass(
+        stub: &crate::onboard::rpc_stub_tests_support::Stub,
+        pending: &PendingBridge,
+        now: i64,
+    ) -> Option<(PendingBridge, &'static str)> {
+        let url = crate::onboard::rpc_stub_tests_support::serve(stub.clone()).await;
+        let mut settings = config_without_a_bridges_table();
+        settings.rpc_urls.clear();
+        settings
+            .rpc_urls
+            .insert("base".into(), serde_json::from_value(url.into()).unwrap());
+        let providers = Providers::from_settings(&settings).await.unwrap();
+        let op = OperationRow {
+            id: "op1".into(),
+            machine: "demo".into(),
+            kind: "bridge".into(),
+            status: status::PENDING.into(),
+            reason_code: None,
+            reason: None,
+            remediation: None,
+            tx_hash: Some("0xabc".into()),
+            detail_json: serde_json::to_string(pending).unwrap(),
+            created_unix: 1_785_760_000,
+            updated_unix: 1_785_760_000,
+        };
+        let (status, _, detail) = resolve(&op, &providers, &settings, now).await?;
+        Some((serde_json::from_str(&detail.unwrap()).unwrap(), status))
+    }
+
+    fn sent_row_scanning_from(block: u64) -> PendingBridge {
+        let mut p = stuck_production_row();
+        p.state = BridgeState::Sent;
+        p.timeout_notified = false;
+        p.dest_scan_from = Some(block);
+        p
+    }
+
+    /// A connection that only takes small ranges is still read to the head.
+    #[tokio::test]
+    async fn a_refused_range_is_asked_in_smaller_ones_until_the_head() {
+        let stub = crate::onboard::rpc_stub_tests_support::state(6_000, 1);
+        stub.lock().unwrap().logs_max_range = Some(500);
+        let pending = sent_row_scanning_from(1_000);
+        let before_deadline = pending.fill_deadline_unix.unwrap() - 10;
+        let (after, _) = scan_pass(&stub, &pending, before_deadline).await.unwrap();
+        assert_eq!(after.dest_scan_from, Some(6_001), "scanned to the head");
+        assert_eq!(after.dest_scanned_unix, Some(before_deadline));
+        assert!(after.dest_scan_window.is_some_and(|w| w <= 500));
+        assert!(after.tracking.is_none());
+        // The range that worked is remembered: nothing refused, one block to read again.
+        let asked = stub.lock().unwrap().logs_requests;
+        scan_pass(&stub, &after, before_deadline).await.unwrap();
+        assert_eq!(stub.lock().unwrap().logs_requests, asked + 1);
+    }
+
+    /// A read that fails halfway keeps what was read, and is no ground for a timeout.
+    #[tokio::test]
+    async fn a_scan_cut_short_keeps_its_progress_and_never_times_out() {
+        let stub = crate::onboard::rpc_stub_tests_support::state(6_000, 1);
+        {
+            let mut st = stub.lock().unwrap();
+            st.logs_max_range = Some(500);
+            st.logs_fail_past = Some(3_000);
+        }
+        let pending = sent_row_scanning_from(1_000);
+        let long_after = pending.fill_deadline_unix.unwrap() + TIMEOUT_GRACE_S + 100_000;
+        let (after, status) = scan_pass(&stub, &pending, long_after).await.unwrap();
+        let reached = after.dest_scan_from.unwrap();
+        assert!((2_400..=3_001).contains(&reached), "{reached}");
+        assert_eq!(after.dest_scanned_unix, None, "the head was never reached");
+        assert_eq!(after.state, BridgeState::Sent);
+        assert_eq!(status, status::PENDING);
+        assert_eq!(
+            after.tracking.as_ref().map(|g| g.cause),
+            Some(TrackingCause::RpcError)
+        );
+        // It answers again: the next pass goes on from there and may now time out.
+        stub.lock().unwrap().logs_fail_past = None;
+        let (done, _) = scan_pass(&stub, &after, long_after).await.unwrap();
+        assert_eq!(done.dest_scan_from, Some(6_001));
+        assert_eq!(done.state, BridgeState::TimedOut);
+    }
+
+    /// More blocks than one pass reads: progress is saved, still without a timeout.
+    #[tokio::test]
+    async fn a_pass_that_runs_out_of_requests_goes_on_next_time() {
+        let stub = crate::onboard::rpc_stub_tests_support::state(6_000, 1);
+        let mut pending = sent_row_scanning_from(1_000);
+        pending.dest_scan_window = Some(50);
+        let long_after = pending.fill_deadline_unix.unwrap() + TIMEOUT_GRACE_S + 100_000;
+        let (first, _) = scan_pass(&stub, &pending, long_after).await.unwrap();
+        assert_eq!(first.dest_scan_from, Some(1_000 + 64 * 50));
+        assert_eq!(first.dest_scanned_unix, None);
+        assert_eq!(first.state, BridgeState::Sent);
+        assert!(first.tracking.is_none(), "reading, not blind");
+        let (second, _) = scan_pass(&stub, &first, long_after).await.unwrap();
+        assert_eq!(second.dest_scan_from, Some(6_001));
+        assert_eq!(second.state, BridgeState::TimedOut);
     }
 
     /// A transient gap is recorded but does not raise the row: the timeout gate keys on
