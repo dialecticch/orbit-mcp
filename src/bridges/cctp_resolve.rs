@@ -977,7 +977,8 @@ mod receipt_binding_tests {
         let nonce = B256::repeat_byte(7);
         let mut received_log = received(&d, nonce);
         received_log.transaction_hash = Some(B256::repeat_byte(9));
-        let logs = vec![received_log.clone(), mint(&d, safe, 50)];
+        // In the order the contracts log them: the mint, then the message that carried it.
+        let logs = vec![mint(&d, safe, 50), received_log.clone()];
         let fixture: Value = serde_json::from_str(include_str!(
             "../../tests/fixtures/cctp-identical-source-burns.json"
         ))
