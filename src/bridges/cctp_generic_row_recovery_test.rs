@@ -83,6 +83,8 @@ struct Knobs {
     logs_by_topic: AtomicBool,
     /// Both chains refuse larger log ranges than this (0: off), without saying why.
     logs_at_most: AtomicU64,
+    /// The destination keeps no logs below this block and says so in words about age.
+    arrival_logs_from: AtomicU64,
     /// Burn-discovery `eth_getLogs` calls the source received,
     /// with the window each asked for.
     burn_scans: Mutex<Vec<(u64, u64)>>,
@@ -358,6 +360,14 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                     "eth_getLogs" if knobs.refuses(&req["params"][0]) => {
                         return Json(json!({"jsonrpc": "2.0", "id": req["id"],
                             "error": {"code": -32603, "message": "403 Forbidden"}}));
+                    }
+                    "eth_getLogs"
+                        if chain_id == 1
+                            && hex_u64(&req["params"][0]["fromBlock"])
+                                .is_some_and(|b| b < knobs.arrival_logs_from.load(Ordering::SeqCst)) =>
+                    {
+                        return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32602,
+                            "message": "Archive requests require a personal token"}}));
                     }
                     "eth_getLogs"
                         if chain_id == 1
@@ -1289,6 +1299,8 @@ mod claims_159 {
         }
         let mut p = c.detail();
         p.dest_scan_from = Some(start);
+        // Sent before `start`, so the search goes on from there.
+        p.sent_unix = NOW - 86_400;
         p.dest_scan_window = Some(1);
         p.settled_by = Some(crate::bridges::RECEIVED_MINT_SEARCHED_AGAIN.into());
         let mut row = c.h.row(OP);
@@ -1423,6 +1435,36 @@ mod claims_159 {
         assert_eq!(h.bridge_rows().len(), 2);
         let again = recovery::canonical(&h.row(&discovered_id(8))).unwrap();
         assert_eq!(again.settled_by, None, "not noted a second time");
+    }
+
+    /// Orbit was closed for two hours, someone else completed the transfer to Ethereum, and the
+    /// connection keeps the logs of the last 10,000 blocks only. One pass settles it, also when an
+    /// earlier version saved a start from long before the send.
+    #[tokio::test]
+    async fn an_arrival_on_ethereum_settles_with_a_connection_that_keeps_few_logs() {
+        let head = BURN_BLOCK + 20;
+        for saved in [None, Some(head - 7_200 * 6)] {
+            let mut c = claims().await;
+            c.h.settings.mcp.event_chunk_size = 10_000;
+            c.h.knobs.bundled_claim.store(true, Ordering::SeqCst);
+            c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+            c.h.knobs
+                .arrival_logs_from
+                .store(head - 9_999, Ordering::SeqCst);
+            let mut p = c.detail();
+            p.sent_unix = NOW - 7_200;
+            p.dest_scan_from = saved;
+            let mut row = c.h.row(OP);
+            row.detail_json = serde_json::to_string(&p).unwrap();
+            c.h.persist(row);
+            c.one_shot(&c.h.store, NOW).await;
+            let (row, p) = (c.h.row(OP), c.detail());
+            assert_eq!(row.status, status::EXECUTED, "{saved:?}: {:?}", row.reason);
+            assert_eq!(p.received_amount.as_deref(), Some(EXACT_AMOUNT));
+            let listed = crate::portfolio::in_flight_entries(&c.h.store, "source").0;
+            assert!(listed.is_empty(), "{saved:?}: no longer in transit");
+            assert_eq!(c.sends(), 0, "a received message is never claimed again");
+        }
     }
 
     /// The search for the arrival heals the same way and still finds it.

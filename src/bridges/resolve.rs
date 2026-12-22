@@ -58,6 +58,34 @@ pub fn initial_scan_start(head: u64, sent_unix: i64, now: i64, chunk: u64) -> u6
     head.saturating_sub(est_blocks.max(chunk))
 }
 
+/// Ethereum makes one block every 12 seconds, never more: one every 10 is on the safe side.
+const ETHEREUM_SECONDS_PER_BLOCK: u64 = 10;
+/// Added to that on Ethereum: about an hour, for a send time noted late or a clock that is off.
+const ETHEREUM_MARGIN_BLOCKS: u64 = 300;
+/// The least look-back on Ethereum with the usual chunk size: one day. Its free connections refuse
+/// logs from about 10,000 blocks back on.
+const ETHEREUM_LEAST_BLOCKS: u64 = 7_200;
+
+/// Where the search for a transfer's arrival goes on: the saved block, or [`initial_scan_start`].
+///
+/// Ethereum is far slower than [`MOST_BLOCKS_PER_SECOND`], and at that speed the search would ask
+/// for blocks long before the send, which many connections no longer have. So it has its own speed,
+/// and a saved start from before the send moves up to it. Never later than the send.
+pub fn scan_start(p: &PendingBridge, head: u64, now: i64, chunk: u64) -> u64 {
+    if p.dest_chain_id != 1 && chain_id_for(&p.dest_chain) != Some(1) {
+        return p
+            .dest_scan_from
+            .unwrap_or_else(|| initial_scan_start(head, p.sent_unix, now, chunk))
+            .min(head);
+    }
+    let elapsed_s = (now - p.sent_unix).max(0) as u64;
+    let back = (elapsed_s / ETHEREUM_SECONDS_PER_BLOCK + ETHEREUM_MARGIN_BLOCKS)
+        .max(chunk.min(ETHEREUM_LEAST_BLOCKS));
+    head.saturating_sub(back)
+        .max(p.dest_scan_from.unwrap_or(0))
+        .min(head)
+}
+
 /// A fill was found on the destination chain → `Credited`. The shortfall (expected output at
 /// deposit time minus what was delivered, in raw output-token units) is the bridge's realized
 /// cost, recorded on the ledger and never as a breaker `bleed_observation`.
@@ -265,10 +293,7 @@ async fn check_fill(
         Ok(h) => h,
         Err(_) => return FillCheck::Unavailable(TrackingCause::RpcError), // retry next pass
     };
-    let mut cursor = p
-        .dest_scan_from
-        .unwrap_or_else(|| initial_scan_start(head, p.sent_unix, now, chunk))
-        .min(head);
+    let mut cursor = scan_start(p, head, now, chunk);
     while cursor <= head {
         let to = (cursor + chunk - 1).min(head);
         let filter = fill_filter(spoke, deposit_id, origin_chain_id, cursor).to_block(to);
@@ -1219,6 +1244,45 @@ arbitrum = "0x2222222222222222222222222222222222222222"
             "window ({}) must cover 1h of Base blocks ({true_base_blocks})",
             head - got
         );
+    }
+
+    /// Ethereum, one block every 12 seconds: never later than the send, even when its time was noted
+    /// an hour late, and within what free connections keep for a day.
+    #[test]
+    fn the_start_on_ethereum_follows_its_own_speed() {
+        let (head, chunk, now) = (24_000_000u64, 10_000u64, 1_800_000_000i64);
+        for (hours, most) in [(1, 7_200), (6, 7_200), (24, 9_000), (7 * 24, 61_000)] {
+            let mut p = pending_fixture(BridgeState::Sent);
+            p.dest_chain = "mainnet".into();
+            p.dest_chain_id = 1;
+            p.dest_scan_from = None;
+            p.sent_unix = now - hours * 3_600;
+            let sent_block = head - (hours as u64 + 1) * 300;
+            let start = scan_start(&p, head, now, chunk);
+            assert!(start <= sent_block, "{hours} h: {start} after {sent_block}");
+            assert!(head - start <= most, "{hours} h: {} back", head - start);
+            // A start saved before that moves up, one after it stays.
+            p.dest_scan_from = Some(head - 600_000);
+            assert_eq!(scan_start(&p, head, now, chunk), start);
+            p.dest_scan_from = Some(head - 5);
+            assert_eq!(scan_start(&p, head, now, chunk), head - 5);
+        }
+    }
+
+    /// Every other network, also one Orbit doesn't know, starts where it did.
+    #[test]
+    fn the_start_on_other_networks_is_unchanged() {
+        let (head, chunk, now) = (40_000_000u64, 10_000u64, 1_800_000_000i64);
+        for (chain, id) in [("base", 8453), ("hyperevm", 999), ("somewhere", 0)] {
+            let mut p = pending_fixture(BridgeState::Sent);
+            p.dest_chain = chain.into();
+            p.dest_chain_id = id;
+            p.dest_scan_from = None;
+            p.sent_unix = now - 3_600;
+            assert_eq!(scan_start(&p, head, now, chunk), head - 21_600, "{chain}");
+            p.dest_scan_from = Some(5);
+            assert_eq!(scan_start(&p, head, now, chunk), 5, "{chain}");
+        }
     }
 
     #[test]

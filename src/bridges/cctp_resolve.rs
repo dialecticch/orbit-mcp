@@ -135,12 +135,7 @@ async fn find_mint_inner(
         Ok(t) => t,
         Err(_) => return (None, None),
     };
-    let mut cursor = p
-        .dest_scan_from
-        .unwrap_or_else(|| {
-            crate::bridges::resolve::initial_scan_start(head, p.sent_unix, now, chunk)
-        })
-        .min(head);
+    let mut cursor = crate::bridges::resolve::scan_start(p, head, now, chunk);
     let mut scan = super::log_scan::Scan::new(p.dest_scan_window, chunk)
         .on(providers.endpoints(&p.dest_chain));
     while let Some(to) = scan.end(cursor, head) {
@@ -1120,10 +1115,37 @@ mod receipt_binding_tests {
     /// after it was sent: the first search starts early enough to find it.
     #[tokio::test]
     async fn an_arrival_on_base_is_found_after_an_hour_off() {
+        arrival_is_found("base", 8453, 5.0, 3_600, 0).await;
+    }
+
+    /// The same on HyperEVM, about one block a second.
+    #[tokio::test]
+    async fn an_arrival_on_hyperevm_is_found_after_an_hour_off() {
+        arrival_is_found("hyperevm", 999, 1.017, 3_600, 0).await;
+    }
+
+    /// Ethereum, one block every 12 seconds, with a connection that keeps the logs of the last 10,000
+    /// blocks only: the first search doesn't ask for older ones.
+    #[tokio::test]
+    async fn an_arrival_on_ethereum_is_found_with_a_connection_that_keeps_few_logs() {
+        for hours in [1, 6, 24] {
+            arrival_is_found("mainnet", 1, 1.0 / 12.0, hours * 3_600, 10_000).await;
+        }
+    }
+
+    /// The search `off_s` seconds after a send whose transfer arrived two minutes later. `keeps`: how
+    /// many blocks back the connection answers (0: all).
+    async fn arrival_is_found(
+        chain: &str,
+        chain_id: u64,
+        blocks_per_second: f64,
+        off_s: i64,
+        keeps: u64,
+    ) {
         use axum::{Json, Router, routing::post};
         use serde_json::{Value, json};
         const HEAD: u64 = 40_000_000;
-        const ARRIVED: u64 = HEAD - 3_600 * 5 + 120 * 5;
+        let arrived = HEAD - ((off_s - 120) as f64 * blocks_per_second) as u64;
         let d = deployment();
         let safe = Address::repeat_byte(6);
         let nonce = B256::repeat_byte(7);
@@ -1136,21 +1158,25 @@ mod receipt_binding_tests {
         let mut receipt = fixture["receipt"].clone();
         receipt["logs"] = json!([mint(&d, safe, 50), received_log.clone()]);
         receipt["transactionHash"] = json!(B256::repeat_byte(9));
-        receipt["blockNumber"] = json!(format!("{ARRIVED:#x}"));
+        receipt["blockNumber"] = json!(format!("{arrived:#x}"));
         let app = Router::new().route(
             "/",
             post(move |Json(request): Json<Value>| {
                 let (receipt, received_log) = (receipt.clone(), received_log.clone());
                 async move {
                     let result = match request["method"].as_str().unwrap() {
-                        "eth_chainId" => json!("0x2105"),
+                        "eth_chainId" => json!(format!("{chain_id:#x}")),
                         "eth_blockNumber" => json!(format!("{HEAD:#x}")),
                         "eth_getLogs" => {
                             let block = |k: &str| {
                                 let hex = request["params"][0][k].as_str().unwrap();
                                 u64::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap()
                             };
-                            if (block("fromBlock")..=block("toBlock")).contains(&ARRIVED) {
+                            if keeps > 0 && block("fromBlock") + keeps <= HEAD {
+                                return Json(json!({"jsonrpc":"2.0","id":request["id"],
+                                    "error":{"code":-32602,"message":"Archive requests require a personal token"}}));
+                            }
+                            if (block("fromBlock")..=block("toBlock")).contains(&arrived) {
                                 json!([received_log])
                             } else {
                                 json!([])
@@ -1168,13 +1194,13 @@ mod receipt_binding_tests {
         crate::chain::pacing::forget(&url);
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let settings: Settings =
-            serde_json::from_value(json!({"rpc_urls":{"base":url},"safes":{}})).unwrap();
+            serde_json::from_value(json!({"rpc_urls":{chain:url},"safes":{}})).unwrap();
         let providers = Providers::from_settings(&settings).await.unwrap();
         let sent = 1_800_000_000i64;
-        let mut pending: PendingBridge = serde_json::from_value(json!({"bridge":"cctp_v2","bridge_id":3,"source_chain":"mainnet","dest_chain":"base","dest_chain_id":8453,"input_token":d.usdc,"output_token":d.usdc,"input_amount":"50","min_output_amount":"50","output_amount":"50","recipient":safe,"sent_unix":sent,"state":"sent"})).unwrap();
+        let mut pending: PendingBridge = serde_json::from_value(json!({"bridge":"cctp_v2","bridge_id":3,"source_chain":"base","dest_chain":chain,"dest_chain_id":chain_id,"input_token":d.usdc,"output_token":d.usdc,"input_amount":"50","min_output_amount":"50","output_amount":"50","recipient":safe,"sent_unix":sent,"state":"sent"})).unwrap();
         pending.cctp_route = Some(super::super::metadata::Route {
-            from_chain: 1,
-            to_chain: 8453,
+            from_chain: 8453,
+            to_chain: chain_id,
             source: d.clone(),
             destination: d,
             finality: super::super::metadata::Finality::Standard,
@@ -1193,10 +1219,10 @@ mod receipt_binding_tests {
             created_unix: sent,
             updated_unix: sent,
         };
-        let now = sent + 3_600;
+        let now = sent + off_s;
         let (found, _) = find_mint(&mut pending, &op, &providers, &settings, nonce, now).await;
         server.abort();
-        let (found, _) = found.expect("the arrival is inside the first search");
+        let (found, _) = found.unwrap_or_else(|| panic!("{chain}: not found after {off_s} s"));
         assert_eq!(found.amount, U256::from(50));
     }
 
