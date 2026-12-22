@@ -539,10 +539,12 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
     let approved_cap = original
         .and_then(|o| o.amount_cap)
         .filter(|a| Some(*a) != cap);
+    // What the send is checked against: the approved review's cap, also after fees fell.
+    let covered = original.and_then(|o| o.amount_cap).or(r.amount_cap);
     let mut value = json!({"scope":{"safe":r.identity.safe,"chain":r.chain,"chainId":r.identity.expected_chain_id,"address":r.identity.expected_safe},
   // The figures the owner reads, plain and rounded up; the exact base units stay in the
   // technical fields below.
-  "plain":plain_figures(r, cap),
+  "plain":plain_figures(r, cap, covered),
   "revision":revision,"approved":record.consent.as_ref().is_some_and(|c| c.approved),
   "fundingCapBaseUnits":cap.map(|c| c.to_string()),"available":r.shortfall.is_zero()&&record.status=="prepared"&&chrono::Utc::now().timestamp()<=r.expires_at,
   "reason":record.message.as_deref().unwrap_or(&r.reason),"route":route,"sourceAddress":source,"guardianAddress":r.guardian,"nativeSymbol":r.native_symbol,
@@ -644,14 +646,16 @@ fn plain_native(v: U256, symbol: &str) -> String {
     format!("{text} {symbol}")
 }
 /// The plan's owner-facing figures: what is sent, the fee, the reserve the agent keeps, and the
-/// most a refresh may send under the same approval.
-fn plain_figures(r: &Review, cap: Option<U256>) -> Value {
+/// most a refresh may send under the same approval. `atMost` is the most this approval can send,
+/// `covered`, the cap the send is checked against; null when nothing is sent.
+fn plain_figures(r: &Review, cap: Option<U256>, covered: Option<U256>) -> Value {
     let s = r.native_symbol.as_str();
     json!({
         "amount": plain_native(r.amount, s),
         "estimatedFee": plain_native(r.fee, s),
         "operatorReserve": plain_native(r.reserve, s),
         "fundingCap": cap.map(|c| plain_native(c, s)),
+        "atMost": covered.filter(|_| !r.amount.is_zero()).map(|c| plain_native(c, s)),
         "shortfall": (!r.shortfall.is_zero()).then(|| plain_native(r.shortfall, s)),
     })
 }
@@ -2907,7 +2911,7 @@ const NEEDS_GAS_AGAIN_NEXT: &str = "Read get_protection_plan again, show the use
 
 /// The refreshed plan went past what the approved plan covers. The agent's step, after a plain
 /// line naming what changed.
-const NEEDS_NEW_APPROVAL_NEXT: &str = "Show the user this new plan and call enable_guardian_protection with the revision it shows after they approve it.";
+const NEEDS_NEW_APPROVAL_NEXT: &str = "Show the user this new plan, with `plain.atMost` as the most this approval can send, and call enable_guardian_protection with the revision it shows after they approve it.";
 
 fn new_approval_next(gap: Option<ConsentGap>) -> String {
     let what = match gap {

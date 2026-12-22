@@ -24,6 +24,12 @@ it('shows Orbit’s words, the amount and the fee, and sends only on Approve',as
  expect(vi.mocked(consoleCall).mock.calls[0][1]).toEqual({...identity,revision:'r7'});
  expect(onDone).toHaveBeenCalled();
 });
+it('shows the most the approval can send next to the amount, and no such line when Orbit gives none',async()=>{
+ await act(async()=>{view=create(<ProtectionTopUp identity={identity} words={words} plan={{...plan,plain:{...plan.plain,atMost:'0.0113 ETH'}} as never} onDone={()=>{}}/>);});
+ expect(text()).toContain('At most with this approval');expect(text()).toContain('0.0113 ETH');
+ await act(async()=>{view.update(<ProtectionTopUp identity={identity} words={words} plan={{...plan,plain:{...plan.plain,atMost:null}} as never} onDone={()=>{}}/>);});
+ expect(text()).not.toContain('At most');
+});
 it('never offers Approve over a request still in flight, or a plan Orbit says it cannot pay here',async()=>{
  await act(async()=>{view=create(<ProtectionTopUp identity={identity} words={words} plan={{...plan,lastEnable:'pending'} as never} onDone={()=>{}}/>);});
  expect(button('Approve and turn on protection')).toBeUndefined();

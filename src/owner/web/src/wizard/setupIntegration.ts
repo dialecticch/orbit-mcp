@@ -82,7 +82,7 @@ export interface GuardianFundingPlan {
  /** Fees moved past what the setup approval covered; the explicit step is back. */
  outside_setup_approval?:boolean;
  /** The figures in plain words with the network's unit ("0.000751 ETH"), rounded up. */
- plain?:{amount?:string;estimatedFee?:string;operatorReserve?:string;fundingCap?:string;shortfall?:string}|null;
+ plain?:{amount?:string;estimatedFee?:string;operatorReserve?:string;fundingCap?:string;/** The most this approval can send. */ atMost?:string|null;shortfall?:string}|null;
  route:'already_funded'|'safe_permission'|'operator_native'|'operator_recovery';
  sourceAddress:string;guardianAddress:string;nativeSymbol:string;amountBaseUnits:string;
  operatorBalanceBaseUnits:string|null;operatorReserveBaseUnits:string;estimatedFeeBaseUnits:string;

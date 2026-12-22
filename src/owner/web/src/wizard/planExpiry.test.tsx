@@ -32,7 +32,7 @@ it('expiry and same-figure checks',()=>{
  expect(guardianPlanExpired({...base,expires_at:sec()+60})).toBe(false);
  expect(guardianPlanExpired(base)).toBe(false);
  expect(sameApprovedFigures(base,{...base,revision:'r2',estimatedFeeBaseUnits:'12'})).toBe(true);
- for(const change of [{amountBaseUnits:'1001'},{route:'operator_native'},{sourceAddress:'0x'+'9'.repeat(40)},{guardianAddress:'0x'+'9'.repeat(40)},{operatorReserveBaseUnits:'101'},{conversion:{amount:'1',asset:'USDC'}},{scope:{...scope,chainId:1}}])
+ for(const change of [{amountBaseUnits:'1001'},{route:'operator_native'},{sourceAddress:'0x'+'9'.repeat(40)},{guardianAddress:'0x'+'9'.repeat(40)},{operatorReserveBaseUnits:'101'},{conversion:{amount:'1',asset:'USDC'}},{plain:{atMost:'0.0113 ETH'}},{scope:{...scope,chainId:1}}])
   expect(sameApprovedFigures(base,{...base,...change} as GuardianFundingPlan)).toBe(false);
 });
 

@@ -6,7 +6,7 @@
 import {useEffect,useRef,useState} from 'react';
 import {consoleCall,type WatchdogIdentity} from '../api';
 
-export interface TopUpPlan {revision:string;available:boolean;route?:string;lastEnable?:string;expires_at?:number;plain?:{amount?:string|null;estimatedFee?:string|null}|null}
+export interface TopUpPlan {revision:string;available:boolean;route?:string;lastEnable?:string;expires_at?:number;plain?:{amount?:string|null;estimatedFee?:string|null;/** The most this approval can send. */ atMost?:string|null}|null}
 const refusalWords=(e:unknown):string=>{
  const x=e as {status?:number;data?:{owner_words?:unknown};body?:{data?:{owner_words?:unknown}}}|null;
  const w=x?.body?.data?.owner_words??x?.data?.owner_words;
@@ -31,10 +31,10 @@ export function ProtectionTopUp({identity,words,plan,note,onDone,onCheck,onPlanC
   }catch(e){if(onPlanChanged&&planChanged(e))onPlanChanged(refusalWords(e));else setLine(refusalWords(e));}
   finally{sending.current=false;setBusy(false);}
  };
- const amount=plan?.plain?.amount,fee=plan?.plain?.estimatedFee;
+ const amount=plan?.plain?.amount,fee=plan?.plain?.estimatedFee,atMost=plan?.plain?.atMost;
  return <div className="protection-topup" data-protection-topup="">
   <p role="status">{words}</p>
-  {(amount||fee)&&<dl className="readable-details">{amount&&<div><dt>For your protection wallet</dt><dd>{amount}</dd></div>}{fee&&<div><dt>Estimated network fee</dt><dd>{fee}</dd></div>}</dl>}
+  {(amount||fee)&&<dl className="readable-details">{amount&&<div><dt>For your protection wallet</dt><dd>{amount}</dd></div>}{amount&&atMost&&<div><dt>At most with this approval</dt><dd>{atMost}</dd></div>}{fee&&<div><dt>Estimated network fee</dt><dd>{fee}</dd></div>}</dl>}
   {inFlight?<p className="small muted">Your last request to turn on protection is still being confirmed. This usually takes under a minute.</p>
    :plan&&<div className="actions"><button type="button" className="primary" disabled={busy||!plan.available} onClick={()=>void approve()}>{busy?'Turning on protection…':plan.route==='already_funded'?'Turn on protection':'Approve and turn on protection'}</button></div>}
   {line&&<p className="small" role="status">{line}</p>}

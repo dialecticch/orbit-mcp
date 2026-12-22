@@ -769,6 +769,33 @@ async fn the_cap_falls_with_gas_and_never_rises_past_the_approved_one() {
     assert!(f.rpc.lock().unwrap().sends.is_empty());
 }
 
+/// `plain.atMost` is the cap the send is checked against: on a first plan, after gas fell under
+/// the same revision (where the plan's own cap is lower), and absent when nothing is sent.
+#[tokio::test]
+async fn the_most_an_approval_can_send_is_shown() {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().root = B256::ZERO;
+    fresh_plan(&f).await;
+    let approved = expire_latest(&f);
+    let checked = latest_review(&f).amount_cap.unwrap();
+    let shown = json!(plain_native(checked, "ETH"));
+    let (id_, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    assert_eq!(public(id_, &record, None)["plain"]["atMost"], shown);
+
+    f.rpc.lock().unwrap().gas_price = GWEI / 4;
+    let low = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(low["revision"], json!(approved), "{low}");
+    assert_ne!(low["plain"]["fundingCap"], shown, "its own cap fell: {low}");
+    assert_eq!(low["plain"]["atMost"], shown, "{low}");
+    let (_, record) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+    assert_eq!(record.consent.unwrap().original.amount_cap, Some(checked));
+
+    f.rpc.lock().unwrap().guardian_balance = Some(reserve_at(10 * GWEI));
+    let funded = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(funded["amountBaseUnits"], json!("0"), "{funded}");
+    assert!(funded["plain"]["atMost"].is_null(), "{funded}");
+}
+
 /// Through enable, after gas fell, the refresh stays under the approval and sends one transfer
 /// within the lower cap, signed at today's bid; never more than the approved cap.
 #[tokio::test]

@@ -311,6 +311,15 @@ it('waits quietly for the guardian gas, in Orbit’s words',async()=>{
 });
 // When the gas arrived through the spending plan (already_funded + nothing_to_send), nothing is sent and
 // no consent is needed, so protection turns on with no click, even after an earlier "waiting for gas" refusal.
+it('the protection step shows the most the approval can send before the button, and no such line when nothing is sent',async()=>{
+ const {renderToStaticMarkup}=await import('react-dom/server');
+ const {GuardianPlanView}=await import('./SetupFunding');
+ const html=(p:object)=>renderToStaticMarkup(<GuardianPlanView plan={{...plan,plain:{amount:'0.00376 ETH',atMost:'0.0113 ETH'},...p} as never} busy={false} pending={false} onEnable={()=>{}} onCheck={()=>{}}/>);
+ const sends=html({});
+ expect(sends).toContain('At most 0.0113 ETH with this approval.');
+ expect(sends.indexOf('At most')).toBeLessThan(sends.indexOf('Approve and turn on protection'));
+ expect(html({route:'already_funded',plain:{amount:'0 ETH',atMost:null}})).not.toContain('At most');
+});
 it('turns protection on by itself once the gas arrived, even after a waiting refusal',async()=>{
  const arrived={...plan,route:'already_funded',already_approved_by:'nothing_to_send',lastEnable:'refused',revision:'r9'} as unknown as GuardianFundingPlan;
  const enable=vi.fn(async()=>{});
