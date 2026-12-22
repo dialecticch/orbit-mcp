@@ -1693,6 +1693,88 @@ async fn two_empty_answers_never_clear_a_hypercore_fact() {
     assert!(paused_now(dir.path(), "base").is_err());
 }
 
+/// A pause recorded because a HyperCore price moved between two reads lifts at the next re-check,
+/// though the price keeps moving.
+#[tokio::test]
+async fn a_pause_over_a_moved_price_lifts_at_the_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let spot = alloy::primitives::address!("0000000000000000000000000000000000000808");
+    let input = 107u32.abi_encode();
+    let priced = |price: u64| {
+        let s = endpoint(5);
+        s.lock()
+            .unwrap()
+            .calls
+            .insert((spot, input.clone()), price.abi_encode());
+        s
+    };
+    set_test_references(vec![rpc::serve(priced(65_135_000)).await]);
+    let configured = crate::chain::provider_from_endpoints(
+        &[rpc::serve(priced(65_101_000)).await],
+        "configured",
+    )
+    .unwrap();
+    record_contradiction(
+        dir.path(),
+        "base",
+        SAFE,
+        &binding(ENDPOINTS, MODULE),
+        chrono::Utc::now().timestamp() - 5,
+        "a HyperCore read differs",
+        SOURCE_ACTION_CORE,
+        &crate::reads::pinned_call::core_fact(spot, &input),
+    )
+    .await;
+    let report = recheck_as(dir.path(), &configured, false, Some(OPERATOR)).await;
+    assert!(report.lifted, "{report:?}");
+    // With one more recorded difference, the pause stays, whichever check runs.
+    let since = chrono::Utc::now().timestamp() - 5;
+    let other = crate::reads::pinned_call::core_fact(
+        alloy::primitives::address!("0000000000000000000000000000000000000813"),
+        &[0x01, 0x02],
+    );
+    let price = crate::reads::pinned_call::core_fact(spot, &input);
+    let pause = async |facts: &[&String]| {
+        for fact in facts {
+            record_contradiction(
+                dir.path(),
+                "base",
+                SAFE,
+                &binding(ENDPOINTS, MODULE),
+                since,
+                "a HyperCore read differs",
+                SOURCE_ACTION_CORE,
+                fact,
+            )
+            .await;
+        }
+    };
+    pause(&[&price, &other]).await;
+    let report = recheck_as(dir.path(), &configured, false, Some(OPERATOR)).await;
+    assert!(!report.lifted, "{report:?}");
+    assert_eq!(pause_facts(dir.path(), "base", SAFE), vec![other.clone()]);
+    // The background check lifts a pause that is only about prices, and nothing else.
+    let background = async || {
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        record_outcome_bound(
+            dir.path(),
+            "base",
+            SAFE,
+            Some(&binding(ENDPOINTS, MODULE)),
+            chrono::Utc::now().timestamp(),
+            &SpotOutcome::Agreed,
+        );
+    };
+    pause(&[&price]).await;
+    background().await;
+    assert_eq!(pause_facts(dir.path(), "base", SAFE), vec![other]);
+    std::fs::remove_file(dir.path().join("rpc-divergence.json")).unwrap();
+    pause(&[&price]).await;
+    assert!(paused_now(dir.path(), "base").is_err());
+    background().await;
+    assert!(paused_now(dir.path(), "base").is_ok());
+}
+
 /// The HyperCore closed marker clears only by the full HyperCore re-read,
 /// never by anything else the re-check does.
 #[tokio::test]

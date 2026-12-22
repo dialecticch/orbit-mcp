@@ -268,6 +268,32 @@ async fn raw_eth_call(
         .ok_or_else(|| fail("answer carried no result".into()))
 }
 
+/// L1Read `markPx`, `oraclePx` and `spotPx`.
+pub const MARK_PRICE: Address =
+    alloy::primitives::address!("0000000000000000000000000000000000000806");
+pub const ORACLE_PRICE: Address =
+    alloy::primitives::address!("0000000000000000000000000000000000000807");
+pub const SPOT_PRICE: Address =
+    alloy::primitives::address!("0000000000000000000000000000000000000808");
+
+/// The HyperCore reads that nodes answer with the exchange's newest state, whatever block is asked
+/// for (measured: the same block gave a different answer seconds later). Two honest connections can
+/// differ on them, so a difference is never a contradiction: the order is judged by the stricter
+/// answer instead. Every read not named here is compared exactly.
+pub fn follows_the_market(to: Address) -> bool {
+    [MARK_PRICE, ORACLE_PRICE, SPOT_PRICE].contains(&to)
+}
+
+/// A usable answer to one of the [`follows_the_market`] reads: a price above zero.
+pub fn market_answer_is_valid(to: Address, bytes: &[u8]) -> bool {
+    follows_the_market(to) && price_in(bytes).is_some()
+}
+
+fn price_in(bytes: &[u8]) -> Option<u64> {
+    use alloy::sol_types::SolValue;
+    u64::abi_decode(bytes).ok().filter(|p| *p > 0)
+}
+
 /// What a confirming task checks its pinned reads against.
 #[derive(Clone)]
 enum Confirm {
@@ -410,6 +436,34 @@ pub async fn pinned_call(
     pinned_call_passes(ep, to, input, block, true).await
 }
 
+/// The lower and the higher answer to one [`follows_the_market`] price: the configured connection's
+/// and the reference's. The caller uses whichever is stricter at each place, so an order passes only
+/// if it passes with both. Equal when no reference answered (unconfirmed, as any pinned read) or
+/// outside a confirming task. A price either side gives as zero or unreadable is an error.
+pub async fn pinned_price(
+    ep: &PinnedEndpoints<'_>,
+    to: Address,
+    input: Bytes,
+    block: u64,
+) -> Result<(u64, u64), PinnedReadError> {
+    let pass = SecondPass {
+        pause: SECOND_PASS_PAUSE,
+        budget: SECOND_PASS_BUDGET,
+    };
+    let (ours, theirs) = pinned_pair_timed(ep, to, input, block, Some(pass)).await?;
+    let read = |bytes: &Bytes| {
+        price_in(bytes).ok_or_else(|| PinnedReadError {
+            to,
+            block,
+            attempts: vec!["the price is zero or unreadable".into()],
+            node_side: false,
+        })
+    };
+    let ours = read(&ours)?;
+    let theirs = theirs.as_ref().map_or(Ok(ours), read)?;
+    Ok((ours.min(theirs), ours.max(theirs)))
+}
+
 /// One read at `block` on the primary, then every configured endpoint, with no reference
 /// confirmation and no second pass: for a caller that compares the answer itself (issue 264: a
 /// node that refuses a HyperCore read at an explicit block number with "out of gas" is passed over
@@ -462,6 +516,27 @@ async fn pinned_call_timed(
     block: u64,
     second_pass: Option<SecondPass>,
 ) -> Result<Bytes, PinnedReadError> {
+    match pinned_pair_timed(ep, to, input, block, second_pass).await? {
+        (ours, None) => Ok(ours),
+        // A price is read with [`pinned_price`], which hands both answers on.
+        (_, Some(_)) => Err(PinnedReadError {
+            to,
+            block,
+            attempts: vec!["the market moved between two reads".into()],
+            node_side: false,
+        }),
+    }
+}
+
+/// The configured connection's answer and, for a [`follows_the_market`] read the reference answered
+/// differently, the reference's.
+async fn pinned_pair_timed(
+    ep: &PinnedEndpoints<'_>,
+    to: Address,
+    input: Bytes,
+    block: u64,
+    second_pass: Option<SecondPass>,
+) -> Result<(Bytes, Option<Bytes>), PinnedReadError> {
     let refuse = |why: &str| PinnedReadError {
         to,
         block,
@@ -477,13 +552,13 @@ async fn pinned_call_timed(
     let got = pinned_call_unconfirmed(ep, to, input.clone(), block, second_pass).await?;
     let input_key = input.to_vec();
     let Some(confirm) = confirm else {
-        return Ok(got);
+        return Ok((got, None));
     };
     let reference = match confirm {
         Confirm::NotYet => {
             return Err(refuse("Orbit's reference connection was not established"));
         }
-        Confirm::Unavailable => return Ok(got),
+        Confirm::Unavailable => return Ok((got, None)),
         Confirm::With(reference) => reference,
     };
     let want = tokio::time::timeout(
@@ -496,7 +571,12 @@ async fn pinned_call_timed(
     match want {
         Ok(Ok(bytes)) if bytes == got => {
             mark_agreed(core_fact(to, &input_key));
-            Ok(bytes)
+            Ok((bytes, None))
+        }
+        // Neither agreed nor contradicted: both answers go on to the caller.
+        Ok(Ok(bytes)) if !bytes.is_empty() && follows_the_market(to) => {
+            tracing::info!(%to, block, ours = %got, reference = %bytes, "two answers to a read that follows the market; the stricter one counts");
+            Ok((got, Some(bytes)))
         }
         // `0x` is a node that does not serve this read (as above): no answer.
         Ok(Ok(bytes)) if !bytes.is_empty() => {
@@ -512,7 +592,7 @@ async fn pinned_call_timed(
         _ => {
             tracing::debug!(%to, block, "the reference did not answer a pinned read; unconfirmed");
             mark_unconfirmed();
-            Ok(got)
+            Ok((got, None))
         }
     }
 }
