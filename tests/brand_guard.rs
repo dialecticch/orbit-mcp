@@ -276,6 +276,12 @@ const ALLOW: &[(&str, &str, &str, &str)] = &[
         "the same fixture file, created by the scrubber's test",
     ),
     (
+        "src/access_code.rs",
+        "beta",
+        "https://orbit.dialectic.com/beta",
+        "the address of the public page where a person without an access code joins the list",
+    ),
+    (
         "src/owner/web/src/console/fixtures/starter-kit-details18.json",
         "Kit",
         "No curator feed \\u2014 your Kit reads the oracles directly.",

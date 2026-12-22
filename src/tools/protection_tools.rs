@@ -1328,6 +1328,12 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
         .is_ok_and(|o| o["healthy"] == true);
     if v["completion_confirmed"] == true && !healthy_now {
         v["completion_confirmed"] = json!(false);
+        if v["reason"] == PROTECTION_ON {
+            v["reason"] = json!(PROTECTION_NOT_CONFIRMED_NOW);
+        }
+        if v["next"] == PROTECTION_ON_NEXT {
+            v["next"] = json!(PROTECTION_NOT_CONFIRMED_NEXT);
+        }
     }
     // A failed start is history once the watchdog runs healthy: the flag says what is true now.
     if healthy_now {
@@ -2393,11 +2399,8 @@ impl Service {
             .can_act();
         if body["status"] == "healthy" && monitoring["healthy"] == true && funded {
             record.status = "confirmed".into();
-            record.message = Some(confirmed_words());
-            record.next = Some(
-                "Protection is on. Now `get_onboarding_status` and give the completion summary."
-                    .into(),
-            );
+            record.message = Some(PROTECTION_ON.into());
+            record.next = Some(PROTECTION_ON_NEXT.into());
             Ok(())
         } else {
             Err(AWAITING_CYCLE.into())
@@ -2443,11 +2446,8 @@ impl Service {
             record.next = Some(NEEDS_GAS_AGAIN_NEXT.into());
         } else if crate::watchdog_settings::overview(&ctx.settings, &identity)?["healthy"] == true {
             record.status = "confirmed".into();
-            record.message = Some(confirmed_words());
-            record.next = Some(
-                "Protection is on. Now `get_onboarding_status` and give the completion summary."
-                    .into(),
-            );
+            record.message = Some(PROTECTION_ON.into());
+            record.next = Some(PROTECTION_ON_NEXT.into());
         } else {
             record.message = Some(AWAITING_CYCLE.into());
         }
@@ -2668,14 +2668,14 @@ fn watchdog_failed(record: &mut Record, identity: &Identity, failure: &WatchdogS
     ));
 }
 
-/// What a confirmation proves: one check, at one time. Whether it still holds is
-/// `completion_confirmed`, read live.
-fn confirmed_words() -> String {
-    format!(
-        "Guardian reserve and one fresh watchdog check of this Safe were verified at {}. Whether protection is on now is read live each time (completion_confirmed).",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
-    )
-}
+/// Said when the watchdog's check of this Safe confirmed protection. It is stored with the enable,
+/// so [`with_live_state`] replaces it whenever the watchdog isn't confirming now.
+const PROTECTION_ON: &str = "Protection is on. It watches your wallet from this computer and can pause your agent if something looks wrong.";
+const PROTECTION_NOT_CONFIRMED_NOW: &str = "Protection was turned on, but Orbit can't confirm it is running right now. Ask your agent to check it.";
+/// The matching `next`, stored and replaced the same way.
+const PROTECTION_ON_NEXT: &str =
+    "Protection is on. Now `get_onboarding_status` and give the completion summary.";
+const PROTECTION_NOT_CONFIRMED_NEXT: &str = "Orbit can't confirm the watchdog right now. Read watchdog_now and follow its fix, then `get_onboarding_status`. Don't tell the user protection is on until it is confirmed.";
 
 /// When one step of a reviewed plan stops being sendable. The conversion swap is held to its quote's
 /// life (`expires_at` was cut to it); every other step, the top-up after the swap included, to the
@@ -2969,7 +2969,7 @@ mod protection_recovery_tests {
                 relay_fee_cap: None,
                 top_up: None,
             })
-            .starts_with("Up to 0.0008 ETH to your guardian")
+            .starts_with("Up to 0.0008 ETH to your protection wallet")
         );
         // The hash binds every limit.
         let mut other = l.clone();
@@ -3890,6 +3890,7 @@ mod protection_recovery_tests {
         .unwrap();
         let done = f.recover(revision).await.unwrap();
         assert_eq!(done["completion_confirmed"], true, "{done}");
+        assert_eq!(done["reason"], PROTECTION_ON, "{done}");
         assert_eq!(load(f.dir.path(), revision).unwrap().status, "confirmed");
         assert!(
             done["next"]
@@ -3905,6 +3906,8 @@ mod protection_recovery_tests {
             .unwrap();
         let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
         assert_eq!(plan["completion_confirmed"], false, "{plan}");
+        assert_ne!(plan["reason"], PROTECTION_ON, "{plan}");
+        assert_ne!(plan["next"], PROTECTION_ON_NEXT, "{plan}");
         assert_eq!(plan["watchdog_now"]["status"], "missing", "{plan}");
         assert!(
             plan["watchdog_now"]["detail"]

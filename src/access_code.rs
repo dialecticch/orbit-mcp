@@ -26,10 +26,13 @@ pub const NEEDED_CODE: &str = "access_code_needed";
 /// The stage id in `get_onboarding_status`.
 pub const STAGE: &str = "access_code";
 
-// ── owner wording (no HTTP, no codes, no "curator") ─────────────────────────
+// ── owner wording (no HTTP errors, no codes, no "curator") ─────────────────────────
 pub const INVALID: &str = "That code isn't valid. Nothing was charged.";
-pub const NEEDS_ACCESS: &str =
-    "That code doesn't give access yet. Do you have an Orbit access code?";
+/// The same answer during setup, where a person without a code gets the way to one.
+pub const INVALID_AT_SETUP: &str = "That code isn't valid. Check it and send it again. If you \
+     don't have a code, you can join the list at https://orbit.dialectic.com/beta.";
+pub const NEEDS_ACCESS: &str = "That code doesn't give access yet. If you have another Orbit \
+     access code, send it; if not, you can join the list at https://orbit.dialectic.com/beta.";
 pub const TRY_LATER: &str = "Orbit couldn't check the code right now. Try again in a few minutes.";
 pub const SLOW_DOWN: &str = "Too many tries. Wait a few minutes, then try again.";
 pub const ACCEPTED: &str = "Thanks, that access code works. Setup can start.";
@@ -90,8 +93,8 @@ pub const COUNTRY_REMEMBERED_NEXT: &str = "Relay this sentence to the owner exac
 /// A keyed data read answered 403 `access_code_required`.
 pub const DATA_REQUIRED: &str = "This key needs an access code. Ask the Orbit team for one.";
 /// Every gated setup step's refusal.
-pub const NEEDED_REFUSAL: &str =
-    "An access code is needed before setup can start. Nothing was changed.";
+pub const NEEDED_REFUSAL: &str = "An access code is needed before setup can start. If you don't have one, you can join the \
+     list at https://orbit.dialectic.com/beta. Nothing was changed.";
 /// The stage's `next` for the agent.
 pub const STAGE_NEXT: &str = "Setup starts with the access code. If the owner's message already \
      contains an access code, pass it to record_access_code as they typed it and do not ask. \
@@ -146,7 +149,7 @@ impl CheckOutcome {
         match self {
             Self::Accepted => ACCEPTED,
             Self::NeedsAccessCode => NEEDS_ACCESS,
-            Self::Invalid => INVALID,
+            Self::Invalid => INVALID_AT_SETUP,
             Self::TryLater => TRY_LATER,
             Self::SlowDown => SLOW_DOWN,
             Self::CountryNotSupported => COUNTRY_NOT_SUPPORTED,
@@ -2000,7 +2003,7 @@ mod tests {
              Nothing was created or charged. If you live elsewhere and are travelling, set Orbit \
              up once you're home."
         );
-        assert_ne!(out.message(), INVALID);
+        assert_ne!(out.message(), INVALID_AT_SETUP);
     }
 
     /// The perk re-check before a paid package names that package's Safe and

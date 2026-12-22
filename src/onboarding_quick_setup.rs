@@ -265,8 +265,11 @@ pub const QUICK_SETUP_LOCK_CAVEAT: &str = "The owner page (owner-serve) and CLI 
 /// The `next` after inputs are recorded names the one tool to call
 /// now; the shell form and the lock caveat ride as `command_alternative`.
 pub fn inputs_recorded_next() -> &'static str {
-    "Your wallets and approval threshold are recorded. Now `run_quick_setup` on this chain; it deploys the Safe and module and stops only when the user must act."
+    "The owner's answers are recorded. If they changed a package, record that with select_setup_packages first. Then run_quick_setup on this chain: it answers with any gas to send. Once the gas is there, ask the owner \"Start?\" and only then call it with owner_started: true. It creates the Safe; the owner's setup approval creates the module."
 }
+
+/// The same for a network added to a running Orbit, whose run doesn't wait for "Start?".
+pub const INPUTS_RECORDED_ADD_NETWORK_NEXT: &str = "The owner's answers are recorded. If they changed a package, record that with select_setup_packages first. Then run_quick_setup on this chain: it answers with any gas that is missing, and creates the Safe once it is there. The owner's setup approval creates the module.";
 
 pub fn run_instruction(
     chain: &str,
@@ -734,9 +737,11 @@ mod tests {
                 .ends_with("no command applies until that is resolved")
         );
         assert!(
-            v.next.why.as_deref().unwrap().starts_with(
-                "safe_deployed REFUSES to advance — what was recorded and what is true disagree."
-            ),
+            v.next
+                .why
+                .as_deref()
+                .unwrap()
+                .starts_with("Setup is paused: your wallet doesn't match what was recorded."),
             "{:?}",
             v.next.why
         );

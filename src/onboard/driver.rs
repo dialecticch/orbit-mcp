@@ -94,9 +94,9 @@ pub fn next_action(verdicts: &[(QuickSetupState, StepVerdict)]) -> NextAction {
                 return NextAction::Halt {
                     state,
                     why: format!(
-                        "{} REFUSES to advance — what was recorded and what is true disagree. \
-                         Recorded: {}. Actual: {}. Resolve this by hand.",
-                        state.label(),
+                        "Setup is paused: your wallet doesn't match what was recorded. \
+                         Recorded: {}. Found: {}. Nothing more was sent. Ask your agent to check \
+                         it before continuing.",
                         receipt_says.trim_end_matches('.'),
                         chain_says.trim_end_matches('.'),
                     ),
@@ -221,7 +221,16 @@ mod tests {
         ));
         let action = next_action(&v);
         assert!(!action.runs_the_step());
-        assert!(matches!(action, NextAction::Halt { .. }));
+        let NextAction::Halt { state, why } = action else {
+            panic!("expected Halt, got {action:?}")
+        };
+        assert_eq!(state, QuickSetupState::SafeDeployed);
+        assert_eq!(
+            why,
+            "Setup is paused: your wallet doesn't match what was recorded. Recorded: receipt \
+             records 0xAAA. Found: nothing is deployed there. Nothing more was sent. Ask your \
+             agent to check it before continuing."
+        );
     }
 
     /// A step nobody asked about is not a step that may run.

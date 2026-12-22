@@ -259,11 +259,7 @@ fn the_tool_answer_masks_the_code_and_names_each_state() {
             "needs_access_code",
             crate::access_code::NEEDS_ACCESS,
         ),
-        (
-            Invalid,
-            "invalid",
-            "That code isn't valid. Nothing was charged.",
-        ),
+        (Invalid, "invalid", crate::access_code::INVALID_AT_SETUP),
         (
             TryLater,
             "try_later",

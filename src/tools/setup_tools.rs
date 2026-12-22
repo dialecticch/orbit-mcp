@@ -1537,7 +1537,24 @@ impl Service {
                 };
                 #[cfg(not(feature = "write"))]
                 let (working_kit, corridor_in) = (false, false);
-                reports.push(if working_kit && !corridor_in {
+                // The owner's approval may already be out: nothing is prepared a second time.
+                #[cfg(feature = "write")]
+                let approval_prepared = super::finalize_setup::first_setup_prepared(
+                    &self.settings().state_dir(),
+                    name,
+                    &cfg,
+                );
+                #[cfg(not(feature = "write"))]
+                let approval_prepared = false;
+                let no_safe_yet = crate::onboard::context::is_placeholder(&cfg);
+                reports.push(if no_safe_yet || approval_prepared {
+                    crate::setup::unrooted_setup_under_way_report(
+                        name,
+                        &cfg.chain,
+                        &why,
+                        approval_prepared && !no_safe_yet,
+                    )
+                } else if working_kit && !corridor_in {
                     crate::setup::unrooted_first_sitting_incomplete_report(name, &cfg.chain, &why)
                 } else if working_kit {
                     crate::setup::unrooted_working_kit_report(name, &cfg.chain, &why)
@@ -1876,6 +1893,7 @@ impl Service {
             // (its own check passes on the forked post-state) or it is refused.
             #[cfg(feature = "write")]
             self.simulate_fixes(name, &cfg, &mut report).await;
+            crate::setup::name_the_approval_first(&mut report);
             // Record the verdict: the only production place a `SetupReport` exists, so
             // the only place that can hand the onboarding status a real `ready` to carry.
             // Recorded here rather than at `assemble` so it reflects the report as shipped

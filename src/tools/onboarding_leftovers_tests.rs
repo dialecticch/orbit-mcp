@@ -100,7 +100,7 @@ async fn recorded_inputs_echo_what_was_stored_and_ask_the_wait_first() {
     let next = v["next"].as_str().unwrap();
     assert!(next.contains("module_wait.question"), "{next}");
     assert!(next.contains("module_cooldown_seconds"), "{next}");
-    assert!(next.contains("run_quick_setup"), "{next}");
+    assert!(next.contains("follow that answer's next"), "{next}");
 
     // Answered: echoed, and nothing is left to ask.
     let v = json(
@@ -113,6 +113,104 @@ async fn recorded_inputs_echo_what_was_stored_and_ask_the_wait_first() {
     assert_eq!(
         v["next"],
         crate::onboarding_quick_setup::inputs_recorded_next()
+    );
+}
+
+fn surface(name: &str, chain: Option<&str>) -> Parameters<RecordOnboardingSurfaceArgs> {
+    Parameters(RecordOnboardingSurfaceArgs {
+        surface: name.into(),
+        chain: chain.map(str::to_owned),
+        browser_access: None,
+        browser_evidence: None,
+    })
+}
+
+/// A new install with nothing recorded yet.
+async fn blank_service(dir: &std::path::Path) -> Service {
+    offline_service_with(dir, |s| {
+        for m in s.machines.values_mut() {
+            m.safe = alloy::primitives::Address::ZERO;
+        }
+    })
+    .await
+}
+
+/// With one network to start on, choosing chat records it in the same call, and the owner is told
+/// once.
+#[tokio::test]
+async fn choosing_chat_records_the_only_starting_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = blank_service(dir.path()).await;
+    let v = json(
+        svc.record_onboarding_surface(surface("chat", None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(v["chain"], "base", "{v}");
+    assert_eq!(
+        crate::onboard::surface::load_chain(&svc.settings().state_dir()).as_deref(),
+        Some("base")
+    );
+    let next = v["next"].as_str().unwrap();
+    assert!(
+        next.starts_with("Initial setup runs on Base; Ethereum (mainnet)"),
+        "{next}"
+    );
+    assert!(next.contains("create_operator_keystore"), "{next}");
+    assert!(!next.contains("record_onboarding_surface"), "{next}");
+
+    // The wizard asks for its own choices, and an install with a Safe has nothing to start.
+    let dir = tempfile::tempdir().unwrap();
+    let svc = blank_service(dir.path()).await;
+    let v = json(
+        svc.record_onboarding_surface(surface("wizard", None))
+            .await
+            .unwrap(),
+    );
+    assert!(v["chain"].is_null(), "{v}");
+    let dir = tempfile::tempdir().unwrap();
+    let svc = offline_service(dir.path()).await;
+    let v = json(
+        svc.record_onboarding_surface(surface("chat", None))
+            .await
+            .unwrap(),
+    );
+    assert!(v["chain"].is_null(), "{v}");
+}
+
+/// Moving from the page to chat goes on from where setup was: once the agent's key exists, nobody
+/// is told to create it again.
+#[tokio::test]
+async fn moving_to_chat_does_not_start_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = blank_service(dir.path()).await;
+    svc.record_onboarding_surface(surface("wizard", Some("base")))
+        .await
+        .unwrap();
+    let before = json(
+        svc.record_onboarding_surface(surface("chat", None))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        before["next"]
+            .as_str()
+            .unwrap()
+            .contains("Create the operator key now"),
+        "{before}"
+    );
+    let keystore = svc.settings().state_dir().join("keystore");
+    std::fs::create_dir_all(&keystore).unwrap();
+    std::fs::write(keystore.join("operator.json"), "{}").unwrap();
+    let after = json(
+        svc.record_onboarding_surface(surface("chat", None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        after["next"],
+        crate::onboard::linear::CONTINUE_IN_CHAT,
+        "{after}"
     );
 }
 

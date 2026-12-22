@@ -30,8 +30,8 @@ fn at_the_mandate(generation: serde_json::Value) -> (Option<String>, String) {
 }
 
 /// A run that stops at the mandate while no proposal exists asks
-/// nobody to sign. It names the four questions, propose_global_mandate,
-/// then the present call.
+/// nobody to sign. It asks only for the answers that are missing, then names
+/// propose_global_mandate and the present call.
 #[test]
 fn no_proposal_means_nothing_to_sign_and_names_the_real_step() {
     let (stopped, next) = at_the_mandate(serde_json::json!({
@@ -47,7 +47,8 @@ fn no_proposal_means_nothing_to_sign_and_names_the_real_step() {
         "{stopped}"
     );
     for step in [
-        "four profile questions",
+        "how much value",
+        "which preset",
         "propose_global_mandate",
         "present_mandate_for_signing",
     ] {
@@ -57,6 +58,29 @@ fn no_proposal_means_nothing_to_sign_and_names_the_real_step() {
         next.find("propose_global_mandate") < next.find("present_mandate_for_signing"),
         "{next}"
     );
+}
+
+/// Answers that are recorded are not asked for again when the draft failed for another reason:
+/// the reason is said instead.
+#[test]
+fn a_failed_draft_says_why_and_asks_nothing_again() {
+    let (stopped, next) = at_the_mandate(serde_json::json!({
+        "generated": false, "why": "the package's market couldn't be read."
+    }));
+    assert_eq!(
+        stopped.unwrap(),
+        crate::onboard::corridor::mandate_not_drafted_stop()
+    );
+    assert!(
+        next.starts_with(
+            "Orbit couldn't draft the limits: the package's market couldn't be read. Fix that"
+        ),
+        "{next}"
+    );
+    assert!(next.contains("run_quick_setup"), "{next}");
+    for asked in ["four profile questions", "how much value", "which preset"] {
+        assert!(!next.contains(asked), "{asked}: {next}");
+    }
 }
 
 /// A proposal that is already pending keeps the signing stop and
