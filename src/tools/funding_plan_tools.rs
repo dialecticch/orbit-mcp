@@ -2122,6 +2122,10 @@ impl Service {
 mod tests;
 
 #[cfg(test)]
+#[path = "funding_plan_busy_tests.rs"]
+mod busy_tests;
+
+#[cfg(test)]
 #[path = "funding_plan_refusal_tests.rs"]
 mod refusal_tests;
 

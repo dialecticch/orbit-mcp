@@ -2480,6 +2480,8 @@ pub(crate) mod tests {
         /// The deposit simulation's answer can't be read (a transport error, not a
         /// node's error body).
         call_garbled: bool,
+        /// The pending nonce counts what was sent.
+        nonce_follows_sends: bool,
     }
 
     #[derive(Default)]
@@ -2557,6 +2559,8 @@ pub(crate) mod tests {
                     word(chain.latest_nonce)
                 } else if req["params"][1] == "finalized" {
                     word(chain.finalized_nonce.unwrap_or(7))
+                } else if chain.nonce_follows_sends {
+                    word(7 + chain.sends.len() as u128)
                 } else {
                     word(7)
                 }
@@ -2676,6 +2680,10 @@ pub(crate) mod tests {
             base.call_error = error.map(str::to_owned);
             base.call_checks_value = checks_value;
             base.balance_error = balance_error;
+        }
+        /// The source network counts each broadcast in the pending nonce.
+        pub(crate) fn count_base_sends_in_the_nonce(&self) {
+            self.stub.lock().unwrap().base.nonce_follows_sends = true;
         }
         /// The deposit simulation's answer is unreadable.
         pub(crate) fn set_base_call_garbled(&self) {

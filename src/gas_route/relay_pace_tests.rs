@@ -35,7 +35,7 @@ const TWO: [&str; 2] = ["hyperevm", "mainnet"];
 const BOUND: Duration = Duration::from_secs(25);
 
 #[derive(Default)]
-struct Relay {
+pub(crate) struct Relay {
     api_base: String,
     /// Five answers in a sliding minute; `None` answers everything.
     limit: Option<Limit>,
@@ -48,7 +48,7 @@ struct Relay {
     price: u128,
 }
 
-type Shared = Arc<Mutex<Relay>>;
+pub(crate) type Shared = Arc<Mutex<Relay>>;
 
 fn quote(req: &Value, value: U256) -> Value {
     let user: Address = req["user"].as_str().unwrap().parse().unwrap();
@@ -73,7 +73,7 @@ fn quote(req: &Value, value: U256) -> Value {
 
 /// The gas-route fixture (Base and HyperEVM) with three more networks behind one stand-in, and a
 /// Relay that keeps `limit`.
-async fn setup(limit: bool) -> (Fixture, Shared) {
+pub(crate) async fn setup(limit: bool) -> (Fixture, Shared) {
     use axum::response::IntoResponse as _;
     use axum::{Json, extract::Path, extract::State, http::StatusCode, routing::post};
     let relay: Shared = Arc::new(Mutex::new(Relay {
@@ -116,7 +116,11 @@ async fn setup(limit: bool) -> (Fixture, Shared) {
                         "eth_chainId" => format!("{id:#x}"),
                         "eth_gasPrice" => format!("{:#x}", s.lock().unwrap().price),
                         "eth_getBalance" => "0x0".to_owned(),
-                        method => panic!("unexpected RPC {method}"),
+                        // A setup estimate asks for more; it is left without an answer.
+                        _ => {
+                            return Json(json!({ "jsonrpc": "2.0", "id": req["id"],
+                                "error": { "code": -32601, "message": "not served" } }));
+                        }
                     };
                     Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": result }))
                 },
@@ -163,7 +167,7 @@ async fn offer(f: &Fixture, to: &str) -> Value {
 }
 
 /// Move this stand-in's clock on.
-fn pass(f: &Fixture, seconds: u64) {
+pub(crate) fn pass(f: &Fixture, seconds: u64) {
     *held(&MOVED).entry(f.routes.api_base.clone()).or_default() += Duration::from_secs(seconds);
 }
 
@@ -171,7 +175,7 @@ fn answered(relay: &Shared) -> usize {
     relay.lock().unwrap().answered
 }
 
-fn asked(relay: &Shared) -> usize {
+pub(crate) fn asked(relay: &Shared) -> usize {
     let r = relay.lock().unwrap();
     r.answered + r.refused
 }
@@ -192,7 +196,7 @@ async fn figure(f: &Fixture, operator: Address, networks: &[&str]) -> Option<U25
 }
 
 /// The spending plan's prices: one network after the other, ending at the first refusal.
-async fn plan(f: &Fixture, networks: &[&str]) -> Result<(), PlanError> {
+pub(crate) async fn plan(f: &Fixture, networks: &[&str]) -> Result<(), PlanError> {
     for to in networks {
         price_for_plan(&f.ctx, &f.routes, "base", to, None, None).await?;
     }

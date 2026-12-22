@@ -291,6 +291,20 @@ impl Service {
         }
     }
 
+    /// Serve `routes` as this service's catalog route, as if just read.
+    #[cfg(test)]
+    pub(crate) fn serve_catalog_route(&self, routes: RelayRoutes) {
+        let packages = self.settings().packages;
+        let url = packages.catalog_url.expect("a catalog");
+        ROUTE_CACHE.lock().unwrap().insert(
+            format!("{url}\n{:?}", packages.trusted_curators),
+            CachedRoute {
+                routes: Some(routes),
+                at: std::time::Instant::now(),
+            },
+        );
+    }
+
     /// The catalog's signed route, reused for [`ROUTE_CACHE_TTL`] per
     /// catalog URL and pin set. `None` when no catalog is configured.
     async fn catalog_route(&self) -> Option<Result<Option<RelayRoutes>, String>> {

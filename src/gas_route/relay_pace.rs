@@ -134,4 +134,4 @@ pub(crate) async fn price_to_show(
 
 #[cfg(test)]
 #[path = "relay_pace_tests.rs"]
-mod tests;
+pub(crate) mod tests;
