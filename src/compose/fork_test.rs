@@ -140,6 +140,35 @@ impl PositionTest {
     }
 }
 
+/// Why the blocked positions of a probe run refuse the composition.
+#[derive(Debug)]
+pub enum BlockedRefusal<'a> {
+    /// These can be entered but not exited; no flag overrides that.
+    CannotExit(Vec<&'a PositionTest>),
+    /// These do not work on the fork; `accept_inoperable` may override it.
+    Inoperable(Vec<&'a PositionTest>),
+}
+
+/// What the blocked positions in `tests` refuse, or `None` to go on.
+///
+/// An override may never cover a failed EXIT: a position you can enter and
+/// cannot leave is a fund trap, and a consent flag does not make it safe.
+pub fn blocked_refusal(
+    tests: &[PositionTest],
+    accept_inoperable: bool,
+) -> Option<BlockedRefusal<'_>> {
+    let blocked: Vec<&PositionTest> = tests.iter().filter(|t| t.status == "blocked").collect();
+    let trapped: Vec<&PositionTest> = blocked
+        .iter()
+        .copied()
+        .filter(|t| t.exit_leg_failed)
+        .collect();
+    if !trapped.is_empty() {
+        return Some(BlockedRefusal::CannotExit(trapped));
+    }
+    (!blocked.is_empty() && !accept_inoperable).then_some(BlockedRefusal::Inoperable(blocked))
+}
+
 /// Pure classification: a revert on a NEW position blocks (unless
 /// accepted); on an EXISTING position it warns. Infra = unverified.
 pub fn classify_revert(is_new: bool) -> &'static str {

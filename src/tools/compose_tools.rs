@@ -3239,31 +3239,42 @@ impl Service {
                                 .map(|s| format!("\n\n{s}"))
                                 .unwrap_or_default()
                             };
-                            let blocked: Vec<&crate::compose::fork_test::PositionTest> =
-                                tests.iter().filter(|t| t.status == "blocked").collect();
-                            // An override may never cover a failed EXIT: a position you can enter
-                            // and cannot leave is a fund trap, and a consent flag does not make it
-                            // safe.
-                            let trapped: Vec<&&crate::compose::fork_test::PositionTest> =
-                                blocked.iter().filter(|t| t.exit_leg_failed).collect();
-                            if !trapped.is_empty() {
+                            let refusal = crate::compose::fork_test::blocked_refusal(
+                                &tests,
+                                args.accept_inoperable.unwrap_or(false),
+                            );
+                            if let Some(refusal) = refusal {
+                                use crate::compose::fork_test::BlockedRefusal;
                                 session.teardown().await;
-                                return Err(refuse(format!(
-                                    "REFUSED, and accept_inoperable CANNOT override this: {} position(s) can be ENTERED but not EXITED on a fork. Authorizing an entry you cannot reverse is a fund trap; the override exists for positions that will not open, never for positions that will not close. {}{}",
-                                    trapped.len(),
-                                    serde_json::to_string(&trapped).unwrap_or_default(),
-                                    annex(trapped.iter().map(|t| t.position_id.clone()).collect())
-                                )));
-                            }
-                            if !blocked.is_empty() && !args.accept_inoperable.unwrap_or(false) {
-                                session.teardown().await;
-                                return Err(refuse(format!(
-                                    "REFUSED: {} NEW position(s) are INOPERABLE on a fork, reproduced on all {} isolated attempts — don't authorize a position you can't operate; pass accept_inoperable=true only if you understand why. {}{}",
-                                    blocked.len(),
-                                    crate::compose::fork_test::PROBE_ATTEMPTS,
-                                    serde_json::to_string(&blocked).unwrap_or_default(),
-                                    annex(blocked.iter().map(|t| t.position_id.clone()).collect())
-                                )));
+                                match refusal {
+                                    BlockedRefusal::CannotExit(trapped) => {
+                                        return Err(refuse(format!(
+                                            "REFUSED, and accept_inoperable CANNOT override this: {} position(s) can be ENTERED but not EXITED on a fork. Authorizing an entry you cannot reverse is a fund trap; the override exists for positions that will not open, never for positions that will not close. {}{}",
+                                            trapped.len(),
+                                            serde_json::to_string(&trapped).unwrap_or_default(),
+                                            annex(
+                                                trapped
+                                                    .iter()
+                                                    .map(|t| t.position_id.clone())
+                                                    .collect()
+                                            )
+                                        )));
+                                    }
+                                    BlockedRefusal::Inoperable(blocked) => {
+                                        return Err(refuse(format!(
+                                            "REFUSED: {} NEW position(s) are INOPERABLE on a fork, reproduced on all {} isolated attempts — don't authorize a position you can't operate; pass accept_inoperable=true only if you understand why. {}{}",
+                                            blocked.len(),
+                                            crate::compose::fork_test::PROBE_ATTEMPTS,
+                                            serde_json::to_string(&blocked).unwrap_or_default(),
+                                            annex(
+                                                blocked
+                                                    .iter()
+                                                    .map(|t| t.position_id.clone())
+                                                    .collect()
+                                            )
+                                        )));
+                                    }
+                                }
                             }
                             operability = serde_json::json!(tests);
                             session.teardown().await;

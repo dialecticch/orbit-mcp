@@ -8,8 +8,8 @@
 //! `e2e_compose.rs` behind `--ignored`.
 
 use orbit_mcp::compose::fork_test::{
-    PROBE_ATTEMPTS, PositionTest, PreflightEvidence, STATUS_INSTABILITY, classify_revert,
-    is_harness_instability,
+    BlockedRefusal, PROBE_ATTEMPTS, PositionTest, PreflightEvidence, STATUS_INSTABILITY,
+    blocked_refusal, classify_revert, is_harness_instability,
 };
 
 /// The classifier: the `send_as` infrastructure-failure string is the documented
@@ -89,6 +89,39 @@ fn a_failed_exit_leg_is_marked_and_never_overridable() {
         !open_failed.exit_leg_failed,
         "a position that will not OPEN is the case the override legitimately exists for"
     );
+}
+
+/// A position that can be entered but not exited refuses the composition
+/// whatever `accept_inoperable` says; the flag covers only positions that do
+/// not open.
+#[test]
+fn a_position_that_cannot_be_exited_is_refused_with_and_without_the_flag() {
+    let cannot_open = || PositionTest::new("opens-not", "blocked", "OPEN reverts".into());
+    let cannot_exit =
+        || PositionTest::new("exits-not", "blocked", "CLOSE reverts".into()).exit_leg();
+    let works = || PositionTest::new("works", "operable", "opens and closes".into());
+
+    let tests = [works(), cannot_open(), cannot_exit()];
+    for accept_inoperable in [false, true] {
+        match blocked_refusal(&tests, accept_inoperable) {
+            Some(BlockedRefusal::CannotExit(trapped)) => {
+                let ids: Vec<&str> = trapped.iter().map(|t| t.position_id.as_str()).collect();
+                assert_eq!(ids, ["exits-not"], "accept_inoperable={accept_inoperable}");
+            }
+            other => panic!("accept_inoperable={accept_inoperable}: {other:?}"),
+        }
+    }
+
+    let tests = [works(), cannot_open()];
+    match blocked_refusal(&tests, false) {
+        Some(BlockedRefusal::Inoperable(blocked)) => {
+            assert_eq!(blocked.len(), 1);
+            assert_eq!(blocked[0].position_id, "opens-not");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(blocked_refusal(&tests, true).is_none());
+    assert!(blocked_refusal(&[works()], false).is_none());
 }
 
 /// Evidence is captured on every refusal, so a refusal can be investigated and
