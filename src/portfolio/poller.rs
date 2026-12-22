@@ -266,6 +266,18 @@ fn sweep_stranded_at_start(
     store.sweep_stranded_executing(started_unix - 1, now)
 }
 
+/// Log each review a stranded sweep changed, and hand the executed ones to the stop clean-up.
+fn note_recovered(rows: &[crate::indexer::store::PendingConfirmation]) {
+    for p in rows {
+        tracing::warn!(pending_id = %p.id, machine = %p.machine, status = %p.status, "review was stranded `executing` by a dead claimer — recovered");
+        #[cfg(feature = "write")]
+        if p.status == "executed" {
+            crate::pipeline::note_recovered_execution(p);
+            crate::pipeline::reviewed_send_done();
+        }
+    }
+}
+
 pub fn spawn(
     settings: Arc<std::sync::RwLock<Settings>>,
     providers: Arc<std::sync::RwLock<Providers>>,
@@ -325,9 +337,7 @@ pub fn spawn(
         match sweep_stranded_at_start(&store.lock().unwrap(), started_unix, Utc::now().timestamp())
         {
             Ok(recovered) => {
-                for p in &recovered {
-                    tracing::warn!(pending_id = %p.id, machine = %p.machine, "review was stranded `executing` by a dead claimer — recovered to pending (re-approvable)");
-                }
+                note_recovered(&recovered);
             }
             Err(e) => tracing::warn!(error = %e, "stranded-executing sweep failed"),
         }
@@ -751,9 +761,7 @@ pub fn spawn(
                         .unwrap()
                         .sweep_stranded_executing(now_ts - 1_800, now_ts)
                     {
-                        for p in &recovered {
-                            tracing::warn!(pending_id = %p.id, machine = %p.machine, "review stranded `executing` recovered to pending");
-                        }
+                        note_recovered(&recovered);
                     }
                 }
                 tokio::time::sleep(CYCLE_SLEEP).await;
@@ -792,7 +800,7 @@ pub fn spawn(
                                     tracing::warn!(pending_id = %item.id, error = %e, "veto-window execution failed")
                                 }
                                 Err(_) => {
-                                    tracing::warn!(pending_id = %item.id, "veto-window execution exceeded 300s — abandoned by the poller; the operations ledger + boot sweep recover it")
+                                    tracing::warn!(pending_id = %item.id, "veto-window execution exceeded 300s — abandoned by the poller; the stranded sweep recovers it from the ledger")
                                 }
                             }
                         }

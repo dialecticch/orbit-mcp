@@ -268,21 +268,12 @@ pub(crate) fn already_broadcast(
     store: &Arc<Mutex<IndexerStore>>,
     key: &str,
 ) -> Result<Option<(Option<String>, String)>> {
-    Ok(store.lock().unwrap().get_operation(key)?.and_then(|op| {
-        if crate::reliability::is_probed_pending(&op) {
-            return Some((None, op.status));
-        }
-        match (&op.tx_hash, op.status.as_str()) {
-            (Some(h), _) => Some((Some(h.clone()), op.status)),
-            (
-                None,
-                crate::reliability::status::SEND_UNCONFIRMED
-                | crate::reliability::status::MANUAL_CHECK_REQUIRED
-                | crate::reliability::status::EXECUTED_ATTESTED,
-            ) => Some((None, op.status)),
-            (None, _) => None,
-        }
-    }))
+    Ok(store
+        .lock()
+        .unwrap()
+        .get_operation(key)?
+        .filter(crate::reliability::may_have_been_sent)
+        .map(|op| (op.tx_hash, op.status)))
 }
 
 /// The refusal a retry gets when a broadcast may be in flight under its key.

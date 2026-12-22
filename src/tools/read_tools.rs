@@ -4781,7 +4781,7 @@ pub(crate) fn review_next(status: &str, result: Option<&str>, veto_window: bool)
         ))
         }
         "executing" | "broadcast_pending" => Some(
-            "The owner approved and Orbit is sending it. Don't prepare or send it again; call get_confirmation again shortly.".into(),
+            "The owner approved and Orbit is sending it; it may already have gone through. Don't prepare or send it again; call get_confirmation again shortly, and if it still says this, check list_executions first.".into(),
         ),
         "unresolved" => Some(
             "Sent, outcome not confirmed yet. Orbit keeps checking. Don't prepare or send it again, and this review can't be approved again; get_confirmation shows the result when it settles. Tell the owner nothing is needed from them yet.".into(),
@@ -4797,6 +4797,16 @@ pub(crate) fn review_next(status: &str, result: Option<&str>, veto_window: bool)
         {
             Some(
                 "Sent, and it may have gone through: Hyperliquid hasn't confirmed it yet. Don't prepare or send it again; list_executions asks Hyperliquid again and shows when it arrives.".into(),
+            )
+        }
+        // Sent, and the network ran it and undid it.
+        "failed"
+            if result
+                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .is_some_and(|r| r["status"] == "reverted" && r["tx_hash"].is_string()) =>
+        {
+            Some(
+                "Sent after the owner's approval, but the transaction failed on the network, so the action didn't happen. This review can't be approved again. Tell the owner, and prepare it again only if they still want it.".into(),
             )
         }
         "failed" => {
@@ -4845,6 +4855,14 @@ mod review_next_tests {
         assert!(!veto.contains("approve it again"), "{veto}");
         let failed = review_next("failed", Some("over the limit"), false).unwrap();
         assert!(failed.starts_with("Not sent after the owner's approval: over the limit."));
+        let reverted = Some(r#"{"status":"reverted","tx_hash":"0xab"}"#);
+        let reverted = review_next("failed", reverted, false).unwrap();
+        assert!(reverted.starts_with("Sent after"), "{reverted}");
+        assert!(
+            review_next("executing", None, false)
+                .unwrap()
+                .contains("may already have gone through")
+        );
         // A stored result object is never quoted as the reason.
         assert!(
             review_next("failed", Some("{\"status\":\"reverted\"}"), false)
