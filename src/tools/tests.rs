@@ -11854,6 +11854,7 @@ mod configure_and_inputs {
 
     /// A connection on which `SAFE` is a Safe with one approval key: only a Safe that answers is
     /// connected.
+    #[cfg(not(feature = "acceptance-fixtures"))]
     async fn a_network_with_the_safe(chain_id: u64) -> String {
         use crate::onboard::rpc_stub_tests_support as rpc;
         let stub = rpc::state(100, 7);
