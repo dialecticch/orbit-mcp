@@ -5,7 +5,7 @@ import type {HomeSummary,NeedItem,ProtectionNetwork,TermsStatus} from '../api';
 import {termsPending} from './TermsAccept';
 import {needsUnread,wholeList,type NeedsYouItem} from './homeModel';
 import {NeedsYouCard,bellNeeds} from './NeedsYouCard';
-import {NEEDS_MAYBE_MORE,NEEDS_UNREAD,TERMS_WAITING,bellNote,leadSentence} from './HomePage';
+import {NEEDS_MAYBE_MORE,NEEDS_UNREAD,TERMS_WAITING,bellNote,leadSentence,pageProtection} from './HomePage';
 import {NeedsBell} from './OwnerShell';
 import {protectionLine} from './readState';
 import type {SafeScope} from './ownerNavigation';
@@ -99,6 +99,13 @@ describe('protection in one word',()=>{
  it('a wallet without a reading isn’t passed over',()=>{
   expect(protectionLine([n('on')],'on',2)).toEqual({state:'unread'});
   expect(protectionLine([n('off')],'on',2)).toEqual({state:'off'});
+ });
+ it('the header and Overview say the same: Orbit’s own status first, for the wallets in view',()=>{
+  const s={protection:{networks:[{...n('on'),safe:'a'},{...n('off'),safe:'b'}]}} as unknown as HomeSummary,read={value:[],failed:false};
+  expect(pageProtection(s,read,[null,null])?.state).toBe('off');
+  expect(pageProtection(s,read,[null],{safe:'a',chain:'base'} as SafeScope)?.state).toBe('on');
+  expect(pageProtection(null,{value:null,failed:true},[null])?.state).toBe('unread');
+  expect(pageProtection(null,{value:null,failed:false},[null])).toBeNull();
  });
  it('turning on: nothing to say yet',()=>expect(word(n('on'),n('catching_up'))).toBe(null));
 });
