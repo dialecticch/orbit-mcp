@@ -39,19 +39,20 @@ pub(crate) fn old_count_note(points: &[ValueParts]) -> Option<&'static str> {
 }
 
 /// The Core reading that belongs to a point at `at`: the nearest within
-/// 45 minutes for hourly points, the day's last for daily ones.
+/// 45 minutes for hourly points, the day's last for daily ones. A reading that got
+/// no value is used only when there is no other.
 pub(crate) fn core_for(points: &[CorePoint], at: i64, bucket_s: i64) -> Option<&CorePoint> {
     if bucket_s >= 86_400 {
         let day = at.div_euclid(86_400);
         points
             .iter()
-            .rev()
-            .find(|p| p.ts_unix.div_euclid(86_400) == day)
+            .filter(|p| p.ts_unix.div_euclid(86_400) == day)
+            .max_by_key(|p| (p.usd.is_some(), p.ts_unix))
     } else {
         points
             .iter()
             .filter(|p| (p.ts_unix - at).abs() <= HOURLY_MATCH_S)
-            .min_by_key(|p| (p.ts_unix - at).abs())
+            .min_by_key(|p| (p.usd.is_none(), (p.ts_unix - at).abs()))
     }
 }
 
