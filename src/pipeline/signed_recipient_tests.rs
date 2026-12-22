@@ -7,6 +7,7 @@ use crate::pipeline::signed_recipient::{Earlier, earlier_send, fixed_recipient};
 const RECIPIENT: &str = "0x5151515151515151515151515151515151515151";
 const OTHER: &str = "0x6262626262626262626262626262626262626262";
 const TRANSFER: &str = "transfer.transfer_to_address.erc20-allowlist-ab";
+const GAS_VERB: &str = "unwrap_and_transfer_native_fixed";
 /// One token: 6 decimals, $1 each.
 const ONE: u64 = 1_000_000;
 
@@ -135,6 +136,8 @@ fn install_transfers(h: &Harness) {
     m["package_id"] = json!("test/transfers");
     m["egress"] = json!(["transfer_to_address"]);
     m["directions"]["transfer_to_address"] = json!("increase");
+    m["egress"].as_array_mut().unwrap().push(json!(GAS_VERB));
+    m["directions"][GAS_VERB] = json!("increase");
     let packages = crate::packages::registry::PackageRegistry::new(h.ctx.settings.registry_dir());
     packages
         .install(
@@ -203,14 +206,24 @@ fn prepared(h: &Harness, raw: u64) -> (CallSpec, BuiltCall, SimulationResult) {
 }
 
 async fn policy(h: &Harness, raw: u64) -> PolicyResult {
-    let (call, built, sim) = prepared(h, raw);
-    crate::pipeline::policy_for(&h.ctx, "demo", &h.cfg, &call, &built, &sim, true)
+    policy_of(h, &prepared(h, raw)).await
+}
+
+async fn policy_of(
+    h: &Harness,
+    (call, built, sim): &(CallSpec, BuiltCall, SimulationResult),
+) -> PolicyResult {
+    crate::pipeline::policy_for(&h.ctx, "demo", &h.cfg, call, built, sim, true)
         .await
         .expect("the verdict evaluates")
 }
 
 async fn verdict(h: &Harness, raw: u64) -> String {
-    match &policy(h, raw).await.verdict {
+    rule_of(&policy(h, raw).await)
+}
+
+fn rule_of(result: &PolicyResult) -> String {
+    match &result.verdict {
         Verdict::Allow => "allow".to_string(),
         Verdict::Deny { rule, .. } => rule.clone(),
         Verdict::NeedsReview { .. } => "review".to_string(),
@@ -587,4 +600,141 @@ async fn the_recipient_is_the_permissions_never_a_parameter() {
     let to = fixed_recipient(&h.ctx, "demo", &call);
     assert_eq!(to, Some(RECIPIENT.parse().unwrap()));
     h.server.abort();
+}
+
+/// A root with one gas top-up: `raw` is unwrapped and sent to `RECIPIENT`, both fixed by the root.
+async fn gas_root(dir: &std::path::Path, raw: u64) -> crate::instructions::InstructionLibrary {
+    let selector = |s: &str| alloy::hex::encode(&alloy::primitives::keccak256(s)[..4]);
+    let word = |a: &str| format!("{}{}", "0".repeat(24), a.trim_start_matches("0x"));
+    let helper = "88".repeat(20);
+    let text = format!(
+        r#"[instructions.gas.{GAS_VERB}.operator]
+position_id = "77"
+description = "a gas top-up"
+is_debt = false
+group_id = "77"
+instruction_type = 2
+affected_tokens = []
+position_tokens = []
+commands = [
+  "0x{approve}010001ff000000ff{token}",
+  "0x{unwrap}010201ff000000ff{helper}",
+]
+state = ["0x{to_helper}", "0x{raw:064x}", "0x{to}"]
+bitmap = "{bitmap}"
+inputs_slots = []
+"#,
+        approve = selector("approve(address,uint256)"),
+        unwrap = selector("unwrapAndSend(address,uint256)"),
+        token = "77".repeat(20),
+        to_helper = word(&helper),
+        to = word(RECIPIENT),
+        bitmap = 7u128 << 125,
+    );
+    let file = dir.join(format!("gas{raw}.rootfile.toml"));
+    std::fs::write(&file, text).unwrap();
+    crate::instructions::InstructionLibrary::load(&crate::settings::RootfileSource::Local(file))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_gas_top_up_is_held_to_the_limit_signed_for_its_address() {
+    for (caps, raw, want) in [
+        (per_transfer(RECIPIENT, "400"), 400 * ONE, "allow"),
+        (
+            per_transfer(RECIPIENT, "400"),
+            400 * ONE + 1,
+            "caps.per_target",
+        ),
+        (per_day(RECIPIENT, "400"), 400 * ONE, "allow"),
+        (
+            per_day(RECIPIENT, "400"),
+            400 * ONE + 1,
+            "caps.per_target_daily",
+        ),
+        (per_transfer(OTHER, "1"), 400 * ONE + 1, "allow"),
+    ] {
+        let (mut h, dir) = safe(&caps).await;
+        let (_, _, sim) = prepared(&h, raw);
+        let lib = gas_root(dir.path(), raw).await;
+        h.ctx.libraries = Arc::new(BTreeMap::from([("demo".to_string(), lib)]));
+        install_transfers(&h);
+        let call = CallSpec::Harvest {
+            action: format!("gas.{GAS_VERB}.operator"),
+            params: Default::default(),
+            swap_orders: vec![],
+        };
+        // Only a top-up Orbit can read counts here.
+        let to = fixed_recipient(&h.ctx, "demo", &call);
+        assert_eq!(to, Some(RECIPIENT.parse().unwrap()));
+        let built = crate::writes::build_call(&h.cfg, h.ctx.lib("demo").unwrap(), &call).unwrap();
+        let result = policy_of(&h, &(call, built, sim)).await;
+        assert_eq!(rule_of(&result), want, "{raw}: {:?}", result.verdict);
+        h.server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_bridge_to_a_recipient_the_owner_set_is_held_to_its_limit() {
+    for (caps, to, raw, want) in [
+        (
+            per_transfer(RECIPIENT, "400"),
+            RECIPIENT,
+            400 * ONE,
+            "allow",
+        ),
+        (
+            per_transfer(RECIPIENT, "400"),
+            RECIPIENT,
+            400 * ONE + 1,
+            "caps.per_target",
+        ),
+        (per_day(RECIPIENT, "400"), RECIPIENT, 400 * ONE, "allow"),
+        (
+            per_day(RECIPIENT, "400"),
+            RECIPIENT,
+            400 * ONE + 1,
+            "caps.per_target_daily",
+        ),
+        // To the user's own Safe there, a limit on that address doesn't apply.
+        (per_transfer(OTHER, "1"), OTHER, 400 * ONE, "allow"),
+    ] {
+        let (mut h, _dir) = safe(&caps).await;
+        let lane = |recipient: &str| crate::settings::BridgeIntent {
+            bridge_id: 1,
+            dest_chain: "base".into(),
+            input_token: REFERENCE,
+            output_token: REFERENCE,
+            recipient: Some(recipient.parse().unwrap()),
+        };
+        h.cfg.bridge_intents = vec![lane(RECIPIENT)];
+        let mut there = h.cfg.clone();
+        there.chain = "base".into();
+        there.safe = OTHER.parse().unwrap();
+        let machines = &mut h.ctx.settings.machines;
+        machines.insert("demo".into(), h.cfg.clone());
+        machines.insert("there".into(), there);
+        let call = CallSpec::Bridge {
+            order: crate::writes::BridgeOrderArgs {
+                bridge_id: 1,
+                dest_chain: "base".into(),
+                recipient: Some(to.into()),
+                input_token: REFERENCE.to_checksum(None),
+                output_token: REFERENCE.to_checksum(None),
+                input_amount: raw.to_string(),
+                min_output_amount: raw.to_string(),
+                amounts: Default::default(),
+                fill_deadline_offset_s: None,
+                cctp_finality: None,
+            },
+        };
+        let owner_set = fixed_recipient(&h.ctx, "demo", &call);
+        assert_eq!(owner_set.is_some(), to == RECIPIENT);
+        // The limits read the order and the balance change, not the built bytes.
+        let (_, built, sim) = prepared(&h, raw);
+        let result = policy_of(&h, &(call, built, sim)).await;
+        assert_eq!(rule_of(&result), want, "{raw}: {:?}", result.verdict);
+        h.server.abort();
+    }
 }
