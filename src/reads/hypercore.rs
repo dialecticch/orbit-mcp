@@ -459,7 +459,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                         partial = true;
                         note("Perp equity is unavailable while positions are open.".into());
                     }
-                    None if perp.positions.source == "fresh" => {
+                    None if equity_unread(perp) => {
                         partial = true;
                         left_out = true;
                         unread = true;
@@ -526,7 +526,7 @@ pub fn core_sleeves(scopes: &[ManagedCore], now_ms: u64) -> CoreSleeves {
                             "Money on {label} is unavailable while positions are open."
                         ));
                     }
-                    None if perp.positions.source == "fresh" => {
+                    None if equity_unread(perp) => {
                         partial = true;
                         left_out = true;
                         unread = true;
@@ -957,6 +957,13 @@ pub struct PositionBrief {
 }
 pub async fn position_briefs(safe: Address) -> Result<(Vec<PositionBrief>, u64), &'static str> {
     position_briefs_in(safe, "").await
+}
+
+/// Whether Hyperliquid answered but the account's value in that answer couldn't be read. An
+/// account that simply has no perp value is not one of these.
+fn equity_unread(perps: &PerpAccount) -> bool {
+    perps.positions.source == "fresh"
+        && perps.positions.issues.contains(&"perp_equity_unavailable")
 }
 
 /// Whether the answer listed positions at all: one without the list is not "no open positions".
