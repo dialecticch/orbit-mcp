@@ -183,6 +183,10 @@ impl Scan {
         if self.any_answer || !is_rate_limit(error) {
             return self.window;
         }
+        if self.asked < self.window {
+            // A short read up to the head: the saved size wasn't asked, so go on from this one.
+            return self.asked;
+        }
         (self.asked / 32).max(1)
     }
     pub(super) fn retry_smaller(&mut self, error: &str) -> bool {
@@ -738,6 +742,26 @@ mod tests {
             assert!(stopped >= 1);
             assert!(from > 3 * 1_024, "{first:?}: {from}");
         }
+    }
+
+    /// A search that has caught up asks a few blocks. One rate limit there costs the next pass a
+    /// request or two, not a start from one block.
+    #[test]
+    fn a_rate_limit_at_the_head_hardly_changes_the_next_pass() {
+        let urls = connection("caught-up");
+        let mut scan = Scan::new(Some(10_000), 10_000).on(Some(&urls));
+        assert_eq!(scan.end(100, 129), Some(129));
+        assert!(!scan.retry_smaller(REFUSALS[0]));
+        let saved = scan.window_after(REFUSALS[0]);
+        assert_eq!(saved, 30);
+        // Thirty more blocks by the next pass: one request before, two now, from the same start.
+        let mut scan = Scan::new(Some(saved), 10_000).on(Some(&urls));
+        assert_eq!(pass(&mut scan, 100, 159, 10_000, ""), (60, 2));
+        // The same size refused as a full step is cut down.
+        let mut scan = Scan::new(Some(saved), 10_000).on(Some(&urls));
+        scan.end(100, 159);
+        assert!(!scan.retry_smaller(REFUSALS[0]));
+        assert_eq!(scan.window_after(REFUSALS[0]), 1);
     }
 
     /// Only "too many requests" with no answer at all in the pass changes the saved size.
