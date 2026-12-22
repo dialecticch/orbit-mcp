@@ -3750,14 +3750,14 @@ impl Service {
                 if provider
                     .get_code_at(cfg.module)
                     .await
-                    .map_err(err)?
+                    .map_err(|e| status_read_unknown("the module", e))?
                     .is_empty()
                 {
                     return Ok(None);
                 }
                 let live = crate::instructions::verify::root_at(&provider, cfg.module, None)
                     .await
-                    .map_err(err)?;
+                    .map_err(|e| status_read_unknown("the module's permissions", e))?;
                 // A discarded first setup batch that ran.
                 if let Some(done) = self
                     .finish_from_discarded_setup(machine, cfg, Some(live), None)
@@ -4141,13 +4141,16 @@ impl Service {
         let b: Binding = serde_json::from_slice(&bytes).map_err(err)?;
         let providers = self.providers();
         let provider = providers.get(chain).map_err(err)?;
-        let chain_id = provider.get_chain_id().await.map_err(err)?;
+        let chain_id = provider
+            .get_chain_id()
+            .await
+            .map_err(|e| status_read_unknown("the network's chain id", e))?;
         validate_identity(&b, machine, chain, chain_id, cfg.safe, cfg.module).map_err(err)?;
         use crate::chain::module::{IMakinaXModule, ISafe};
         let module = IMakinaXModule::new(cfg.module, &provider);
         let mut live_root = crate::instructions::verify::root_at(&provider, cfg.module, None)
             .await
-            .map_err(err)?;
+            .map_err(|e| status_read_unknown("the module's permissions", e))?;
         // Whether an execution of the reviewed update was observed.
         let mut executed_seen = false;
         if let Some(previous) = &b.previous {
@@ -4177,17 +4180,20 @@ impl Service {
                             Some(batch.block_number),
                         )
                         .await
-                        .map_err(err)?;
+                        .map_err(|e| status_read_unknown("the module's permissions", e))?;
                         // And at the current head (never before the execution), so a root set back
                         // after the execution is caught by the check below.
-                        let head = provider.get_block_number().await.map_err(err)?;
+                        let head = provider
+                            .get_block_number()
+                            .await
+                            .map_err(|e| status_read_unknown("the newest block", e))?;
                         let now = crate::instructions::verify::root_at(
                             &provider,
                             cfg.module,
                             Some(head.max(batch.block_number)),
                         )
                         .await
-                        .map_err(err)?;
+                        .map_err(|e| status_read_unknown("the module's permissions", e))?;
                         Some((at_execution, now))
                     }
                     _ => None,
@@ -4261,19 +4267,22 @@ impl Service {
             .unwrap_or(false);
         let at = crate::chain::recent_head(provider, local_chain)
             .await
-            .map_err(recent_head_err)?;
+            .map_err(|e| match e {
+                makinax::ext::chain::RecentHeadError::Behind { .. } => recent_head_err(e),
+                e => status_read_unknown("the newest block", e),
+            })?;
         if !ISafe::new(cfg.safe, &provider)
             .isModuleEnabled(cfg.module)
             .block(at.into())
             .call()
             .await
-            .map_err(err)?
+            .map_err(|e| status_read_unknown("whether the module is enabled", e))?
             || !module
                 .isOperator(operator)
                 .block(at.into())
                 .call()
                 .await
-                .map_err(err)?
+                .map_err(|e| status_read_unknown("the operator's role", e))?
         {
             return Err(err("reviewed module/operator configuration is not active"));
         }

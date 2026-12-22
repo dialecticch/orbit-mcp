@@ -32,6 +32,11 @@ fn selector(sig: &str) -> String {
 
 /// A chain that answers as Ethereum with the module root in `live`.
 pub(in crate::tools::finalize_setup) async fn chain(live: Arc<Mutex<B256>>) -> String {
+    chain_refusing(live, Default::default()).await
+}
+
+/// [`chain`], where a request whose method or call selector is `refused` gets an RPC error.
+async fn chain_refusing(live: Arc<Mutex<B256>>, refused: Arc<Mutex<String>>) -> String {
     use axum::{Json, Router, routing::post};
     let root = selector("allowedInstrRoot()");
     let app = Router::new().route(
@@ -39,7 +44,20 @@ pub(in crate::tools::finalize_setup) async fn chain(live: Arc<Mutex<B256>>) -> S
         post(move |Json(request): Json<serde_json::Value>| {
             let live = live.clone();
             let root = root.clone();
+            let refused = refused.lock().unwrap().clone();
             async move {
+                let call = request["params"][0]["input"]
+                    .as_str()
+                    .or_else(|| request["params"][0]["data"].as_str())
+                    .unwrap_or_default()
+                    .trim_start_matches("0x")
+                    .to_string();
+                if !refused.is_empty()
+                    && (request["method"] == refused.as_str() || call.starts_with(&refused))
+                {
+                    return Json(serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+                        "error":{"code":-32000,"message":"connection dropped"}}));
+                }
                 let word = |v: U256| serde_json::json!(format!("0x{v:064x}"));
                 let result = match request["method"].as_str().unwrap_or_default() {
                     "eth_chainId" => serde_json::json!("0x1"),
@@ -551,6 +569,53 @@ async fn a_checkout_root_binding_adopts_through_the_same_finalize() {
     let answer = body(&done);
     assert_eq!(answer["finalization"]["finalized"], true);
     assert_eq!(answer["settings_adoption"][0]["outcome"], "adopted");
+}
+
+/// The owner approved, and a network read fails while setup is being finished: each read says it
+/// can be read again, and nothing is concluded or changed. With the network back, it finishes.
+#[tokio::test]
+async fn a_read_that_fails_while_finishing_says_to_read_again() {
+    let w = world(false).await;
+    let refused = Arc::new(Mutex::new(String::new()));
+    let url = chain_refusing(w.live.clone(), refused.clone()).await;
+    let mut settings = w.svc.settings();
+    settings
+        .rpc_urls
+        .insert("mainnet".into(), crate::settings::Endpoints::One(url));
+    std::fs::write(settings.config_path(), toml::to_string(&settings).unwrap()).unwrap();
+    let svc = Service::new(settings).await.unwrap();
+    let b = binding(&w, None, false).await;
+    write_pointer(&w, &b);
+    *w.live.lock().unwrap() = w.next.root();
+    let bytes = serde_json::to_vec(&b).unwrap();
+    let config = std::fs::read(svc.settings().config_path()).unwrap();
+    for read in [
+        "eth_chainId".to_string(),
+        selector("allowedInstrRoot()"),
+        selector("isModuleEnabled(address)"),
+        selector("isOperator(address)"),
+    ] {
+        *refused.lock().unwrap() = read.clone();
+        let e = svc
+            .finalize_bound_root("demo", bytes.clone())
+            .await
+            .unwrap_err();
+        let data = e.data.clone().unwrap_or_default();
+        assert_eq!(data["code"], "review_outcome_unknown", "{read}: {e:?}");
+        assert_eq!(data["retry"], true, "{read}: {e:?}");
+        assert!(e.message.contains("Read this review again"), "{e:?}");
+        assert_eq!(
+            std::fs::read(svc.settings().config_path()).unwrap(),
+            config,
+            "{read}: nothing changed"
+        );
+    }
+    refused.lock().unwrap().clear();
+    let done = svc.finalize_bound_root("demo", bytes).await.unwrap();
+    assert_eq!(
+        body(&done.expect("finished"))["finalization"]["finalized"],
+        true
+    );
 }
 
 /// Re-running quick setup after the batch exists answers `review_exists`; the corridor built
