@@ -809,6 +809,58 @@ mod tests {
         }
     }
 
+    /// Two servers behind one address, one of them three blocks behind, five passes in a row. Each
+    /// pass reads up to that server's newest block. The saved size stays, or grows from 1, and
+    /// nothing is remembered as too large. 0.1.18 took this answer for a size and went down to 1.
+    #[test]
+    fn a_server_behind_the_head_in_every_pass_never_makes_the_size_smaller() {
+        for text in [
+            "block range extends beyond current head block",
+            "error code -32602: invalid block range",
+        ] {
+            for first in [10_000, 1] {
+                let urls = connection(&format!("lags-{first}-{}", text.len()));
+                let (mut saved, mut from) = (first, 0);
+                for round in 1..=5 {
+                    let head = 60 * round;
+                    let mut scan = Scan::new(Some(saved), 10_000).on(Some(&urls));
+                    while let Some(end) = scan.end(from, head) {
+                        if end <= head - 3 {
+                            scan.answered();
+                            from = end + 1;
+                        } else if !scan.retry_smaller(text) {
+                            assert_eq!(scan.window_after(text), scan.window());
+                            break;
+                        }
+                    }
+                    assert_eq!(from, head - 2, "{text}, from {first}, round {round}");
+                    assert!(scan.window() >= saved.max(16), "{text}: {}", scan.window());
+                    saved = scan.window();
+                }
+                let known = larger_steps().get(&urls.join(",")).copied();
+                assert!(known.is_none_or(|k| k.refused == u64::MAX), "{text}");
+            }
+        }
+    }
+
+    /// An up-to-date wallet on HyperEVM (a block a second) that comes from 0.1.18 with a saved size
+    /// of 1: one request per block before, two per pass from the third pass on, whether a pass runs
+    /// every 30 or every 60 seconds, and also where 1,000 blocks are the most allowed.
+    #[test]
+    fn an_up_to_date_wallet_gets_away_from_one_request_per_block() {
+        for (blocks, requests) in [(30, [5, 3, 2, 2, 2]), (60, [6, 3, 2, 2, 2])] {
+            let urls = connection(&format!("quiet-{blocks}"));
+            let (mut saved, mut from) = (1, 0);
+            for expected in requests {
+                let mut scan = Scan::new(Some(saved), 10_000).on(Some(&urls));
+                let text = "query exceeds max block range 1000";
+                let head = from + blocks - 1;
+                assert_eq!(pass(&mut scan, from, head, 1_000, text), (blocks, expected));
+                (saved, from) = (scan.window(), from + blocks);
+            }
+        }
+    }
+
     /// HyperEVM: a server behind the head says nothing about size, so nothing is remembered and
     /// the next pass grows as before.
     #[test]
