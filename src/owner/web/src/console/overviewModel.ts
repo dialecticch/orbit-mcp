@@ -37,6 +37,8 @@ export interface PortfolioSummary {
  /** Some holdings couldn't be priced, so the total is what could be. */
  approximate:boolean;
  unpriced:number;
+ /** The holdings without a price, by name; the total leaves them out. */
+ unpricedNames:string[];
  /** Assets and debt; `owe` is null or zero when there is no debt. */
  own:bigint|null;owe:bigint|null;
  byType:ChartPart[];
@@ -62,6 +64,11 @@ export function withoutText(missing:readonly MissingPart[]):string {
 /** "Your Ethereum Safe couldn’t be read just now, so it’s left out of the total." */
 export function missingSentence(m:MissingPart):string {
  return `Your ${m.label} couldn’t be read just now, so it’s left out of the total.`;
+}
+/** What the total leaves out for want of a price, by name. */
+export function unpricedSentences(s:Pick<PortfolioSummary,'unpricedNames'>):string[] {
+ const n=s.unpricedNames;
+ return n.length>1?[`${n.join(' and ')} have no price just now, so they aren’t in the total.`]:n.length?[`${n[0]} has no price just now, so it isn’t in the total.`]:[];
 }
 function missingParts(doc:GlobalPortfolioSnapshot,rows:readonly SafeRow[]):MissingPart[] {
  const out:MissingPart[]=[];
@@ -179,7 +186,8 @@ export function portfolioSummary(doc:GlobalPortfolioSnapshot,safes:readonly Safe
   .sort((a,b)=>(order.indexOf(a.key)+1||99)-(order.indexOf(b.key)+1||99));
  const transit=model.rows.filter(r=>r.category==='transit');
  const movingValues=transit.map(r=>r.value).filter((v):v is bigint=>v!==null);
- return {total,approximate,unpriced,own,owe,byType,byNetwork,groups,
+ const unpricedNames=[...new Set(model.rows.filter(r=>r.counted!==false&&r.value===null&&r.category!=='transit'&&!/^0(\.0*)?( |$)/.test(r.quantity??'')).map(r=>r.category==='spot'?symbolOf(r):r.holdingLabel??r.name))];
+ return {total,approximate,unpriced,unpricedNames,own,owe,byType,byNetwork,groups,
   moving:{count:transit.length,value:transit.length&&movingValues.length===transit.length?movingValues.reduce((s,v)=>s+v,0n):null},
   unreadable:doc.safes.some(x=>'error' in x)||(doc.core_accounts??[]).some(c=>c.issues?.length&&!c.accounts?.length),missing:missingParts(doc,safes)};
 }

@@ -11,7 +11,7 @@ import {money} from './portfolioModel';
 import type {SafeScope} from './ownerNavigation';
 import {chainName} from './ChainIcon';
 import {FullAddress,PageHead,Row} from './ui';
-import {missingSentence,portfolioSummary,scopeDoc,signedMoney,type PortfolioSummary,type SafeRow} from './overviewModel';
+import {missingSentence,unpricedSentences,portfolioSummary,scopeDoc,signedMoney,type PortfolioSummary,type SafeRow} from './overviewModel';
 import {holdingsView,lineTypes,networkChain} from './holdingsView';
 import {RANGES,useValueHistory,type RangeId,type ValuePoint} from './valueHistory';
 import {atText,readAt,staleWallets} from './readState';
@@ -66,7 +66,7 @@ function Fees({doc}:{doc:GlobalPortfolioSnapshot}) {
 export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,onRefresh,range='week',onRange,points,since,wallets=[]}:PortfolioViewProps) {
  const [who,setWho]=useState<string|null>(null);
  const head=<PageHead title="Portfolio" sub={sub}/>;
- const nothing=(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length;
+ const nothing=(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length;
  if(nothing)return <div className="v-pf v-portfolio" data-page="portfolio">{head}<div className="v-pf-stack">
   <section className="v-card v-pf-worth"><h2 className="v-ov-label">Total value</h2><div className="v-ov-big" data-total>$0.00</div><p className="v-ov-since">Nothing here yet. When you add money to your wallet, it shows here.</p></section>
   {wallets.length>0&&<section className="v-card" aria-labelledby="v-eh"><div className="v-pf-empty-head"><h2 id="v-eh">Your wallets</h2></div><div className="v-ov-wallets">
@@ -74,12 +74,11 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
   </div></section>}
  </div></div>;
  const view=holdingsView(s,doc);
- const unpriced=view.lines.filter(l=>l.value===null).map(l=>l.symbol);
  const approx=s.approximate||s.missing.length>0||stale.length>0;
  const sentences=[
   ...stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`),
   ...s.missing.map(missingSentence),
-  ...(unpriced.length>1?[`${unpriced.join(' and ')} have no price just now, so they aren’t in the total.`]:unpriced.length?[`${unpriced[0]} has no price just now, so it isn’t in the total.`]:[])];
+  ...unpricedSentences(s)];
  const note=old?<Warn onRetry={onRefresh}>{`Couldn’t read your balances just now. This is the last known value, from ${old}.`}</Warn>
   :sentences.length?<Warn onRetry={stale.length||s.missing.length?onRefresh:undefined}>{sentences.join(' ')}</Warn>
   :s.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
