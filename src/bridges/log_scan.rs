@@ -43,8 +43,8 @@ pub(super) struct Scan {
 
 /// What larger steps showed about one connection. Some connections refuse them every time, and each
 /// refusal costs several requests and a slower pace after it, so a refused size is asked again only
-/// after [`FIRST_WAIT`], then twice as long each time, up to [`LONGEST_WAIT`]. Forgotten once the
-/// configured size is answered. Kept in memory only.
+/// after [`FIRST_WAIT`], then twice as long each time, up to [`LONGEST_WAIT`]. Forgotten once that
+/// size is answered. Kept in memory only.
 #[derive(Clone, Copy)]
 struct LargerSteps {
     /// The smallest size that was refused, or whose answer never came.
@@ -128,6 +128,11 @@ impl Scan {
             times: 0,
             reached: u64::MAX,
         });
+        if self.asked >= known.refused {
+            // The refusal was not about the size.
+            known.refused = u64::MAX;
+            known.times = 0;
+        }
         known.reached = known.reached.min(self.asked);
         self.remember(Some(known));
     }
@@ -650,6 +655,57 @@ mod tests {
             );
             assert_eq!(scan.window(), 38);
         }
+    }
+
+    /// A rate limit that happened to hit a small step says nothing about that size: once it is
+    /// answered, a later refusal of a large step holds back only the large ones.
+    #[test]
+    fn a_chance_refusal_of_a_small_step_does_not_hold_back_later_growth() {
+        let urls = connection("chance");
+        let mut scan = Scan::new(Some(1), 10_000).on(Some(&urls));
+        assert_eq!(pass(&mut scan, 0, 5_500_000, 1, REFUSALS[0]).0, 64);
+        wait_is_over(&urls);
+        let mut scan = Scan::new(Some(1), 10_000).on(Some(&urls));
+        pass(&mut scan, 0, 5_500_000, 5_000, REFUSALS[0]);
+        assert_eq!(scan.window(), 4_096);
+        let known = larger_steps()[&urls.join(",")];
+        assert_eq!((known.refused, known.times), (8_192, 1));
+        // Within that wait, a search whose window became small grows again at once.
+        let mut scan = Scan::new(Some(1), 10_000).on(Some(&urls));
+        pass(&mut scan, 0, 5_500_000, 5_000, REFUSALS[0]);
+        assert_eq!(scan.window(), 4_096);
+    }
+
+    /// Two searches use one connection at the same time: one is refused the larger step while the
+    /// other gets its answer. Neither pass ends early and neither skips a block.
+    #[test]
+    fn two_searches_on_one_connection_do_not_disturb_each_other() {
+        let urls = connection("shared");
+        let new = || Scan::new(Some(38), 10_000).on(Some(&urls));
+        // The scan, the size its server answers, its position, and whether the pass is over.
+        let mut searches = [(new(), 38, 0, false), (new(), 76, 0, false)];
+        while searches.iter().any(|s| !s.3) {
+            // Both ask before either is answered.
+            let asked: Vec<Option<u64>> = searches
+                .iter_mut()
+                .map(|(scan, _, from, over)| (!*over).then(|| scan.end(*from, 5_500_000)).flatten())
+                .collect();
+            for ((scan, limit, from, over), end) in searches.iter_mut().zip(asked) {
+                match end {
+                    None => *over = true,
+                    Some(end) if end - *from + 1 > *limit => {
+                        assert!(scan.retry_smaller(REFUSALS[0]));
+                    }
+                    Some(end) => {
+                        scan.answered();
+                        *from = end + 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(searches[0].2, 64 * 38);
+        assert!(searches[1].2 > 64 * 38);
+        assert!(searches.iter().all(|s| s.0.requests == 64));
     }
 
     /// A size nobody answered yet, refused with "too many requests" (a new install, or a saved size
