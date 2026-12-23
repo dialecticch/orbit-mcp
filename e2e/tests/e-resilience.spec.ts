@@ -6,6 +6,7 @@ import { setupDoneByOrbit } from '../src/onboard.js';
 import type { RpcCall } from '../src/faults.js';
 import type { Owner } from '../src/owner.js';
 import { Again } from '../src/again.js';
+import { Calm } from '../src/calm.js';
 import { Finish, nothingSentTwice, oneSafe } from '../src/finish.js';
 import { Protect } from '../src/protect.js';
 import { Retry, UNCHECKED } from '../src/retry.js';
@@ -97,7 +98,7 @@ const UNCHECKED_WAIT = 60_000, UNCHECKED_PRESSES = 5;
  * Says whether the message stands there: its “Check again” leads on, so a “Check status” above it is left alone meanwhile,
  * and for how long both stood there is noted. `look`: nothing is pressed.
  */
-function checkAgain(page: Page) {
+function checkAgain(page: Page, calm: Calm) {
   const button = page.getByRole('alert').filter({ hasText: UNCHECKED }).locator('xpath=..').getByRole('button', { name: 'Check again', exact: true });
   const status = page.getByRole('button', { name: 'Check status', exact: true }), clock = (at: number) => new Date(at).toISOString().slice(11, 19);
   let since = 0, presses = 0, both = 0;
@@ -116,7 +117,11 @@ function checkAgain(page: Page) {
     since ||= Date.now();
     if (look) return true;
     if (Date.now() - since < UNCHECKED_WAIT || !await button.isEnabled({ timeout: 1_000 }).catch(() => false)) return true;
-    if (presses >= UNCHECKED_PRESSES) throw new Error(`Orbit still couldn’t check the setup after ${presses} presses of “Check again”`);
+    const step = calm.before();
+    if (!step && presses >= UNCHECKED_PRESSES) throw new Error(`Orbit still couldn’t check the setup after ${presses} presses of “Check again”`);
+    const may = await calm.allows(step);
+    calm.fail();
+    if (!may) return true;
     try { await button.click({ timeout: 5_000 }); } catch (e) {
       // The message can go away by itself between the look and the press: the page went on, and nothing was pressed.
       if (await button.isVisible()) throw e;
@@ -125,6 +130,7 @@ function checkAgain(page: Page) {
       return false;
     }
     presses++;
+    calm.pressed(step);
     const said = `${new Date().toISOString().slice(11, 19)} press ${presses}, ${Math.round((Date.now() - since) / 1000)} s after “${UNCHECKED}” appeared`;
     console.log(`check again ${said}`);
     note('check again', said);
@@ -160,6 +166,7 @@ function listen(page: Page) {
 
 // The limits are signed as a readable text; the setup's own signature is a 32-byte code, which is not counted here.
 const isCode = (data: unknown) => /^0x[0-9a-fA-F]{64}$/.test(String(data));
+const codeSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.method === 'personal_sign' && isCode(c.params[0])).length;
 const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.method === 'personal_sign' && !isCode(c.params[0])).length;
 
 /**
@@ -167,7 +174,7 @@ const limitSignatures = (owner: Owner) => owner.wallet.calls.filter(c => c.metho
  * approval couldn't be sent, its own Try again, until the wallet is asked. (A locator handler doesn't fire while
  * a poll waits, so the presses are made here.)
  */
-async function approveThroughFaults(owner: Owner, page: Page, retry: Retry, again: Again) {
+async function approveThroughFaults(owner: Owner, page: Page, retry: Retry, again: Again, calm: Calm) {
   // After limits signed from “Approve with your wallet”, the setup approval (step 2 of 2) starts by itself once Orbit
   // has prepared it: nothing is pressed for it, only the page's “Try again” when offered, or the
   // approval's own button once the page had started it and it stands there again. Otherwise the owner presses.
@@ -176,7 +183,7 @@ async function approveThroughFaults(owner: Owner, page: Page, retry: Retry, agai
   const asked = () => owner.wallet.calls.filter(c => /^(personal_sign|eth_signTypedData_v4|eth_sendTransaction)$/.test(c.method)).length;
   const before = asked();
   const done = () => bySelf ? owner.signedAfterLimits() : asked() > before;
-  const end = Date.now() + (PATIENCE || 600_000), unchecked = checkAgain(page);
+  const end = Date.now() + (PATIENCE || 600_000), unchecked = checkAgain(page, calm);
   while (!done()) {
     if (Date.now() > end) throw new Error(`${bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup'}; pressed: ${retry.said()}`);
     await retry.pressOffered('Try again');
@@ -246,7 +253,9 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   steady();
   const seen = listen(page);
   const start = Number(BigInt(await world.rpc('base', 'eth_blockNumber')));
-  const finish = new Finish(page);
+  // After three presses in one step of the setup the faults are off for one more, which has to lead on.
+  const calm = new Calm(page, () => relay.set({ rate429: 0, rateDrop: 0, only: undefined, match: undefined }), steady);
+  const finish = new Finish(page, calm);
   await finish.refuseFirst();
   // A person presses the page's own retry when it offers one; nothing else. A press on the preparation's own
   // Try again is counted: preparation must get past its connection fault by itself.
@@ -268,6 +277,8 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   const first = page.waitForResponse(r => /\/approve$/.test(r.url()) && r.request().method() === 'POST', { timeout: 120_000 });
   await owner.signSetupApproval();
   retry.limitsSigned(owner.setupStartsBySelf());
+  retry.calm = calm;
+  again.calm = calm;
   await first;
   // (b) The next setup run fails as a whole, once. (c) In the runs after it, composition loses its connection until Orbit
   // has told the page so once.
@@ -290,21 +301,24 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   steady();
   note('forced', `limits approvals ${seen.approvals.map(a => a.status).join(',')}; setup runs ${seen.runs}, composition lost its connection in ${seen.composeRetry}`);
 
-  await approveThroughFaults(owner, page, retry, again).finally(() => { retry.report(); again.report(); });
+  await approveThroughFaults(owner, page, retry, again, calm).catch(e => { calm.report(); throw e; }).finally(() => { retry.report(); again.report(); });
   expect(limitSignatures(owner), 'the limits were never asked again').toBe(1);
   protect.watch();
   await waitPressingRetries(retry, 'Orbit to finish setup with protection on', async () => {
     protect.fail();
     await finish.pressIfShown();
     if (!await protect.shown()) await again.look();
+    calm.fail();
     return (await setupDoneByOrbit(world, 'base').catch(() => false)) || null;
   }, PATIENCE || 900_000, () => protect.shown()).finally(() => {
+    calm.report();
     retry.report();
     again.report();
     if (owner.pressedAgain.length) note('again', owner.pressedAgain.join(' | '));
     if (!finish.worked) note('finish', `pressed: ${finish.presses.join(' | ') || 'never'}`);
     if (protect.presses.length) note('protection', `pressed: ${protect.presses.join(' | ')}`);
   });
+  calm.end();
   await protect.stop();
   finish.check();
   note('finish', `${new Date().toISOString().slice(11, 19)} setup done with protection on`);
@@ -312,6 +326,7 @@ test('first setup completes through a rate-limited, flaky connection', async ({ 
   await nothingSentTwice(world, 'base', start);
   await oneSafe(world, 'base', start, safe);
   expect(owner.wallet.sent.length, 'the owner paid for the setup once').toBe(1);
+  expect(codeSignatures(owner), 'the wallet signed the setup approval four times at most').toBeLessThanOrEqual(4);
   await protect.check(start);
 
   note('faults', `${relay.injected.length} of ${relay.methods.length} requests refused or dropped`);

@@ -1,4 +1,5 @@
 import type { Page, Response } from '@playwright/test';
+import type { Calm } from './calm.js';
 import { note } from './fixtures.js';
 
 /** Buttons that start a setup run: pressed again only when Orbit's last run said that trying again helps. */
@@ -25,6 +26,9 @@ export class Again {
   private running = 0;
   /** What the last setup run answered. */
   private last: { retry: boolean; said: string } | null = null;
+
+  /** From the limits signature on: a run button belongs to its setup step and is counted there. */
+  calm: Calm | null = null;
 
   constructor(private readonly page: Page) {
     const run = (url: string) => new URL(url).pathname === '/api/console/run_quick_setup';
@@ -55,8 +59,12 @@ export class Again {
       if (strict) throw new Error(`the page offers “${label}” again, but ${orbit}`);
       return this.once(`“${label}” stands there and is not pressed (${place}); ${orbit}`);
     }
-    const n = this.count.get(label) ?? 0;
-    if (n >= MOST) throw new Error(`“${label}” was pressed ${MOST} times and is offered again (${place}); ${orbit}`);
+    const n = this.count.get(label) ?? 0, step = RUN.test(label) ? this.calm?.before() ?? null : null;
+    if (step) {
+      const may = await this.calm!.allows(step);
+      this.calm!.fail();
+      if (!may) return;
+    } else if (n >= MOST) throw new Error(`“${label}” was pressed ${MOST} times and is offered again (${place}); ${orbit}`);
     // The page can move on between the look and the press: then nothing was pressed.
     try { await offered.click({ timeout: 5_000 }); } catch (e) {
       if (await offered.isVisible()) throw e;
@@ -64,8 +72,9 @@ export class Again {
       return;
     }
     this.count.set(label, n + 1);
+    this.calm?.pressed(step);
     this.label = '';
-    const said = `${time()} “${label}”, ${n + 1} of at most ${MOST} (${place}); ${orbit}`;
+    const said = `${time()} “${label}”, press ${n + 1} (${place}); ${orbit}`;
     this.presses.push(said);
     console.log(`pressed again ${said}`);
   }

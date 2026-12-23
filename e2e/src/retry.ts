@@ -1,4 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
+import type { Calm, Step } from './calm.js';
 import { note } from './fixtures.js';
 
 /** The page's own retry buttons, which a person presses when offered. */
@@ -15,6 +16,8 @@ const BETWEEN = 10_000;
 export const UNCHECKED = 'Orbit couldn’t check your setup safely just now';
 /** Every button but that message's “Check again”: it asks for a few minutes' wait, so only the step that waits presses it. */
 const NOT_UNCHECKED = `xpath=//button[not(normalize-space()="Check again" and ancestor::*[*[@role="alert" and contains(., "${UNCHECKED}")]])]`;
+/** The setup's own card, also after the approval went through. */
+const CARD = /couldn’t check your setup safely|setup couldn’t be prepared|wasn’t prepared/;
 const time = () => new Date().toISOString().slice(11, 19);
 const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
 
@@ -39,6 +42,8 @@ export class Retry {
   private started: string | null = null;
   private approvalPressed = false;
   private readonly twice = new Set<string>();
+  /** Counts the presses of each step; after three it switches the faults off for one more. */
+  calm: Calm | null = null;
   /** When each button was last pressed, by its label. */
   private readonly last = new Map<string, number>();
 
@@ -99,7 +104,17 @@ export class Retry {
   }
 
   /** Stops the test once presses have failed for a minute, with exactly that reason. */
-  fail() { if (this.failure) throw this.failure; }
+  fail() { this.calm?.fail(); if (this.failure) throw this.failure; }
+
+  /** The setup step a press belongs to; null for everything else (status looks, protection). */
+  private step(approval: boolean, label: string, near: string): Step | null {
+    if (!this.due || !this.calm) return null;
+    const before = this.calm.before();
+    if (approval) return before;
+    if (label !== 'Try again') return null;
+    if (before && before !== 'send the signed approval') return before;
+    return CARD.test(near) ? 'the setup card' : null;
+  }
 
   /** What was pressed, for the notes and for an error. */
   said() { return this.presses.join(' | ') || 'never'; }
@@ -120,18 +135,21 @@ export class Retry {
       // The words around the button say which message it belongs to.
       const label = flat(await button.innerText({ timeout: 1_000 }).catch(() => '?'));
       if (Date.now() - (this.last.get(label) ?? 0) < BETWEEN) return;
-      if (approval) this.approvalPressed = true;
       const near = flat(approval ? (await this.approval().getByRole('status').allInnerTexts().catch(() => [])).join(' ') || 'no sentence beside it' : await button.evaluate(b => {
         let at = b.parentElement;
         while (at?.parentElement && at.innerText.trim() === (b as HTMLElement).innerText.trim()) at = at.parentElement;
         return at?.innerText ?? '';
       }, undefined, { timeout: 1_000 }).catch(() => ''));
+      const step = this.step(approval, label, near);
+      if (this.calm && !await this.calm.allows(step)) return;
+      if (approval) this.approvalPressed = true;
       const which = `${at} ${whose} “${label}”${near && near !== label ? ` (${near.slice(0, 160)})` : ''}`;
       try {
         const counts = !approval && await this.page.getByText(this.counted).first().isVisible();
         await button.click({ timeout: 5_000 });
         this.presses.push(which);
         this.last.set(label, Date.now());
+        this.calm?.pressed(step);
         this.failures = [];
         if (counts) this.countedPresses++;
       } catch (e) { this.failed(which, e as Error); }

@@ -1,4 +1,5 @@
 import { expect, type Page, type Response } from '@playwright/test';
+import type { Calm } from './calm.js';
 import { note } from './fixtures.js';
 import type { Chain, World } from './world.js';
 
@@ -20,7 +21,8 @@ export class Finish {
   private asked = 0;
   private readonly screen;
 
-  constructor(private readonly page: Page) {
+  /** `calm`: after three presses the faults are switched off, and one more has to lead on. */
+  constructor(private readonly page: Page, private readonly calm: Calm | null = null) {
     this.screen = page.locator('section[data-stop="setup-review"]')
       .filter({ has: page.getByRole('heading', { name: HEADING, exact: true }) }).filter({ hasText: WORDS });
   }
@@ -37,11 +39,15 @@ export class Finish {
 
   button() { return this.screen.getByRole('button', { name: 'Finish', exact: true }); }
 
-  /** Presses “Finish” if its screen shows. Fails when it is needed more than three times. */
+  /** Presses “Finish” if its screen shows. Fails when it is needed more than three times, or doesn't lead on once the connection is good. */
   async pressIfShown(): Promise<void> {
     const button = this.button();
     if (!await button.isVisible().catch(() => false) || !await button.isEnabled().catch(() => false)) return;
-    if (this.presses.length >= MOST) throw new Error(`“Finish” was pressed ${MOST} times and is offered again: ${this.presses.join(' | ')}`);
+    if (this.calm) {
+      const may = await this.calm.allows('Finish');
+      this.calm.fail();
+      if (!may) return;
+    } else if (this.presses.length >= MOST) throw new Error(`“Finish” was pressed ${MOST} times and is offered again: ${this.presses.join(' | ')}`);
     const n = this.presses.push(`${time()} no answer`) - 1;
     // The page reads the setup's state first; when that is refused, the step itself is never asked for.
     const answer = this.page.waitForResponse((r: Response) => {
@@ -50,6 +56,7 @@ export class Finish {
     }, { timeout: 180_000 }).catch(() => null);
     // The screen moved on between the look and the click: nothing was pressed.
     if (!await button.click({ timeout: 5_000 }).then(() => true, () => false)) { this.presses.splice(n, 1); return; }
+    this.calm?.pressed('Finish');
     const r = await answer;
     if (!r) return;
     const body = await r.json().catch(() => null) as { error?: string } | null;
