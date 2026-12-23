@@ -38,7 +38,7 @@ it('says the transfer is on its way, links it, and Check again sends it again',(
  expect(html).toContain(`href="https://basescan.org/tx/${hash}"`);
  expect(html).toContain(SEE_TRANSFER);
  expect(html).toContain(RESEND_HINT);
- expect(html).toContain('If it’s stuck, Check again sends it again with a higher network fee. Only one of the two can go through, so nothing is paid twice.');
+ expect(html).toContain('If it’s stuck, Check again can send it again with a higher network fee. Only one of the two can go through, so nothing is paid twice.');
  expect(html).toContain('The network fees for your protection wallet are on their way. This usually takes a minute or two.');
  expect(html).not.toContain('still being confirmed');
 });

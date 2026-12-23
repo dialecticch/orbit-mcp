@@ -5,11 +5,11 @@ type Payment={lastEnable?:string;transactionHash?:string;transfer_state?:string}
 export const openTransfer=(plan:Payment|null)=>plan?.lastEnable==='pending'&&!!plan.transactionHash;
 /** The network has the transfer that pays the protection wallet's fees; not yet confirmed (owner-approved wording). */
 export const PENDING_TRANSFER_LINE='The network fees for your protection wallet are on their way. This usually takes a minute or two.';
-export const RESEND_HINT='If it’s stuck, Check again sends it again with a higher network fee. Only one of the two can go through, so nothing is paid twice.';
+export const RESEND_HINT='If it’s stuck, Check again can send it again with a higher network fee. Only one of the two can go through, so nothing is paid twice.';
 /** While Orbit can't say that the transfer is on its way, the title says how things stand. */
 export const NOT_ON_YET_TITLE='Protection isn’t on yet.';
 /** The network doesn't know the transfer: nothing is on its way, and Check again sends the same one. */
-export const NOT_SENT_LINE='The payment for your protection wallet’s network fees didn’t reach the network.';
+export const NOT_SENT_LINE='The network doesn’t have the payment for your protection wallet’s network fees.';
 export const NOT_SENT_HINT='Check again sends the same payment again. It can only go through once, so you never pay twice.';
 /** Orbit can't tell whether the network has it: never "on its way". */
 export const UNCONFIRMED_LINE='The payment for your protection wallet’s network fees isn’t confirmed yet.';
