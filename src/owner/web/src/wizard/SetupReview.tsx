@@ -369,9 +369,11 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // (so nothing would be running), keeps the usual controls.
  const installing=!askWait&&!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready!==true;
  useEffect(()=>{if(installing&&live.canRun&&!live.running&&!live.awaitingConfirmation&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&autoRunFor.current!==key){autoRunFor.current=key;void (live.runAuto??live.run)();}},[installing,live.canRun,live.running,live.awaitingConfirmation,live.runError,live.registrationUnknown,live.preparationError,key]); // eslint-disable-line react-hooks/exhaustive-deps
+ // The run ended with one of these and Orbit then says the packages are missing: the same run can put it right.
+ const installError=live.preparationError===PREPARATION_COPY.instructions||live.preparationError===PREPARATION_COPY.packages;
  // The packages are missing and nothing installs them: every other wait, stop or question on this page goes first.
  const installMissing=(notInstalled||(runFailed&&live.readiness?.packages_ready===false&&live.readiness?.owner_batch_ready!==true))&&!live.running&&!currentId&&!artifact&&!askWait&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords
-  &&!live.stopped&&!live.awaitingConfirmation&&!live.registrationUnknown&&!live.preparationRetry&&!live.preparationError&&!live.preparationCause&&!live.paidAccessWait&&!live.readiness?.execution_confirmed;
+  &&!live.stopped&&!live.awaitingConfirmation&&!live.registrationUnknown&&!live.preparationRetry&&(!live.preparationError||installError)&&!live.preparationCause&&!live.paidAccessWait&&!live.readiness?.execution_confirmed;
  const installGaveUp=installMissing&&againTries>=INSTALL_AGAIN_MS.length;
  useEffect(()=>{
   if(!installMissing||againTries>=INSTALL_AGAIN_MS.length)return;
@@ -501,12 +503,12 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  </section>;
  if(installGaveUp)return <section className="wz-stop" data-stop="setup-review" data-install-failed="">
   <h2 className="wz-h">Your setup couldn’t be prepared.</h2>
-  <Trouble sentence={PREPARATION_COPY.packages} primary={{label:'Try again',onClick:installNow}}/>
+  <Trouble sentence={live.preparationError??PREPARATION_COPY.packages} primary={{label:'Try again',onClick:installNow}}/>
  </section>;
  if(quietPrepare)return <section className="wz-stop wz-working" data-stop="setup-review" data-preparing="">
   <h2 className="wz-h">Preparing your setup.</h2>
   {secondStep&&<p className="wz-small" role="status" data-step="2">{STEP_TWO_PREPARING}</p>}
-  {installMissing?<p className="wz-lede" role="status" data-install-again="">{INSTALL_AGAIN} <button type="button" className="wz-text-link" onClick={installNow}>Try again now</button></p>
+  {installMissing?<p className="wz-lede" role="status" data-install-again="">{live.preparationError??INSTALL_AGAIN} <button type="button" className="wz-text-link" onClick={installNow}>Try again now</button></p>
    :<LateLine normal={RUNNING_LEDE} onCheck={()=>live.recheck()}/>}
   <PreparationProgress stage={installing?PREP_INSTALL(true):PREP_APPROVAL(true)} stages={[PREP_INSTALL(installing,!installing),PREP_APPROVAL(!installing,false)]}/>
  </section>;

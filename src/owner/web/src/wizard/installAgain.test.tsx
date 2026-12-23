@@ -1,6 +1,6 @@
 import {act,create,type ReactTestInstance,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,beforeEach,expect,it,vi} from 'vitest';
-import {INSTALL_AGAIN,INSTALL_AGAIN_MS,INSTALL_RETRY_MS,PREP_RETRY_MS,SetupReview} from './SetupReview';
+import {INSTALL_AGAIN,INSTALL_AGAIN_MS,INSTALL_RETRY_MS,PREP_RETRY_MS,PREP_TRIES,SetupReview} from './SetupReview';
 import {PREPARATION_COPY} from './envelope';
 import type {LiveSetupContext,ScopedSetupTransport} from './setupIntegration';
 import {consoleCallRaw} from '../api';
@@ -102,4 +102,36 @@ it('“Check again” on the card about an unchecked setup leads to the install 
  await wait(600_000);expect(auto()).toBe(1);
  answer={code:'packages_not_installed'};await act(async()=>{button('Check again')!.props.onClick();});await flush();
  await wait(INSTALL_AGAIN_MS[0]);expect(auto()).toBe(2);
+});
+it.each([['the instructions',PREPARATION_COPY.instructions],['a package',PREPARATION_COPY.packages]])('the run ended without %s and Orbit says the packages are missing: started again by itself, a fixed number of times, then a button',async(_w,sentence)=>{
+ // The run answered, but not with a setup, and didn't mark it as worth a retry. The page stood on "Running…" for ten minutes.
+ const ends=async()=>{await draw({running:true,preparationError:null});await draw({running:false,preparationError:sentence});await ask();};
+ await draw();
+ for(let i=0;i<INSTALL_AGAIN_MS.length;i++){
+  await ends();expect(auto()).toBe(i+1);expect(words()).toContain(sentence);expect(words()).not.toContain(INSTALL_AGAIN);expect(button('Try again now')).toBeTruthy();
+  await wait(INSTALL_AGAIN_MS[i]);expect(auto()).toBe(i+2);
+ }
+ await ends();await wait(600_000);expect(auto()).toBe(1+INSTALL_AGAIN_MS.length);expect(pressed()).toBe(0);
+ expect(words()).toContain(sentence);expect(words()).not.toContain('Running…');
+ await act(async()=>{button('Try again')!.props.onClick();});expect(pressed()).toBe(1);
+});
+it.each([['a wallet that couldn’t be saved',{preparationError:PREPARATION_COPY.save_safe}],['a typed cause with its own card',{preparationError:PREPARATION_COPY.instructions,preparationCause:{}}],['an error the page already repeats',{preparationError:PREPARATION_COPY.instructions,preparationRetry:true}]] as const)('the install isn’t what is started again after %s',async(_w,extra)=>{
+ await draw();await draw({running:true});await draw({running:false,...extra});await ask();expect(view!.root.findAll(n=>n.props['data-install-again']!==undefined)).toHaveLength(0);
+});
+it('a run Orbit marks as worth a retry is repeated by that repeat alone: never two starts, and none after its last try',async()=>{
+ const starts:number[]=[];
+ await draw();vi.mocked(live.runAuto as ()=>void).mockImplementation(()=>{starts.push(Date.now());});
+ const ends=async()=>{await draw({running:true,preparationError:null,preparationRetry:false});await draw({running:false,preparationError:PREPARATION_COPY.instructions,preparationRetry:true});};
+ for(let i=0;i<PREP_TRIES;i++){
+  await ends();await ask();expect(starts).toHaveLength(i);await wait(PREP_RETRY_MS-INSTALL_RETRY_MS);expect(starts).toHaveLength(i+1);
+  // Orbit's "not installed" arrived in between and still says so; nothing else starts while this one runs.
+  await draw({running:true,preparationError:null,preparationRetry:false});await wait(200_000);expect(starts).toHaveLength(i+1);
+ }
+ await ends();await wait(600_000);expect(starts).toHaveLength(PREP_TRIES);expect(pressed()).toBe(0);
+});
+it('a retried run that then ends for good hands over to the install repeat, one start at a time',async()=>{
+ await draw();
+ await draw({running:true});await draw({running:false,preparationError:PREPARATION_COPY.instructions,preparationRetry:true});await ask();await wait(PREP_RETRY_MS-INSTALL_RETRY_MS);expect(auto()).toBe(2);
+ await draw({running:true,preparationError:null,preparationRetry:false});await draw({running:false,preparationError:PREPARATION_COPY.instructions});await ask();expect(auto()).toBe(2);
+ await wait(INSTALL_AGAIN_MS[0]-1);expect(auto()).toBe(2);await wait(1);expect(auto()).toBe(3);
 });
