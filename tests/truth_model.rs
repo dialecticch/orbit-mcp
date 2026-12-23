@@ -120,6 +120,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
          default never relaxes a limit and is never shown as a fact",
     ),
     (
+        "src/bridges/resolve.rs",
+        ".max(p.dest_scan_from.unwrap_or(0))",
+        "no saved start yet, not a failed read: `max()` keeps the later of two start blocks, and 0 \
+         is never the later one, so the search starts at the block worked out from the send time",
+    ),
+    (
         "src/policy/registry.rs",
         ".unwrap_or(0)",
         "`max()` over a possibly-empty version iterator: no prior version genuinely means a \
