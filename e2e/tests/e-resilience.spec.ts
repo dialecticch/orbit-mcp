@@ -92,27 +92,44 @@ const NOT_STARTED = /waiting for node to spawn|did not start within/;
 /** It asks to check again in a few minutes: a person waits a minute first, and gives up after five tries. */
 const UNCHECKED_WAIT = 60_000, UNCHECKED_PRESSES = 5;
 
-/** Presses “Check again” inside that message only, never another one on the page; every press is noted with its time. */
+/**
+ * Presses “Check again” inside that message only, never another one on the page; every press is noted with its time.
+ * Says whether the message stands there: its “Check again” leads on, so a “Check status” above it is left alone meanwhile,
+ * and for how long both stood there is noted. `look`: nothing is pressed.
+ */
 function checkAgain(page: Page) {
   const button = page.getByRole('alert').filter({ hasText: UNCHECKED }).locator('xpath=..').getByRole('button', { name: 'Check again', exact: true });
-  let since = 0, presses = 0;
-  return async () => {
-    if (!await button.isVisible()) { since = 0; return; }
+  const status = page.getByRole('button', { name: 'Check status', exact: true }), clock = (at: number) => new Date(at).toISOString().slice(11, 19);
+  let since = 0, presses = 0, both = 0;
+  const beside = async (shown: boolean) => {
+    if (shown && await status.first().isVisible()) { both ||= Date.now(); return; }
+    if (!both) return;
+    const said = `“Check status” and this “Check again” stood there together from ${clock(both)} to ${clock(Date.now())}; “Check status” not pressed, “Check again” pressed ${presses} time(s) so far`;
+    both = 0;
+    console.log(`check again ${said}`);
+    note('check again', said);
+  };
+  return async (look = false): Promise<boolean> => {
+    const shown = await button.isVisible();
+    await beside(shown);
+    if (!shown) { since = 0; return false; }
     since ||= Date.now();
-    if (Date.now() - since < UNCHECKED_WAIT || !await button.isEnabled({ timeout: 1_000 }).catch(() => false)) return;
+    if (look) return true;
+    if (Date.now() - since < UNCHECKED_WAIT || !await button.isEnabled({ timeout: 1_000 }).catch(() => false)) return true;
     if (presses >= UNCHECKED_PRESSES) throw new Error(`Orbit still couldn’t check the setup after ${presses} presses of “Check again”`);
     try { await button.click({ timeout: 5_000 }); } catch (e) {
       // The message can go away by itself between the look and the press: the page went on, and nothing was pressed.
       if (await button.isVisible()) throw e;
       note('check again', `${new Date().toISOString().slice(11, 19)} not pressed: the message went away by itself`);
       since = 0;
-      return;
+      return false;
     }
     presses++;
     const said = `${new Date().toISOString().slice(11, 19)} press ${presses}, ${Math.round((Date.now() - since) / 1000)} s after “${UNCHECKED}” appeared`;
     console.log(`check again ${said}`);
     note('check again', said);
     since = 0;
+    return true;
   };
 }
 
@@ -163,10 +180,10 @@ async function approveThroughFaults(owner: Owner, page: Page, retry: Retry, agai
   while (!done()) {
     if (Date.now() > end) throw new Error(`${bySelf ? 'the wallet was never asked to approve the setup by itself' : 'the wallet was never asked to approve the setup'}; pressed: ${retry.said()}`);
     await retry.pressOffered('Try again');
-    await unchecked();
-    await again.look();
+    if (!await unchecked()) await again.look();
     await page.waitForTimeout(3_000);
   }
+  await unchecked(true);
 }
 
 /** Wait for Orbit's own word, pressing the page's offered retry as a person would while they wait. */
