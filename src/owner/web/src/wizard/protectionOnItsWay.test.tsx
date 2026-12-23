@@ -21,7 +21,8 @@ afterEach(async()=>{await act(async()=>view?.unmount());vi.unstubAllGlobals();vi
 const scope={safe:'base-safe',chain:'base',chainId:8453,address:'0x'+'1'.repeat(40)};
 const hash='0x'+'a'.repeat(64);
 const plan={scope,revision:'r1',available:true,lastEnable:'none',route:'already_funded',already_approved_by:'nothing_to_send',sourceAddress:'0x'+'2'.repeat(40),guardianAddress:'0x'+'3'.repeat(40),nativeSymbol:'ETH',amountBaseUnits:'100',operatorReserveBaseUnits:'100',estimatedFeeBaseUnits:'10',reason:'ready'} as GuardianFundingPlan;
-const onItsWay={...plan,lastEnable:'pending',transactionHash:hash} as GuardianFundingPlan;
+// As Orbit answers: a plan with an open transfer is never `available`.
+const onItsWay={...plan,available:false,lastEnable:'pending',transactionHash:hash,transfer_state:'on_network'} as GuardianFundingPlan;
 const mount=async(protection:{plan:()=>Promise<GuardianFundingPlan>;enable:(...a:unknown[])=>Promise<unknown>})=>{
  await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={protection as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  for(let i=0;i<8;i++)await act(async()=>{await Promise.resolve();});

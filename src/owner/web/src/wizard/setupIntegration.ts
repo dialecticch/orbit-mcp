@@ -75,6 +75,9 @@ export interface GuardianFundingPlan {
  lastEnableRevision?:string;
  /** The transfer that pays the guardian's fees, once sent while `lastEnable` is pending. */
  transactionHash?:string;
+ /** What Orbit knows about that transfer, only while `lastEnable` is pending: the network has it, the network provably doesn't
+  *  know it, or neither is certain. An Orbit that doesn't say counts as `unconfirmed`. */
+ transfer_state?:'not_on_network'|'on_network'|'unconfirmed';
  /** Why nothing further must be approved for the guardian's gas, or null when it isn't covered. The
   *  page turns protection on by itself ONLY for "setup_permission" or "nothing_to_send"; "spending_plan" means the
   *  approved spending plan pays (run it first; enable would refuse), and null/absent means not covered. */

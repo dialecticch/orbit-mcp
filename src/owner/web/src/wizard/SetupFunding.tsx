@@ -171,14 +171,24 @@ export function refusalOf(e:unknown,chain:string):ProtectionRefusal|null{
  const data=(e as {data?:{code?:string;retry?:boolean}}|null)?.data;
  return {line,waiting:data?.code==='protection_waiting_for_gas'||data?.retry===true,...(data?.code==='protection_plan_changed'?{changed:true}:{})};
 }
-/** The transfer that pays the protection wallet's fees, sent and not yet confirmed (owner-approved wording). */
+/** A transfer Orbit made for the protection wallet's fees that isn't settled yet. */
+const openTransfer=(plan:GuardianFundingPlan|null)=>plan?.lastEnable==='pending'&&!!plan.transactionHash;
+/** The network has the transfer that pays the protection wallet's fees; not yet confirmed (owner-approved wording). */
 export const PENDING_TRANSFER_LINE='The network fees for your protection wallet are on their way. This usually takes a minute or two.';
+/** While Orbit can't say that the transfer is on its way, the title says how things stand. */
+export const NOT_ON_YET_TITLE='Protection isn’t on yet.';
+/** The network doesn't know the transfer: nothing is on its way, and Check again sends the same one. */
+export const NOT_SENT_LINE='The payment for your protection wallet’s network fees didn’t reach the network.';
+export const NOT_SENT_HINT='Check again sends the same payment again. It can only go through once, so you never pay twice.';
+/** Orbit can't tell whether the network has it: never "on its way". */
+export const UNCONFIRMED_LINE='The payment for your protection wallet’s network fees isn’t confirmed yet.';
+export const UNCONFIRMED_HINT='Check again looks once more. If the payment never arrived, Orbit sends it again. It can only go through once, so you never pay twice.';
 export const SEE_TRANSFER='See the transfer';
 export const RESEND_HINT='If it’s stuck, Check again sends it again with a higher network fee. Only one of the two can go through, so nothing is paid twice.';
 /** How long a sent transfer may stay unconfirmed under "Finishing your setup." before the page shows it, with Check again. */
 export const PENDING_PATIENCE_MS=2*60*1000;
 const pendingSeenKey=(hash:string)=>`orbit:protection-pending-seen:${hash}`;
-/** Whether the transfer that is on its way has waited past PENDING_PATIENCE_MS. When it was first seen is kept for the
+/** Whether the open transfer needs the owner's look: it has waited past PENDING_PATIENCE_MS, or the network doesn't know it. When it was first seen is kept for the
  *  tab (keyed by its hash), so a reload doesn't start the wait over. */
 export function usePendingStuck(plan:GuardianFundingPlan|null):boolean{
  const hash=plan?.lastEnable==='pending'&&plan.transactionHash?plan.transactionHash:null;
@@ -187,7 +197,7 @@ export function usePendingStuck(plan:GuardianFundingPlan|null):boolean{
  if(hash){try{const saved=Number(sessionStorage.getItem(pendingSeenKey(hash)));if(Number.isFinite(saved)&&saved>0)since=saved;else{since=Date.now();sessionStorage.setItem(pendingSeenKey(hash),String(since));}}catch{since=since??Date.now();}}
  const left=since===null?null:since+PENDING_PATIENCE_MS-Date.now();
  useEffect(()=>{if(left===null||left<=0)return;const t=setTimeout(()=>tick(n=>n+1),left+50);return()=>clearTimeout(t);},[hash,left!==null&&left>0]); // eslint-disable-line react-hooks/exhaustive-deps
- return left!==null&&left<=0;
+ return left!==null&&(left<=0||plan?.transfer_state==='not_on_network');
 }
 /** The protection wallet was funded but its watchdog didn’t start: plain words, one Try again. */
 export const START_FAILED_TITLE='Setup is done, but protection didn’t start.';
@@ -209,7 +219,7 @@ export const WAITING_GAS_RECHECK_MS=15_000;
 export function GuardianPlanView({plan,busy,sending,pending,onEnable,onCheck,onResend,onStartAgain,protectionStatus,protectionReason,onOpenConsole,planState='failed',refusal=null,attemptedHere=false,stale=false,updated=false}:{plan:GuardianFundingPlan|null;busy:boolean;/** A request is being sent (not only a plan read): the button's label says so only then. */ sending?:boolean;pending:boolean;
  /** Approve found new figures and swapped them in; one plain line asks for a look before approving. */ updated?:boolean;
  /** The shown plan has expired and a fresh one is being read. */ stale?:boolean;
- /** Ask Orbit to send the transfer that is on its way again, at today's fee (same plan revision). */ onResend?:()=>void;
+ /** Ask Orbit to send the open transfer again (same plan revision). */ onResend?:()=>void;
  /** Ask Orbit once to start a watchdog that didn’t start (plan `watchdog_start_failed`). */ onStartAgain?:()=>void;
  /** This page itself sent a request that was then refused; only then does it say an attempt failed. */ attemptedHere?:boolean;
  /** Orbit refused the request; its plain words, shown instead of "still being confirmed". A wait (gas on its way)
@@ -233,8 +243,10 @@ export function GuardianPlanView({plan,busy,sending,pending,onEnable,onCheck,onR
  if(said?.waiting&&!said.changed)return <section className="wz-stop wz-working" data-stop="watchdog-plan" data-enable="waiting"><h2 className="wz-h">Turning on protection.</h2><p className="wz-lede" role="status">{said.line}</p><p className="wz-small wz-muted">This page checks again by itself. <button type="button" className="wz-text-link" disabled={busy} onClick={onCheck}>Check now</button></p></section>;
  if(said&&!said.changed)return <section className="wz-stop" data-stop="watchdog-plan" data-enable="refused"><h2 className="wz-h">Protection isn’t on yet.</h2><p className="wz-lede" role="status">{said.line}</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
  const sentHash=plan?.lastEnable==='pending'&&plan.transactionHash?plan.transactionHash:null;
- if(pending&&sentHash){const url=plan?txExplorerUrl(plan.scope.chain,sentHash):null;
-  return <section className="wz-stop" data-stop="watchdog-plan" data-enable="on-its-way"><h2 className="wz-h">Turning on protection.</h2><p className="wz-lede" role="status">{PENDING_TRANSFER_LINE}</p>{url&&<p className="wz-small"><a className="wz-text-link" href={url} target="_blank" rel="noopener noreferrer">{SEE_TRANSFER}</a></p>}<button className="wz-primary" disabled={busy} onClick={onResend??onCheck}>Check again</button>{onResend&&<p className="wz-small wz-muted">{RESEND_HINT}</p>}</section>;}
+ if(pending&&sentHash){const state=plan?.transfer_state==='not_on_network'||plan?.transfer_state==='on_network'?plan.transfer_state:'unconfirmed',notSent=state==='not_on_network';
+  const url=plan&&!notSent?txExplorerUrl(plan.scope.chain,sentHash):null;
+  const [line,hint]=notSent?[NOT_SENT_LINE,NOT_SENT_HINT]:state==='on_network'?[PENDING_TRANSFER_LINE,RESEND_HINT]:[UNCONFIRMED_LINE,UNCONFIRMED_HINT];
+  return <section className="wz-stop" data-stop="watchdog-plan" data-enable={notSent?'not-sent':state==='on_network'?'on-its-way':'unconfirmed'}><h2 className="wz-h">{state==='on_network'?'Turning on protection.':NOT_ON_YET_TITLE}</h2><p className="wz-lede" role="status">{line}</p>{url&&<p className="wz-small"><a className="wz-text-link" href={url} target="_blank" rel="noopener noreferrer">{SEE_TRANSFER}</a></p>}<button className="wz-primary" disabled={busy} onClick={onResend??onCheck}>{sending?'Checking…':'Check again'}</button>{onResend&&<p className="wz-small wz-muted">{hint}</p>}</section>;}
  if(pending)return <section className="wz-stop" data-stop="watchdog-plan" data-enable="pending"><h2 className="wz-h">Turning on protection.</h2><p className="wz-lede" role="status">Your last request to turn on protection is still being confirmed. This usually takes under a minute.</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
  // While the approved spending plan pays the guardian, Enable is never offered (Orbit refuses it).
  if(plan?.already_approved_by==='spending_plan')return <section className="wz-stop" data-stop="watchdog-plan" data-plan="spending_plan"><h2 className="wz-h">Turn on protection.</h2><p className="wz-lede" role="status">Your spending plan pays your protection wallet’s network fees. Protection turns on once they have arrived.</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
@@ -290,27 +302,32 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
  /** Taken as a plan read begins, handed to `reconcile` with its answer. */
  const askedNow=()=>!!key&&askedAgain.current===key;
  useEffect(()=>{try{setPending(!!sessionStorage.getItem(pendingKey));}catch{setPending(true);}},[key]);
+ // A failed resend's line goes once that transfer is settled; it must not hold back turning protection on after it.
+ const resendFailed=useRef(false);
  /** Fold a freshly read plan's reconciled request state into the guard. */
  const reconcile=(current:GuardianFundingPlan,asked=false)=>{
   const usable=current.available&&(current.lastEnable==='none'||current.lastEnable==='refused'||current.lastEnable==='confirmed');
   const agentShort=current.route==='operator_recovery'&&!!current.operatorFunding&&current.lastEnable!=='pending'&&current.lastEnable!=='unknown';
   if(asked&&askedNow()&&(usable||agentShort)){askedAgain.current=null;setRefusal(null);}
+  if(resendFailed.current&&!openTransfer(current)&&current.lastEnable!=='unknown'){resendFailed.current=false;setError(null);}
   setPending(old=>old||current.lastEnable==='pending'||current.lastEnable==='unknown');
   if(current.lastEnable==='confirmed'||current.lastEnable==='watchdog_start_failed'||current.lastEnable==='refused'||current.lastEnable==='none'){
    try{const saved=sessionStorage.getItem(pendingKey);if(!saved||JSON.parse(saved).revision===current.lastEnableRevision){sessionStorage.removeItem(pendingKey);setPending(false);}}
    catch{/* An unreadable marker stays pending. */}
   }
  };
- /** `resend`: the owner's Check again on a transfer that is on its way. Orbit sends it again at today's fee for the same
-  *  revision (it never sends a second transfer), so the pending guard lets exactly that through. */
+ /** `resend`: the owner's Check again on an open transfer. Orbit sends it again for the same revision, never a second
+  *  payment. Orbit calls no plan with an open transfer available, so exactly that is let through, and a resend never
+  *  becomes a first request: when the read finds the transfer settled or replaced, the page shows that and sends nothing. */
  const enable=async(plan:GuardianFundingPlan|null,setPlan:(plan:GuardianFundingPlan|null)=>void,byOwner=false,resend=false)=>{
-  if(!scope||!plan||!protection||!plan.available||(pending&&!resend))return;const ticket=operation.begin();if(!ticket)return;let sent=false;askedAgain.current=null;setBusy(true);setError(null);setRefusal(null);setUpdated(false);
+  if(!scope||!plan||!protection||(resend?!openTransfer(plan):!plan.available||pending))return;const ticket=operation.begin();if(!ticket)return;let sent=false,resending=false;askedAgain.current=null;resendFailed.current=false;setBusy(true);setError(null);setRefusal(null);setUpdated(false);
   try{
    const fresh=await boundedPlan(protection.plan(context));if(!operation.valid(ticket))return;
    if(!guardianPlanMatches(fresh,scope)){setPlan(null);throw new Error('The current funding plan is invalid or belongs to another wallet.');}
-   const resending=resend&&fresh.lastEnable==='pending'&&!!fresh.transactionHash&&fresh.revision===plan.revision;
+   resending=resend&&openTransfer(fresh)&&fresh.revision===plan.revision;
+   if(resend&&!resending){setPlan(fresh);reconcile(fresh);onSent();return;}
    if(!resending&&(fresh.lastEnable==='pending'||fresh.lastEnable==='unknown')){setPending(true);setPlan(fresh);throw new Error('The previous request must be reconciled before enabling again.');}
-   if(fresh.revision!==plan.revision||!fresh.available){
+   if(!resending&&(fresh.revision!==plan.revision||!fresh.available)){
     // The plan shown had expired: Orbit's fresh one for the same figures goes ahead in the same click. Other figures are
     // shown for the owner to approve with one plain line and no error, since nothing failed or was sent.
     const heldExpired=guardianPlanExpired(plan);
@@ -329,8 +346,11 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
    // A start that answered an error never makes another tab wait.
    if(!byOwner&&sent)clearAutoStart(key);
    if(!operation.valid(ticket))return;
+   resendFailed.current=resend;
    // A typed refusal happened before anything was sent: no pending marker, Orbit's words (or a plain line).
    const said=scope?refusalOf(e,scope.chain):null;
+   // A refused resend leaves the transfer as it was: its card stays, with the button.
+   if(said&&resending&&!said.waiting&&!said.changed){setError(said.line);return;}
    if(said){try{sessionStorage.removeItem(pendingKey);}catch{/* the read reconciles it */}setPending(false);setRefusal(said);
     // A changed plan is read again and offered for Approve.
     if(said.changed)onSent();
