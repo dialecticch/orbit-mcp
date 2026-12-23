@@ -1321,6 +1321,18 @@ fn load_last_enable(ctx: &PipelineCtx, identity: &Identity) -> Option<(B256, Str
         ))
     })?
 }
+/// While an enable's transfer is pending: where the network says it stands (`transfer_state`), so
+/// "on its way" is only said of a transfer the network has.
+async fn with_transfer_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Value {
+    if v["lastEnable"] == "pending"
+        && let Ok(Some((_, record))) = latest(ctx, identity)
+        && let Source::OperatorNative { plan_id } = &record.review.source
+    {
+        let state = writes::guardian_funding::shown_transfer_state(ctx, *plan_id).await;
+        v["transfer_state"] = json!(state.as_str());
+    }
+    v
+}
 /// What the answer says is live. `completion_confirmed` is the stored outcome AND the watchdog
 /// confirming this Safe now; `watchdog_now` says why not, in the same words as verify_setup.
 /// `lastEnable` keeps the last enable outcome.
@@ -1382,7 +1394,8 @@ impl Service {
     pub(crate) async fn protection_plan(&self, identity: Identity) -> Result<Value> {
         let ctx = self.pipeline();
         let v = self.protection_plan_inner(&ctx, &identity).await?;
-        let mut v = with_live_state(&ctx, &identity, v);
+        let v = with_live_state(&ctx, &identity, v);
+        let mut v = with_transfer_state(&ctx, &identity, v).await;
         // Protection turns on after setup without a second ask when what the owner already approved covers it.
         let by = self.protection_preapproval(&identity, &v);
         v["already_approved_by"] = json!(by);
@@ -1580,7 +1593,8 @@ impl Service {
         if on && let Some(digest) = self.executed_first_setup_digest(&identity.safe) {
             self.spend_setup_consent(&identity.safe, digest);
         }
-        Ok(with_live_state(&ctx, &identity, v))
+        let v = with_live_state(&ctx, &identity, v);
+        Ok(with_transfer_state(&ctx, &identity, v).await)
     }
     /// `setup`: the executed setup batch whose owner-acknowledged approval
     /// covers this enable (consent source `setup_approval`, used once).
@@ -1615,19 +1629,25 @@ impl Service {
         self.reconcile_protection(&ctx, current, &mut record)
             .await?;
         // A transfer still unmined that today's fees have priced out is signed again at its own
-        // nonce, within the reviewed ceiling the approval covers, then reconciled. One still
-        // includable is left alone; nothing is ever sent at another nonce.
+        // nonce, within the reviewed ceiling the approval covers, then reconciled. One the network
+        // provably doesn't have (its send was refused) goes out again as the same signed bytes. Any
+        // other is left alone; nothing is ever sent at another nonce.
         if record.status == "unknown"
             && let Source::OperatorNative { plan_id } = &record.review.source
-            && writes::guardian_funding::priced_out(&ctx, *plan_id)
+            && (writes::guardian_funding::priced_out(&ctx, *plan_id)
                 .await
                 .unwrap_or(false)
+                || writes::guardian_funding::transfer_state(&ctx, *plan_id).await
+                    == writes::guardian_funding::TransferState::NotOnNetwork)
         {
             let plan_id = *plan_id;
             // Its outcome is read back by the reconcile below.
-            let _ = writes::guardian_funding::execute(ctx.clone(), plan_id, &args.identity, || {
-                writes::guardian_funding::same_context(&ctx, &self.pipeline(), &args.identity)
-            })
+            let _ = writes::guardian_funding::execute_again(
+                ctx.clone(),
+                plan_id,
+                &args.identity,
+                || writes::guardian_funding::same_context(&ctx, &self.pipeline(), &args.identity),
+            )
             .await;
             self.reconcile_protection(&ctx, current, &mut record)
                 .await?;
@@ -3597,6 +3617,10 @@ mod protection_recovery_tests {
         /// Receipt reads fail from the next nonce read on.
         receipts_fail_after_count: bool,
         receipts_fail: bool,
+        /// So many sends are refused before the network takes one.
+        refuse_sends: usize,
+        /// Every read of this method fails.
+        failing: Option<&'static str>,
     }
     async fn rpc(
         axum::extract::State(state): axum::extract::State<Arc<Mutex<RpcState>>>,
@@ -3605,6 +3629,10 @@ mod protection_recovery_tests {
         let mut state = state.lock().unwrap();
         let method = request["method"].as_str().unwrap();
         state.methods.push(method.into());
+        if state.failing == Some(method) {
+            return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
+                "error":{"code":-32000,"message":"unavailable"}}));
+        }
         let result = match method {
             "eth_chainId" => json!(format!("0x{:x}", state.chain_id)),
             "eth_blockNumber" => json!("0x10"),
@@ -3718,8 +3746,17 @@ mod protection_recovery_tests {
                 // Simulate node acceptance followed by a lost response.
                 let raw: Bytes = request["params"][0].as_str().unwrap().parse().unwrap();
                 state.sends.push(raw.clone());
+                if state.refuse_sends > 0 {
+                    state.refuse_sends -= 1;
+                    return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
+                        "error":{"code":-32005,"message":"Too Many Requests"}}));
+                }
+                let hash = alloy::primitives::keccak256(&raw);
+                state
+                    .transactions
+                    .entry(hash)
+                    .or_insert_with(|| json!({"hash": hash, "nonce": "0x7", "blockNumber": null}));
                 if state.revert_sends {
-                    let hash = alloy::primitives::keccak256(&raw);
                     let guardian = state.guardian;
                     let mut mined = receipt(hash, Address::ZERO, guardian);
                     mined["status"] = json!("0x0");
@@ -3930,6 +3967,8 @@ mod protection_recovery_tests {
             receipt_after_count: None,
             receipts_fail_after_count: false,
             receipts_fail: false,
+            refuse_sends: 0,
+            failing: None,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());

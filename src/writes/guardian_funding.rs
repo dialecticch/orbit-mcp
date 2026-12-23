@@ -347,6 +347,103 @@ async fn pending_on_node(provider: &crate::chain::RootProvider, record: &Record)
     }
     Ok(false)
 }
+/// How often a saved transfer's bytes are sent without proof that the network lacks them.
+const MAX_BROADCASTS: u8 = 3;
+/// Where the network says a saved transfer stands while its outcome is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferState {
+    /// Proven: every read answered, no saved attempt has a receipt or is known to the network, and
+    /// its nonce is still free. Sending the same signed bytes again can't pay twice.
+    NotOnNetwork,
+    /// The network knows one of the saved attempts.
+    OnNetwork,
+    /// Neither is proven.
+    Unconfirmed,
+}
+impl TransferState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotOnNetwork => "not_on_network",
+            Self::OnNetwork => "on_network",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+/// The nonce is read last: an attempt mined between these reads has used it by then.
+async fn network_state(
+    provider: &crate::chain::RootProvider,
+    record: &Record,
+) -> Result<TransferState> {
+    let Some(attempt) = &record.attempt else {
+        return Ok(TransferState::Unconfirmed);
+    };
+    if mined(provider, record).await?.is_some() {
+        return Ok(TransferState::OnNetwork);
+    }
+    for saved in attempts(record) {
+        let known: Option<serde_json::Value> = provider
+            .raw_request("eth_getTransactionByHash".into(), (saved.tx_hash,))
+            .await
+            .map_err(|_| "Guardian funding transaction is unavailable")?;
+        if known.is_some() {
+            return Ok(TransferState::OnNetwork);
+        }
+    }
+    let next = provider
+        .get_transaction_count(record.plan.operator)
+        .latest()
+        .await
+        .map_err(|_| "Operator nonce unavailable")?;
+    Ok(if next > attempt.nonce {
+        TransferState::Unconfirmed
+    } else {
+        TransferState::NotOnNetwork
+    })
+}
+/// [`network_state`] of a saved plan, on the network it was reviewed for. A read that fails is
+/// [`TransferState::Unconfirmed`], never "not there".
+pub(crate) async fn transfer_state(ctx: &PipelineCtx, id: B256) -> TransferState {
+    let read = async {
+        let record = load(&ctx.settings.state_dir(), id)?;
+        let provider = ctx
+            .providers
+            .get(&record.plan.chain)
+            .map_err(|_| "Funding RPC is unavailable")?;
+        if provider
+            .get_chain_id()
+            .await
+            .map_err(|_| "Funding RPC identity is unavailable")?
+            != record.plan.identity.expected_chain_id
+        {
+            return Err("Funding RPC chain mismatch".to_string());
+        }
+        network_state(provider, &record).await
+    };
+    read.await.unwrap_or(TransferState::Unconfirmed)
+}
+/// A node can answer a moment behind the send, so "not there" is shown only after this long.
+const SHOWN_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+/// [`transfer_state`] as an answer shows it. The record is saved right before every send, so its
+/// file's time is the last send's; a time that can't be read counts as just sent.
+pub(crate) async fn shown_transfer_state(ctx: &PipelineCtx, id: B256) -> TransferState {
+    let settled = std::fs::metadata(path(&ctx.settings.state_dir(), id))
+        .and_then(|m| m.modified())
+        .is_ok_and(|sent| sent.elapsed().is_ok_and(|ago| ago >= SHOWN_AFTER));
+    match transfer_state(ctx, id).await {
+        TransferState::NotOnNetwork if !settled => TransferState::Unconfirmed,
+        state => state,
+    }
+}
+/// Test: this plan's last send was longer ago than [`SHOWN_AFTER`].
+#[cfg(test)]
+pub(crate) fn sent_long_ago(state: &Path, id: B256) {
+    std::fs::File::options()
+        .write(true)
+        .open(path(state, id))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - SHOWN_AFTER * 2)
+        .unwrap();
+}
 /// The answer while another transfer of gas to this guardian is on its way.
 pub(crate) const GAS_ON_ITS_WAY: &str = "A gas transfer to the guardian on this network is still on its way. Check it with get_gas_send_status before funding the guardian again.";
 /// Today's fees or the guardian's need went past what was reviewed.
@@ -459,7 +556,7 @@ fn validate_attempt(plan: &Plan, attempt: &Attempt) -> Result<()> {
         || plan
             .gas_bid
             .is_some_and(|bid| bid == 0 || bid > plan.gas_price)
-        || attempt.broadcasts > 3
+        || attempt.broadcasts > MAX_BROADCASTS
     {
         return Err("Saved funding transaction differs from the reviewed transfer".into());
     }
@@ -1100,6 +1197,26 @@ pub async fn execute(
     identity: &Identity,
     is_current: impl Fn() -> bool,
 ) -> Result<serde_json::Value> {
+    execute_within(ctx, id, identity, is_current, false).await
+}
+/// [`execute`] for an enable request of the approved plan, from the page or the agent: past the
+/// limit of three sends, the same bytes still go out while the network provably has none of the
+/// saved attempts.
+pub(crate) async fn execute_again(
+    ctx: PipelineCtx,
+    id: B256,
+    identity: &Identity,
+    is_current: impl Fn() -> bool,
+) -> Result<serde_json::Value> {
+    execute_within(ctx, id, identity, is_current, true).await
+}
+async fn execute_within(
+    ctx: PipelineCtx,
+    id: B256,
+    identity: &Identity,
+    is_current: impl Fn() -> bool,
+    again: bool,
+) -> Result<serde_json::Value> {
     let guards: crate::writes::send_gate::SendGuards = (
         ctx.send_lock.clone().lock_owned().await,
         ctx.send_gate.lock().await.map_err(|e| e.to_string())?,
@@ -1192,7 +1309,14 @@ pub async fn execute(
         }
         let network = network(&provider).await?;
         let priced_out = !includable(&attempt, network)?;
-        if attempt.broadcasts >= 3 && !priced_out {
+        // Refused sends count too, so the limit alone would end the retries for good.
+        let spent = attempt.broadcasts >= MAX_BROADCASTS
+            && !(again
+                && matches!(
+                    network_state(&provider, &record).await,
+                    Ok(TransferState::NotOnNetwork)
+                ));
+        if spent && !priced_out {
             return Ok(public(&record, id, "submission_unverified"));
         }
         // A saved attempt may have failed before send, or its transport may
@@ -1266,7 +1390,7 @@ pub async fn execute(
                     record.replaced.push(attempt);
                     record.attempt = Some(next);
                 }
-                None if attempt.broadcasts >= 3 => {
+                None if spent => {
                     return Ok(public(&record, id, "submission_unverified"));
                 }
                 None => {}
@@ -1375,7 +1499,8 @@ pub async fn execute(
     if alloy::primitives::keccak256(&attempt.signed_raw) != attempt.tx_hash {
         return Err("Funding transaction bytes do not match the saved hash".into());
     }
-    attempt.broadcasts += 1;
+    // Counted up to the limit only: a saved count above it is refused when the record is read.
+    attempt.broadcasts = attempt.broadcasts.saturating_add(1).min(MAX_BROADCASTS);
     let attempt = attempt.clone();
     let raw = attempt.signed_raw.clone();
     let hash = attempt.tx_hash;

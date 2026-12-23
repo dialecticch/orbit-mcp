@@ -149,3 +149,182 @@ async fn a_transfer_on_its_way_is_pending_with_its_hash_and_replaced_when_priced
     );
     assert_eq!(f.rpc.lock().unwrap().sends.len(), 2);
 }
+
+/// An enable whose transfer the network refused `refused` times so far; the last of them was this one.
+async fn refused_transfer(refused: usize) -> (Fixture, B256, B256) {
+    let f = fixture().await;
+    f.rpc.lock().unwrap().refuse_sends = refused;
+    let quote = writes::guardian_funding::prepare(&f.ctx, &f.identity)
+        .await
+        .unwrap();
+    let plan_id: B256 = serde_json::from_value(quote["plan_id"].clone()).unwrap();
+    let sent = writes::guardian_funding::execute(f.ctx.clone(), plan_id, &f.identity, || true)
+        .await
+        .unwrap();
+    let hash: B256 = serde_json::from_value(sent["transaction_hash"].clone()).unwrap();
+    let mut record = f.record(Source::OperatorNative { plan_id }, vec![], "unknown");
+    record.consent = Some(Consent {
+        original: record.review.clone(),
+        approved: true,
+        approved_by: None,
+    });
+    let revision = f.seed(&record);
+    (f, revision, hash)
+}
+fn plan_of(f: &Fixture, revision: B256) -> B256 {
+    match load(f.dir.path(), revision).unwrap().review.source {
+        Source::OperatorNative { plan_id } => plan_id,
+        _ => unreachable!(),
+    }
+}
+fn same_bytes(f: &Fixture, sends: usize) {
+    let rpc = f.rpc.lock().unwrap();
+    assert_eq!(rpc.sends.len(), sends);
+    assert!(
+        rpc.sends.iter().all(|s| *s == rpc.sends[0]),
+        "one signed transfer"
+    );
+}
+
+/// The network refused the transfer: the plan says so, reading it sends nothing, and asking again
+/// sends the same signed bytes. Once they mine, a plan with nothing left to send can be enabled.
+#[tokio::test]
+async fn a_refused_transfer_is_sent_again_as_the_same_bytes_on_request() {
+    let (f, revision, hash) = refused_transfer(1).await;
+    // Right after the send a node may only be behind.
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(plan["transfer_state"], "unconfirmed", "{plan}");
+    writes::guardian_funding::sent_long_ago(f.dir.path(), plan_of(&f, revision));
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(plan["lastEnable"], "pending", "{plan}");
+    assert_eq!(plan["transfer_state"], "not_on_network", "{plan}");
+    same_bytes(&f, 1);
+    let answer = enable_tool(&f, revision).await.unwrap();
+    assert_eq!(answer["transfer_state"], "on_network", "{answer}");
+    assert_eq!(answer["transactionHash"], json!(hash));
+    same_bytes(&f, 2);
+    // Asked again while the network has it: nothing is sent.
+    f.recover(revision).await.unwrap();
+    same_bytes(&f, 2);
+    {
+        let mut rpc = f.rpc.lock().unwrap();
+        rpc.guardian_funded = true;
+        let guardian = rpc.guardian;
+        rpc.receipts
+            .insert(hash, receipt(hash, f.ctx.operator.unwrap(), guardian));
+    }
+    let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+    assert_eq!(plan["amountBaseUnits"], "0", "{plan}");
+    assert_eq!(plan["available"], true, "{plan}");
+    assert!(plan["transfer_state"].is_null(), "{plan}");
+    // What the page starts it by without another press: nothing to send, not used yet, and the
+    // earlier request settled under the revision that was approved.
+    assert_eq!(plan["route"], "already_funded", "{plan}");
+    assert_eq!(plan["approved"], false, "{plan}");
+    assert_eq!(plan["lastEnable"], "confirmed", "{plan}");
+    assert_eq!(plan["lastEnableRevision"], json!(revision), "{plan}");
+    // Enabling it starts the watchdog (here one that doesn't answer) and sends nothing.
+    let _hung = HungWatchdogForTest::new(f.service.state_dir());
+    let next: B256 = serde_json::from_value(plan["revision"].clone()).unwrap();
+    let answer = f.recover(next).await.unwrap();
+    assert_eq!(answer["watchdog_not_answering"], true, "{answer}");
+    same_bytes(&f, 2);
+}
+
+/// Refusals never use up the enable requests, and the saved record stays readable past the limit.
+#[tokio::test]
+async fn a_transfer_refused_four_times_still_goes_out_once() {
+    let (f, revision, _) = refused_transfer(4).await;
+    for sends in 2..=5 {
+        f.recover(revision).await.unwrap();
+        same_bytes(&f, sends);
+        writes::guardian_funding::sent_long_ago(f.dir.path(), plan_of(&f, revision));
+        let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        let state = if sends < 5 {
+            "not_on_network"
+        } else {
+            "on_network"
+        };
+        assert_eq!(plan["transfer_state"], state, "{sends}: {plan}");
+    }
+    f.recover(revision).await.unwrap();
+    same_bytes(&f, 5);
+}
+
+/// The page's poll while the transfer is pending only reads.
+#[tokio::test]
+async fn reading_the_plan_of_a_refused_transfer_never_sends() {
+    let (f, revision, _) = refused_transfer(1).await;
+    writes::guardian_funding::sent_long_ago(f.dir.path(), plan_of(&f, revision));
+    for _ in 0..5 {
+        let plan = f.service.protection_plan(f.identity.clone()).await.unwrap();
+        assert_eq!(plan["transfer_state"], "not_on_network", "{plan}");
+    }
+    same_bytes(&f, 1);
+}
+
+/// Any other caller keeps the limit of three.
+#[tokio::test]
+async fn only_an_enable_request_goes_past_the_limit() {
+    let (f, revision, _) = refused_transfer(9).await;
+    let plan_id = plan_of(&f, revision);
+    for _ in 0..4 {
+        writes::guardian_funding::execute(f.ctx.clone(), plan_id, &f.identity, || true)
+            .await
+            .unwrap();
+    }
+    same_bytes(&f, 3);
+    f.recover(revision).await.unwrap();
+    same_bytes(&f, 4);
+}
+
+/// Without proof nothing is sent: the network knows the transfer (pending, or in a block whose
+/// receipt isn't there yet), its nonce was used, or any one of the reads fails.
+#[tokio::test]
+async fn a_transfer_the_network_may_have_is_never_sent_again() {
+    for block in [Value::Null, json!("0x10")] {
+        let (f, revision, hash) = refused_transfer(1).await;
+        f.rpc.lock().unwrap().transactions.insert(
+            hash,
+            json!({"hash": hash, "nonce": "0x7", "blockNumber": block}),
+        );
+        let answer = f.recover(revision).await.unwrap();
+        assert_eq!(answer["transfer_state"], "on_network", "{answer}");
+        same_bytes(&f, 1);
+    }
+    let (f, revision, _) = refused_transfer(1).await;
+    writes::guardian_funding::sent_long_ago(f.dir.path(), plan_of(&f, revision));
+    f.rpc.lock().unwrap().nonce += 1;
+    let answer = f.recover(revision).await.unwrap();
+    assert_eq!(answer["transfer_state"], "unconfirmed", "{answer}");
+    same_bytes(&f, 1);
+    for method in [
+        "eth_chainId",
+        "eth_getTransactionReceipt",
+        "eth_getTransactionByHash",
+        "eth_getTransactionCount",
+    ] {
+        let (f, revision, _) = refused_transfer(1).await;
+        writes::guardian_funding::sent_long_ago(f.dir.path(), plan_of(&f, revision));
+        f.rpc.lock().unwrap().failing = Some(method);
+        if let Ok(answer) = f.recover(revision).await {
+            assert_eq!(
+                answer["transfer_state"], "unconfirmed",
+                "{method}: {answer}"
+            );
+        }
+        same_bytes(&f, 1);
+        f.rpc.lock().unwrap().failing = None;
+        f.recover(revision).await.unwrap();
+        same_bytes(&f, 2);
+    }
+}
+
+/// Two requests at once send the transfer once.
+#[tokio::test]
+async fn a_double_request_sends_a_refused_transfer_once() {
+    let (f, revision, _) = refused_transfer(1).await;
+    let (a, b) = tokio::join!(f.recover(revision), f.recover(revision));
+    assert!(a.is_ok() || b.is_ok());
+    same_bytes(&f, 2);
+}
