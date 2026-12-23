@@ -262,7 +262,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
    if(refusalData(error)?.code==='paid_access_pending'){if(valid())setPaidRefused(PAID_WAIT_WORDS(paidTierName((refusalData(error) as {package_id?:string}|null)?.package_id??'')));return;}
    // packages_not_installed means no run is live; the run is started once here, which installs.
    if(['packages_installing','packages_not_installed'].includes(refusalData(error)?.code??'')||live.readiness?.packages_ready===false){
-    if(!valid())return;
+    if(!valid())return;setPaidRefused(null);
     try{const saved=await transport.recoverBatch(context);if(saved&&valid()){const checked=validateSetupArtifact(saved,scope);rememberArtifact(checked);setArtifact(checked);onIdentity(checked.identity);setInstallWait(0);return;}}catch{/* asked again shortly */}
     if(autoRunFor.current!==key&&live.runAuto&&!live.running){autoRunFor.current=key;void live.runAuto();}
     else setNotInstalled(refusalData(error)?.code==='packages_not_installed');
@@ -280,7 +280,8 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   }
   if(!valid())return;setPaidRefused(null);setUnchecked(null);rememberArtifact(generated);setArtifact(generated);onIdentity(generated.identity);
  });
- useEffect(()=>{if(!paidRefused||currentId)return;const t=setTimeout(()=>void prepare(),PAID_WAIT_RETRY_MS);return()=>clearTimeout(t);},[paidRefused,currentId]); // eslint-disable-line react-hooks/exhaustive-deps
+ // Each answer starts the wait anew: the same refusal twice is the same words, so `busy` is what says it was asked again.
+ useEffect(()=>{if(!paidRefused||currentId||busy)return;const t=setTimeout(()=>void prepare(),PAID_WAIT_RETRY_MS);return()=>clearTimeout(t);},[paidRefused,currentId,busy]); // eslint-disable-line react-hooks/exhaustive-deps
  // Once Orbit has prepared the update itself, recover it here (no error, no click).
  useEffect(()=>{if(live.readiness?.owner_batch_ready===true&&!currentId){setError(null);setRetry(v=>v+1);}},[live.readiness?.owner_batch_ready]); // eslint-disable-line react-hooks/exhaustive-deps
  const downloadFailed=!currentId&&!live.running&&live.preparationError===PREPARATION_COPY.download&&live.readiness?.owner_batch_ready!==true;
@@ -372,9 +373,11 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // The run ended with one of these and Orbit then says the packages are missing: the same run can put it right.
  const installError=live.preparationError===PREPARATION_COPY.instructions||live.preparationError===PREPARATION_COPY.packages;
  // The packages are missing and nothing installs them: every other wait, stop or question on this page goes first.
- const installMissing=(notInstalled||(runFailed&&live.readiness?.packages_ready===false&&live.readiness?.owner_batch_ready!==true))&&!live.running&&!currentId&&!artifact&&!askWait&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords
+ const installMissing=(notInstalled||(runFailed&&live.readiness?.owner_batch_ready!==true&&(live.readiness?.packages_ready===false||(installing&&live.canRun))))&&!live.running&&!currentId&&!artifact&&!askWait&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords
   &&!live.stopped&&!live.awaitingConfirmation&&!live.registrationUnknown&&!live.preparationRetry&&(!live.preparationError||installError)&&!live.preparationCause&&!live.paidAccessWait&&!live.readiness?.execution_confirmed;
  const installGaveUp=installMissing&&againTries>=INSTALL_AGAIN_MS.length;
+ // Never "your packages aren't installed" when Orbit says they are: then it is the rest of the preparation that failed.
+ const againWords=live.preparationError??(!notInstalled&&live.readiness?.packages_ready?PREPARATION_COPY.instructions:null);
  useEffect(()=>{
   if(!installMissing||againTries>=INSTALL_AGAIN_MS.length)return;
   const t=setTimeout(()=>{
@@ -386,7 +389,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  /** The owner's press: at once, and with a fresh set of tries after it. */
  const installNow=()=>{if(liveNow.current.running)return;setNotInstalled(false);setRunFailed(false);setAgainTries(0);setInstallWait(n=>n||live.readiness?.can_generate?1:0);void live.run();};
  // Never once the setup has run: an executed setup that is still loading its saved transaction is not being prepared.
- const quietPrepare=!live.stopped&&!prepGaveUp&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords&&!askWait&&!currentId&&!live.readiness?.execution_confirmed&&(installWait>0||installMissing||(installing&&(live.canRun||live.running)&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&!live.awaitingConfirmation)||(!!live.readiness?.can_generate));
+ const quietPrepare=!live.stopped&&!prepGaveUp&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords&&!askWait&&!currentId&&!live.readiness?.execution_confirmed&&((installWait>0&&(!live.preparationError||installError||live.running))||installMissing||(installing&&(live.canRun||live.running)&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&!live.awaitingConfirmation)||(!!live.readiness?.can_generate));
  useEffect(()=>{if(!live.stopped&&!askWait&&!currentId&&!pending&&!busy&&!error&&recoveryReady&&attemptReady&&!!transport&&!!scope&&live.readiness?.can_generate&&autoPrepared.current!==key){autoPrepared.current=key;void prepare();}},[currentId,pending,busy,error,recoveryReady,attemptReady,transport,scope?.address,live.readiness?.can_generate,key,askWait,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(!currentId||executed||dead||!scope)return;const timer=setInterval(()=>{if(!busy)void check();},SETUP_REVIEW_RECHECK_MS);return()=>clearInterval(timer);},[currentId?.safe_tx_hash,executed,dead,busy,scope?.address]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(performed&&status&&!status.local_root_active&&artifact?.body.nothing_to_root!==true&&artifact?.body.installs_root!==false&&transport&&!busy&&!error&&currentId&&autoFinalized.current!==currentId.safe_tx_hash){autoFinalized.current=currentId.safe_tx_hash;void finalize();}},[performed,status?.local_root_active,artifact?.body.nothing_to_root,artifact?.body.installs_root,transport,busy,error,currentId?.safe_tx_hash]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -503,12 +506,12 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  </section>;
  if(installGaveUp)return <section className="wz-stop" data-stop="setup-review" data-install-failed="">
   <h2 className="wz-h">Your setup couldn’t be prepared.</h2>
-  <Trouble sentence={live.preparationError??PREPARATION_COPY.packages} primary={{label:'Try again',onClick:installNow}}/>
+  <Trouble sentence={againWords??PREPARATION_COPY.packages} primary={{label:'Try again',onClick:installNow}}/>
  </section>;
  if(quietPrepare)return <section className="wz-stop wz-working" data-stop="setup-review" data-preparing="">
   <h2 className="wz-h">Preparing your setup.</h2>
   {secondStep&&<p className="wz-small" role="status" data-step="2">{STEP_TWO_PREPARING}</p>}
-  {installMissing?<p className="wz-lede" role="status" data-install-again="">{live.preparationError??INSTALL_AGAIN} <button type="button" className="wz-text-link" onClick={installNow}>Try again now</button></p>
+  {installMissing?<p className="wz-lede" role="status" data-install-again="">{againWords??INSTALL_AGAIN} <button type="button" className="wz-text-link" onClick={installNow}>Try again now</button></p>
    :<LateLine normal={RUNNING_LEDE} onCheck={()=>live.recheck()}/>}
   <PreparationProgress stage={installing?PREP_INSTALL(true):PREP_APPROVAL(true)} stages={[PREP_INSTALL(installing,!installing),PREP_APPROVAL(!installing,false)]}/>
  </section>;

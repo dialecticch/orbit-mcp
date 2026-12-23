@@ -129,9 +129,42 @@ it('a run Orbit marks as worth a retry is repeated by that repeat alone: never t
  }
  await ends();await wait(600_000);expect(starts).toHaveLength(PREP_TRIES);expect(pressed()).toBe(0);
 });
+// Each repeat keeps its own limit, so in the worst case both are used up: 4 + 4 starts, one after the other, then the button.
 it('a retried run that then ends for good hands over to the install repeat, one start at a time',async()=>{
  await draw();
  await draw({running:true});await draw({running:false,preparationError:PREPARATION_COPY.instructions,preparationRetry:true});await ask();await wait(PREP_RETRY_MS-INSTALL_RETRY_MS);expect(auto()).toBe(2);
  await draw({running:true,preparationError:null,preparationRetry:false});await draw({running:false,preparationError:PREPARATION_COPY.instructions});await ask();expect(auto()).toBe(2);
- await wait(INSTALL_AGAIN_MS[0]-1);expect(auto()).toBe(2);await wait(1);expect(auto()).toBe(3);
+ // The wait counts from Orbit's answer, which came some time within the last three seconds.
+ await wait(INSTALL_AGAIN_MS[0]-INSTALL_RETRY_MS-1);expect(auto()).toBe(2);await wait(INSTALL_RETRY_MS+1);expect(auto()).toBe(3);
+ // The worst case: the first repeat used all its tries, then the runs end for good.
+ for(let i=1;i<PREP_TRIES;i++){await draw({running:true,preparationError:null});await draw({running:false,preparationError:PREPARATION_COPY.instructions,preparationRetry:true});await ask();await wait(PREP_RETRY_MS-INSTALL_RETRY_MS);expect(auto()).toBe(3+i);await draw({preparationRetry:false});}
+ for(let i=1;i<INSTALL_AGAIN_MS.length;i++){await draw({running:true,preparationError:null});await draw({running:false,preparationError:PREPARATION_COPY.instructions});await ask();await wait(INSTALL_AGAIN_MS[i]);}
+ await draw({running:true,preparationError:null});await draw({running:false,preparationError:PREPARATION_COPY.instructions});await ask();await wait(600_000);
+ expect(auto()).toBe(1+PREP_TRIES+INSTALL_AGAIN_MS.length);expect(button('Try again')).toBeTruthy();
+});
+const ready={...readiness,can_generate:false,packages_ready:true};
+it('the run failed as a whole while Orbit says the packages are there but setup can’t be prepared yet: started again, a fixed number of times',async()=>{
+ live.readiness=ready;await draw();expect(auto()).toBe(1);
+ for(let i=0;i<INSTALL_AGAIN_MS.length;i++){
+  await runFails();expect(words()).toContain(PREPARATION_COPY.instructions);expect(words()).not.toContain(INSTALL_AGAIN);
+  await wait(INSTALL_AGAIN_MS[i]);expect(auto()).toBe(i+2);
+ }
+ await runFails();await wait(600_000);expect(auto()).toBe(1+INSTALL_AGAIN_MS.length);expect(pressed()).toBe(0);
+ expect(words()).not.toContain('Running…');await act(async()=>{button('Try again')!.props.onClick();});expect(pressed()).toBe(1);
+});
+it('the same answer without a failed run starts nothing',async()=>{
+ live.readiness=ready;await draw();await draw({running:true});await draw({running:false});await wait(600_000);
+ expect(auto()).toBe(1);expect(pressed()).toBe(0);
+});
+it('nor when no run can start, or the setup is already there',async()=>{
+ live.readiness=ready;await draw();await runFails();await draw({canRun:false});await wait(600_000);expect(auto()).toBe(1);
+ await draw({canRun:true,readiness:{...ready,owner_batch_ready:true}});await wait(600_000);expect(auto()).toBe(1);
+});
+it.each([[PREPARATION_COPY.save_safe],[PREPARATION_COPY.activate_safe]])('“%s” isn’t hidden behind the wait for the packages, and starts nothing by itself',async sentence=>{
+ live.readiness={...readiness,can_generate:false,packages_ready:false};await draw();expect(auto()).toBe(1);
+ // The wait for the packages is on: preparing was asked for while they were missing.
+ await draw({readiness});await ask();await draw({readiness:{...readiness,can_generate:false,packages_ready:false},running:true});
+ await draw({running:false,preparationError:sentence});
+ expect(words()).not.toContain('Running…');expect(words()).toContain('Preparation needs attention');
+ await act(async()=>{button('Prepare')!.props.onClick();});expect(pressed()).toBe(1);await wait(30_000);expect(auto()).toBe(1);
 });
