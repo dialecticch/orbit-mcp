@@ -388,9 +388,10 @@ pub fn needs_registry(installed: &[InstalledPackage]) -> bool {
 pub const STORE_FILE: &str = "module_registries.json";
 
 /// How long a failed read is reused before the chain is asked again. An
-/// engineering cadence: long enough that a stalled endpoint is not hit on
-/// every gate, short enough that a send retried a minute later reads again.
-pub const READ_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// engineering cadence: long enough that the gates of one run don't each hit
+/// a stalled endpoint, and shorter than the 5 seconds after which the owner
+/// page runs a preparation again, so that run reads anew.
+pub const READ_RETRY_AFTER: Duration = Duration::from_secs(4);
 
 /// Where [`STORE_FILE`] lives: the committed state directory. Unset (no
 /// file) until settings are committed.
@@ -1372,6 +1373,40 @@ mod tests {
             BridgeScope::read(p, &cfg.chain, cfg.module, &with_field).await,
             BridgeScope::Module(new())
         );
+    }
+
+    /// A lost read is reused only briefly: asked again right away nothing is read, and the owner
+    /// page's next run, 5 seconds later, reads anew and finds the registry.
+    #[tokio::test]
+    async fn a_lost_read_is_asked_again_by_the_pages_next_run() {
+        use alloy::providers::{Provider as _, mock::Asserter};
+        let (chain, module, installed) = ("base", unique_module(5), [kit10()]);
+        let a = Asserter::new();
+        let p = alloy::providers::ProviderBuilder::new()
+            .connect_mocked_client(a.clone())
+            .erased();
+        a.push_failure_msg("connection reset by peer");
+        a.push_failure_msg("connection reset by peer");
+        let lost = BridgeScope::read(&p, chain, module, &installed).await;
+        assert!(matches!(lost, BridgeScope::Unread(_)), "{lost:?}");
+        // The connection is good again. Within the time kept, the chain isn't asked.
+        a.push_success(&new().into_word());
+        assert_eq!(BridgeScope::read(&p, chain, module, &installed).await, lost);
+        assert_eq!(a.read_q().len(), 1, "nothing was read");
+        // The page's own runs, every 5 seconds: the second one gets through at the latest.
+        let mut runs = 0;
+        let found = loop {
+            runs += 1;
+            if let Some((at, _)) = FAILED.lock().unwrap().get_mut(&(chain.to_string(), module)) {
+                *at = at.checked_sub(Duration::from_secs(5)).unwrap();
+            }
+            let scope = BridgeScope::read(&p, chain, module, &installed).await;
+            if scope != lost || runs == 4 {
+                break scope;
+            }
+        };
+        assert_eq!(found, BridgeScope::Module(new()));
+        assert!(runs <= 2, "{runs}");
     }
 
     #[tokio::test]
