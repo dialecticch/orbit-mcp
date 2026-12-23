@@ -17,8 +17,8 @@
 //! Requires `anvil` on PATH and an archive RPC per chain:
 //!   ORBIT_E2E_RPC_MAINNET=<url> ORBIT_E2E_RPC_BASE=<url> \
 //!     cargo test --test e2e_onboard_batch --features write -- --ignored --nocapture
-//! and `ORBIT_E2E_MODULE` (the subject module) with `ORBIT_E2E_SUBJECT_OPERATOR` (its
-//! operator); the tests skip, saying so, when either is unset.
+//! and the subject modules, `ORBIT_E2E_MODULE` (Base) and `ORBIT_E2E_MAINNET_MODULE`
+//! (tests/support/e2e_accounts.rs).
 
 use alloy::primitives::Address;
 use orbit_mcp::chain::ProvidersExt as _;
@@ -35,31 +35,14 @@ use orbit_mcp::{
 mod e2e_accounts;
 use e2e_accounts::E2eAccount;
 
-/// Both machines share this Safe and module address (mainnet and Base), per
-/// `config.toml`. The module is the one the Safe has enabled, asserted below
-/// rather than assumed.
+/// Both machines share this Safe address; each network has its own module.
 const SAFE: &str = "0xe599729C2EF323B5758211ee4908CF384Eb18E44";
-/// The module is not recorded in the repository either: `ORBIT_E2E_MODULE`.
-static MODULE: E2eAccount = E2eAccount::new("ORBIT_E2E_MODULE");
-/// The subject module's operator is not recorded in the repository: these
-/// fork tests read it from this variable and skip, saying so, when it is unset.
-const OPERATOR_ENV: &str = "ORBIT_E2E_SUBJECT_OPERATOR";
-
-fn operator_or_skip(test: &str) -> Option<String> {
-    if !e2e_accounts::configured(&[&MODULE]) {
-        return None;
-    }
-    match std::env::var(OPERATOR_ENV) {
-        Ok(v) if !v.trim().is_empty() => Some(v),
-        _ => {
-            eprintln!(
-                "SKIPPED {test}: set {OPERATOR_ENV} to the operator of the subject module \
-                 on the Safe {SAFE} to run this fork test"
-            );
-            None
-        }
-    }
-}
+/// The modules are not recorded in the repository.
+static BASE_MODULE: E2eAccount = E2eAccount::new("ORBIT_E2E_MODULE");
+static MAINNET_MODULE: E2eAccount = E2eAccount::new("ORBIT_E2E_MAINNET_MODULE");
+/// The configured operator. No key exists for it and no module has registered it, so the
+/// batch itself must carry `addOperator`.
+const OPERATOR: &str = "0x1111111111111111111111111111111111111111";
 
 /// The catalog's signed starter kit, byte-identical, verified before use.
 const SHIPPED_MANIFEST: &str = include_str!("fixtures/dialectic-starter-kit-0.7.1.manifest.json");
@@ -82,7 +65,7 @@ fn installed_starter_kit() -> Vec<InstalledPackage> {
     }]
 }
 
-fn settings_for(chain: &str, rpc: &str, rootfile: &str, operator: &str) -> Settings {
+fn settings_for(chain: &str, rpc: &str, rootfile: &str, module: &E2eAccount) -> Settings {
     let toml = format!(
         r#"
 [mcp]
@@ -102,9 +85,9 @@ retry_backoff_ms = 3000
 [safes.subject]
 chain = "{chain}"
 safe = "{SAFE}"
-module = "{MODULE}"
+module = "{module}"
 rootfile = "local:{root}/{rootfile}"
-operator_address = "{operator}"
+operator_address = "{OPERATOR}"
 default_context = true
 "#,
         root = env!("CARGO_MANIFEST_DIR"),
@@ -203,13 +186,19 @@ async fn read_cap(
         .and_then(|v| u32::try_from(v).ok())
 }
 
-async fn one_chain(machine_label: &str, chain: &str, rpc_env: &str, rootfile: &str) {
-    let Some(operator_hex) = operator_or_skip(machine_label) else {
+async fn one_chain(
+    machine_label: &str,
+    chain: &str,
+    rpc_env: &str,
+    rootfile: &str,
+    module: &E2eAccount,
+) {
+    if !e2e_accounts::configured(&[module]) {
         return;
-    };
+    }
     let rpc = std::env::var(rpc_env)
         .unwrap_or_else(|_| panic!("{rpc_env} must point at an archive RPC for {chain}"));
-    let settings = settings_for(chain, &rpc, rootfile, &operator_hex);
+    let settings = settings_for(chain, &rpc, rootfile, module);
     let cfg = settings.machines["subject"].clone();
     let chain_id = orbit_mcp::chain::chain_id_for(chain).expect("known chain");
     let installed = installed_starter_kit();
@@ -220,7 +209,7 @@ async fn one_chain(machine_label: &str, chain: &str, rpc_env: &str, rootfile: &s
         .await
         .expect("rootfile");
 
-    // The module must be the one the Safe has enabled.
+    // Where the Safe has the module switched off, the batch must switch it on first.
     let enabled = orbit_mcp::chain::module::ISafe::new(cfg.safe, providers.get(chain).unwrap())
         .isModuleEnabled(cfg.module)
         .call()
@@ -231,13 +220,12 @@ async fn one_chain(machine_label: &str, chain: &str, rpc_env: &str, rootfile: &s
         "safe {:?} module {:?} enabled={enabled}",
         cfg.safe, cfg.module
     );
-    assert!(enabled, "the configured module is not enabled on the Safe");
     println!(
         "installed: {} {}",
         installed[0].package_id, installed[0].version
     );
 
-    let operator: Option<Address> = Some(operator_hex.parse().unwrap());
+    let operator: Option<Address> = Some(OPERATOR.parse().unwrap());
     let (reqs, scope) = derive_batch_requirements(
         "subject", &cfg, &settings, &lib, &installed, chain_id, operator,
     );
@@ -296,17 +284,17 @@ async fn one_chain(machine_label: &str, chain: &str, rpc_env: &str, rootfile: &s
     for n in &plan.notes {
         println!("  note: {n}");
     }
-    if plan.calls.is_empty() {
-        // Not a failure and not a pass: the owner has already signed both chains'
-        // batches, so there is nothing left to apply, and it cannot be re-derived
-        // on a configured safe. Skipping is stated rather than asserting green on
-        // zero calls.
-        println!(
-            "SKIPPED (not vacuously passed): every owner-fixable requirement is already satisfied \
-             on-chain, so this batch has nothing to apply and the one-pass property has nothing to \
-             exercise. Run cc_52_override_is_a_request instead — it works on configured state."
+    assert!(
+        plan.calls.iter().any(|c| c.sig.starts_with("addOperator")),
+        "the unregistered operator must be in the batch, or the one-pass property has nothing \
+         to exercise"
+    );
+    if !enabled {
+        assert!(
+            plan.calls[0].sig.starts_with("enableModule"),
+            "a module that is switched off must be switched on first: {:?}",
+            plan.calls.iter().map(|c| &c.sig).collect::<Vec<_>>()
         );
-        return; // no fork session exists yet at this point
     }
 
     let (batch, _summary) = orbit_mcp::owner_tx::build_batch(
@@ -357,6 +345,12 @@ async fn one_chain(machine_label: &str, chain: &str, rpc_env: &str, rootfile: &s
     let fork_providers = Providers::from_settings(&forked)
         .await
         .expect("fork provider bundle");
+    let enabled_after =
+        orbit_mcp::chain::module::ISafe::new(cfg.safe, fork_providers.get(chain).unwrap())
+            .isModuleEnabled(cfg.module)
+            .call()
+            .await
+            .expect("isModuleEnabled on the fork");
     let (post_reqs, post_scope) = derive_batch_requirements(
         "subject", &cfg, &forked, &lib, &installed, chain_id, operator,
     );
@@ -406,6 +400,10 @@ async fn one_chain(machine_label: &str, chain: &str, rpc_env: &str, rootfile: &s
     session.teardown().await;
 
     assert!(
+        enabled_after,
+        "{machine_label}: the module must be enabled after the batch"
+    );
+    assert!(
         after.is_empty(),
         "{machine_label}: one signature must complete owner setup; still unmet: {after:?}"
     );
@@ -425,6 +423,7 @@ async fn mainnet_onboarding_batch_applies_in_one_pass() {
         "mainnet",
         "ORBIT_E2E_RPC_MAINNET",
         "tests/fixtures/mainnet_rootfile.toml",
+        &MAINNET_MODULE,
     )
     .await;
 }
@@ -437,6 +436,7 @@ async fn base_onboarding_batch_applies_in_one_pass() {
         "base",
         "ORBIT_E2E_RPC_BASE",
         "tests/fixtures/base_rootfile.toml",
+        &BASE_MODULE,
     )
     .await;
 }
@@ -445,13 +445,19 @@ async fn base_onboarding_batch_applies_in_one_pass() {
 /// where every requirement already passes: a diff-driven planner emits nothing
 /// here, so an owner instruction must carry the call on its own. Runs on a fork
 /// of current state, so the precondition is production.
-async fn one_chain_override(machine_label: &str, chain: &str, rpc_env: &str, rootfile: &str) {
-    let Some(operator_hex) = operator_or_skip(machine_label) else {
+async fn one_chain_override(
+    machine_label: &str,
+    chain: &str,
+    rpc_env: &str,
+    rootfile: &str,
+    module: &E2eAccount,
+) {
+    if !e2e_accounts::configured(&[module]) {
         return;
-    };
+    }
     let rpc = std::env::var(rpc_env)
         .unwrap_or_else(|_| panic!("{rpc_env} must point at an archive RPC for {chain}"));
-    let settings = settings_for(chain, &rpc, rootfile, &operator_hex);
+    let settings = settings_for(chain, &rpc, rootfile, module);
     let cfg = settings.machines["subject"].clone();
     let chain_id = orbit_mcp::chain::chain_id_for(chain).expect("known chain");
     let installed = installed_starter_kit();
@@ -472,6 +478,13 @@ async fn one_chain_override(machine_label: &str, chain: &str, rpc_env: &str, roo
         .await
         .expect("fork provider bundle");
 
+    // Every module setter reverts while the Safe has the module switched off, so the
+    // batch must know which state it starts from.
+    let enabled = orbit_mcp::chain::module::ISafe::new(cfg.safe, providers.get(chain).unwrap())
+        .isModuleEnabled(cfg.module)
+        .call()
+        .await
+        .expect("isModuleEnabled");
     let cap_before = read_cap(&providers, chain, &cfg, 1).await;
     println!("\n═════ owner override — {machine_label} ({chain}) ═════");
     println!("current on-chain getMaxBridgeLossBps(1) = {cap_before:?} bps");
@@ -485,7 +498,7 @@ async fn one_chain_override(machine_label: &str, chain: &str, rpc_env: &str, roo
         &lib,
         &installed,
         chain_id,
-        Some(operator_hex.parse().unwrap()),
+        Some(OPERATOR.parse().unwrap()),
     );
     let checks =
         orbit_mcp::setup::probe::run_checks(&providers, &forked, "subject", &cfg, &lib, &reqs)
@@ -505,7 +518,12 @@ async fn one_chain_override(machine_label: &str, chain: &str, rpc_env: &str, roo
         chain_id,
         &orbit_mcp::bridges::selection::BridgeScope::Published,
     );
-    let requested = 500u32;
+    // A value the module already holds rightly plans no call, so ask for another one.
+    let requested = if cap_before == Some(500) {
+        400u32
+    } else {
+        500u32
+    };
     let overrides: std::collections::BTreeMap<u16, u32> = [(1u16, requested)].into_iter().collect();
     let current: std::collections::BTreeMap<u16, Option<u32>> =
         [(1u16, cap_before)].into_iter().collect();
@@ -513,7 +531,7 @@ async fn one_chain_override(machine_label: &str, chain: &str, rpc_env: &str, roo
     let plan = orbit_mcp::onboard::plan_calls(
         "subject",
         &cfg,
-        Some(true),
+        Some(enabled),
         None,
         None,
         &pairs,
@@ -626,6 +644,7 @@ async fn an_owner_override_is_a_request_mainnet() {
         "mainnet",
         "ORBIT_E2E_RPC_MAINNET",
         "tests/fixtures/mainnet_rootfile.toml",
+        &MAINNET_MODULE,
     )
     .await;
 }
@@ -638,6 +657,7 @@ async fn an_owner_override_is_a_request_base() {
         "base",
         "ORBIT_E2E_RPC_BASE",
         "tests/fixtures/base_rootfile.toml",
+        &BASE_MODULE,
     )
     .await;
 }

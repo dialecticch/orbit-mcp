@@ -19,6 +19,7 @@
 //!       ORBIT_E2E_MAINNET_LEGACY_MODULE  its module (required; the test skips without it)
 //!       ORBIT_E2E_MAINNET_LEGACY_MODULE_DEPLOY_BLOCK  the module's deploy block (optional;
 //!           free RPCs reject the archive getCode that auto-discovery needs)
+//!       ORBIT_E2E_MAINNET_MODULE  the Safe's current module (the canonical valuation test)
 
 use orbit_mcp::chain::ProvidersExt as _;
 use std::sync::Mutex;
@@ -41,9 +42,17 @@ use orbit_mcp::{
 #[path = "support/e2e_accounts.rs"]
 mod e2e_accounts;
 use e2e_accounts::E2eAccount;
+#[path = "support/fork_operator.rs"]
+mod fork_operator;
+use fork_operator::{FORK_OPERATOR, register_fork_operator};
 
 static SAFE: E2eAccount = E2eAccount::new("ORBIT_E2E_SAFE");
 static MODULE: E2eAccount = E2eAccount::new("ORBIT_E2E_MAINNET_LEGACY_MODULE");
+/// The module `mainnet-aave-20260708.toml` was composed for: it has Aave accounting
+/// instructions and a USDC price route, which the legacy module does not.
+static ACCOUNTING_MODULE: E2eAccount = E2eAccount::new("ORBIT_E2E_MAINNET_MODULE");
+/// The USDC supply position in that rootfile.
+const AAVE_USDC_POSITION: &str = "190354774460700706313461980309120708444";
 const A_ETH_USDC: &str = "0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c";
 const USDC: &str = "0xA0b86991c6218b36c1d19d4a2e9eB0cE3606eB48";
 const AAVE_V3_POOL: &str = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2";
@@ -411,19 +420,47 @@ async fn e2e_event_backfill() {
     assert_eq!(second, 0, "second sync must be idempotent");
 }
 
-/// Canonical valuation path readiness (activates once the machine's root
-/// update — Aave ACCOUNTING instruction + USDC oracle feed — lands and the
-/// fixture rootfile is updated to match). Until then it SKIPS with a message,
-/// it does not fail.
+/// Canonical valuation: a position whose rootfile has an accounting instruction is valued by it,
+/// in accounting currency, even while a `tracked_positions` entry for the same position is
+/// configured. On a fork, 1,000 USDC is supplied to Aave for the Safe, so the value is known.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "hits mainnet; run with --ignored"]
+#[ignore = "spawns an anvil fork of the mainnet head; run with --ignored"]
 async fn e2e_canonical_valuation() {
-    if !e2e_accounts::configured(&[&SAFE, &MODULE]) {
+    if !e2e_accounts::configured(&[&SAFE, &ACCOUNTING_MODULE]) {
         return;
     }
+    let anvil = Anvil::new()
+        .fork(mainnet_rpc())
+        .arg("--hardfork")
+        .arg("osaka")
+        .try_spawn()
+        .expect("anvil spawn (foundry installed?)");
     let dir = tempfile::tempdir().unwrap();
-    let settings = fixture_settings(&dir.path().join("e2e.db"));
-    let cfg = &settings.machines["uniswap-x-filler"];
+    let toml = format!(
+        r#"
+[mcp]
+position_index_db = "{db}"
+
+[rpc_urls]
+mainnet = "{rpc}"
+
+[safes.canonical]
+chain = "mainnet"
+safe = "{SAFE}"
+module = "{ACCOUNTING_MODULE}"
+rootfile = "local:{root}/tests/fixtures/mainnet-aave-20260708.toml"
+default_context = true
+
+[safes.canonical.tracked_positions.{AAVE_USDC_POSITION}]
+token = "{A_ETH_USDC}"
+label = "aavev3.supply.USDC"
+"#,
+        db = dir.path().join("e2e.db").display(),
+        rpc = anvil.endpoint(),
+        root = env!("CARGO_MANIFEST_DIR"),
+    );
+    let settings: Settings = toml::from_str(&toml).expect("fixture settings parse");
+    let cfg = &settings.machines["canonical"];
 
     let lib = InstructionLibrary::load(
         cfg.rootfile
@@ -432,16 +469,10 @@ async fn e2e_canonical_valuation() {
     )
     .await
     .expect("rootfile loads");
-
-    // Capability detection: canonical valuation needs ACCOUNTING instructions.
-    if !lib.iter().any(|a| a.kind == ActionKind::Accounting) {
-        println!(
-            "SKIP e2e_canonical_valuation: the loaded rootfile has no ACCOUNTING instructions. \
-             Once the machine's root update lands, replace tests/fixtures/uniswap-x-filler-20260617.toml \
-             with the new rootfile to activate this test."
-        );
-        return;
-    }
+    assert!(
+        lib.iter().any(|a| a.kind == ActionKind::Accounting),
+        "the fixture must have ACCOUNTING instructions, or this test proves nothing"
+    );
 
     let providers = Providers::from_settings(&settings)
         .await
@@ -449,17 +480,28 @@ async fn e2e_canonical_valuation() {
     let provider = providers.get("mainnet").expect("mainnet provider");
     let store = Mutex::new(IndexerStore::open(&dir.path().join("e2e.db")).unwrap());
 
-    let doc = refresh_snapshot("uniswap-x-filler", cfg, &lib, provider, None, &store, 60)
-        .await
-        .expect("snapshot");
+    register_fork_operator(provider, ACCOUNTING_MODULE.parse().unwrap()).await;
+    supply_for_the_safe(provider).await;
+
+    let doc = refresh_snapshot(
+        "canonical",
+        cfg,
+        &lib,
+        provider,
+        Some(FORK_OPERATOR),
+        &store,
+        60,
+    )
+    .await
+    .expect("snapshot");
     println!("{}", serde_json::to_string_pretty(&doc).unwrap());
 
     // The Aave position must be valued via the canonical path — NOT the
-    // receipt-token fallback, even though tracked_positions.1 stays configured.
+    // receipt-token fallback, even though tracked_positions names it too.
     let p = doc
         .positions
         .iter()
-        .find(|p| p.position_id == "1")
+        .find(|p| p.position_id == AAVE_USDC_POSITION)
         .expect("Aave position present");
     assert_eq!(p.valuation_source, "accounting_instruction");
     assert!(
@@ -467,9 +509,9 @@ async fn e2e_canonical_valuation() {
         "canonical value must be in accounting currency"
     );
     assert!(
-        doc.warnings
-            .iter()
-            .any(|w| w.contains("tracked_positions entry for position 1 ignored")),
+        doc.warnings.iter().any(|w| w.contains(&format!(
+            "tracked_positions entry for position {AAVE_USDC_POSITION} ignored"
+        ))),
         "config shadowing must be visible: {:?}",
         doc.warnings
     );
