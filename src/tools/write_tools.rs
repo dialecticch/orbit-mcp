@@ -8291,6 +8291,34 @@ mod preparation_failure_tests {
         assert!(plain.get("code").is_none(), "{plain}");
     }
 
+    /// The module isn't there yet (its root reads empty) and the read of its code is lost: the
+    /// composition stops as a lost connection, which the page tries again by itself.
+    #[tokio::test]
+    async fn a_lost_read_of_the_modules_code_while_composing_can_be_tried_again() {
+        use alloy::providers::{ProviderBuilder, mock::Asserter};
+        let a = Asserter::new();
+        a.push_success(&"0x");
+        a.push_failure_msg("HTTP error 429 with body: rate limited");
+        let provider = ProviderBuilder::new().connect_mocked_client(a);
+        let e = crate::instructions::verify::fetch_onchain_root(
+            &provider,
+            alloy::primitives::Address::ZERO,
+        )
+        .await
+        .unwrap_err();
+        let composed = super::composed_failure(&rmcp::ErrorData::invalid_params(
+            format!("BLOCKED: cannot read the live allowedInstrRoot() for `base-safe`: {e}."),
+            None,
+        ));
+        assert_eq!(composed["retry"], true, "{composed}");
+        assert!(composed.get("code").is_none(), "{composed}");
+        let corridor = serde_json::json!({"packages": [{"package_id": "p", "ok": true}], "composed": composed});
+        assert_eq!(
+            super::stop_retry(&corridor, Some(super::OWNER_BATCH_NOT_PREPARED)),
+            Some(true)
+        );
+    }
+
     /// A connection that failed while the owner batch was put together is a stop that trying
     /// again can help; real failures keep their stop as it was.
     #[test]

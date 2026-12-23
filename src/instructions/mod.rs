@@ -279,8 +279,9 @@ pub mod verify {
     ///
     /// A module that does not exist yet permits nothing, so a failed root read
     /// is root zero only when a successful code read finds no code at the
-    /// address. Any other failure keeps its error: unreadable is never turned
-    /// into "nothing allowed".
+    /// address. When the module has code, the root read keeps its error; when
+    /// the code read fails, that error is the answer, so a lost connection is
+    /// said as one. Unreadable is never turned into "nothing allowed".
     pub async fn fetch_onchain_root<P: Provider<Ethereum>>(
         provider: &P,
         module: Address,
@@ -289,9 +290,15 @@ pub mod verify {
             Ok(root) => Ok(root),
             Err(e) => match provider.get_code_at(module).await {
                 Ok(code) if code.is_empty() => Ok(B256::ZERO),
-                _ => Err(e.into()),
+                Ok(_) => Err(e.into()),
+                Err(unread) => Err(crate::error::Error::Rpc(code_unread(&unread))),
             },
         }
+    }
+
+    /// The root read failed, and so did the read of whether the module exists.
+    fn code_unread(e: &impl std::fmt::Display) -> String {
+        format!("allowedInstrRoot: could not read whether the module exists: {e}")
     }
 
     /// [`fetch_onchain_root`] at a block (`None` = latest). The same rule
@@ -317,7 +324,8 @@ pub mod verify {
                 };
                 match code.await {
                     Ok(code) if code.is_empty() => Ok(B256::ZERO),
-                    _ => Err(e.to_string()),
+                    Ok(_) => Err(e.to_string()),
+                    Err(unread) => Err(code_unread(&unread)),
                 }
             }
         }
@@ -369,20 +377,68 @@ pub mod verify {
             );
         }
 
-        /// A failed read keeps this crate's `Rpc` error, including when the code
-        /// read fails too.
+        /// The root read answers empty, as it does before the module exists, and the read of the
+        /// module's code is lost: the answer is the lost connection, never "no data" (which would
+        /// read as final) and never root zero.
         #[tokio::test]
-        async fn a_failed_read_keeps_its_text() {
-            let a = Asserter::new();
-            a.push_failure_msg("boom");
-            a.push_failure_msg("no code read either");
-            let p = ProviderBuilder::new().connect_mocked_client(a);
-            match fetch_onchain_root(&p, Address::ZERO).await {
+        async fn a_lost_code_read_is_the_answer() {
+            let lost = "HTTP error 429 with body: rate limited";
+            let mocked = || {
+                let a = Asserter::new();
+                a.push_success(&"0x");
+                a.push_failure_msg(lost);
+                ProviderBuilder::new().connect_mocked_client(a)
+            };
+            let one = match fetch_onchain_root(&mocked(), Address::ZERO).await {
+                Err(crate::error::Error::Rpc(m)) => m,
+                other => panic!("expected Rpc, got {other:?}"),
+            };
+            let two = root_at(&mocked(), Address::ZERO, None).await.unwrap_err();
+            let three = root_at(&mocked(), Address::ZERO, Some(7))
+                .await
+                .unwrap_err();
+            for m in [one, two, three] {
+                assert!(m.starts_with("allowedInstrRoot: "), "{m}");
+                assert!(m.contains(lost), "{m}");
+                assert!(!m.contains("returned no data"), "{m}");
+            }
+        }
+
+        /// Both reads lost: still the lost connection.
+        #[tokio::test]
+        async fn two_lost_reads_are_a_lost_connection() {
+            let mocked = || {
+                let a = Asserter::new();
+                a.push_failure_msg("request timed out");
+                a.push_failure_msg("connection reset by peer");
+                ProviderBuilder::new().connect_mocked_client(a)
+            };
+            match fetch_onchain_root(&mocked(), Address::ZERO).await {
                 Err(crate::error::Error::Rpc(m)) => {
-                    assert!(m.starts_with("allowedInstrRoot: "), "{m}")
+                    assert!(m.starts_with("allowedInstrRoot: "), "{m}");
+                    assert!(m.contains("connection reset by peer"), "{m}");
                 }
                 other => panic!("expected Rpc, got {other:?}"),
             }
+            let m = root_at(&mocked(), Address::ZERO, None).await.unwrap_err();
+            assert!(m.contains("connection reset by peer"), "{m}");
+        }
+
+        /// A module that has code keeps the root read's own error.
+        #[tokio::test]
+        async fn a_module_with_code_keeps_the_root_reads_error() {
+            let mocked = || {
+                let a = Asserter::new();
+                a.push_success(&"0x");
+                a.push_success(&"0x6001");
+                ProviderBuilder::new().connect_mocked_client(a)
+            };
+            match fetch_onchain_root(&mocked(), Address::ZERO).await {
+                Err(crate::error::Error::Rpc(m)) => assert!(m.contains("returned no data"), "{m}"),
+                other => panic!("expected Rpc, got {other:?}"),
+            }
+            let m = root_at(&mocked(), Address::ZERO, None).await.unwrap_err();
+            assert!(m.contains("returned no data"), "{m}");
         }
     }
 }
