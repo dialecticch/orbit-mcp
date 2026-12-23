@@ -1338,7 +1338,7 @@ pub fn enqueued_block(
     // nothing to resolve against. Best-effort: a diagnostic that cannot be built must never fail an
     // execution that already succeeded on chain.
     if let Ok(bytes) = intent_of(evidence, safe)
-        && let Ok(order) = order(&bytes)
+        && let Some(order) = order_for_record(&bytes)
     {
         block["order"] = json!({
             "cloid": format!("{:#034x}", order.cloid),
@@ -1362,7 +1362,13 @@ pub const MIN_OPEN_NOTIONAL_6DP: u64 = 10_000_000;
 /// or completeness: the endpoint is capped, and resting orders do not expire
 /// merely because our observation window elapsed.
 pub fn order_outcome(sent: &Value, status: Option<&Value>, fills: Option<&Value>) -> Value {
-    let Some(cloid) = sent["order"]["cloid"].as_str() else {
+    // Every spot order has the same client id, and Hyperliquid is asked by client id: its answer
+    // can be about another purchase. Not judged here; the person is sent to Hyperliquid, as before.
+    let spot = sent["order"]["asset"]
+        .as_u64()
+        .and_then(|a| u32::try_from(a).ok())
+        .is_some_and(|a| spot_index(a).is_some());
+    let Some(cloid) = sent["order"]["cloid"].as_str().filter(|_| !spot) else {
         return json!({"state":"unresolvable", "status_line":"This legacy order has no recorded identity. Check it on HyperCore."});
     };
     let unknown = || json!({"state":"unreadable", "status_line":"HyperCore could not confirm this order's outcome. It is NOT a non-fill. Check again."});
@@ -1615,6 +1621,29 @@ fn order(bytes: &[u8]) -> Result<CoreLimitOrder> {
     }
     Ok(order)
 }
+
+/// The order a payload that was already sent carries, for the record only: a perp order as
+/// [`order`] reads it, or a spot order (HYPE bought or sold through the reviewed instructions).
+/// It decides nothing about what may be sent; [`order`] keeps refusing spot. A spot order
+/// without a client id is not recorded: a record of it could match one the owner placed by hand.
+fn order_for_record(bytes: &[u8]) -> Option<CoreLimitOrder> {
+    if let Ok(perp) = order(bytes) {
+        return Some(perp);
+    }
+    if bytes.len() != 4 + 7 * 32 || bytes[..4] != [1, 0, 0, 1] {
+        return None;
+    }
+    let spot = CoreLimitOrder::abi_decode(&bytes[4..]).ok()?;
+    (spot.abi_encode() == bytes[4..]
+        && spot_index(spot.asset).is_some()
+        && spot.limitPx != 0
+        && spot.sz != 0
+        && !spot.reduceOnly
+        && spot.tif == 3
+        && spot.cloid != 0)
+        .then_some(spot)
+}
+
 /// The spot pair index of a spot asset id (`10000 + index`), the encoding HyperCore uses for spot
 /// orders. `None` for a perp asset: core perps sit below 10 000 and builder-deployed perps at
 /// `100_000 + dex * 10_000 + index`, so only `10_000..100_000` is spot.
