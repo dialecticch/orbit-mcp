@@ -123,3 +123,33 @@ it('startAgain sends one enable with the same revision, only for a watchdog that
  expect(request).toHaveBeenCalledTimes(1);expect(request.mock.calls[0][0]).toBe('/api/console/enable_guardian_protection');
  expect(JSON.parse(request.mock.calls[0][1].body)).toMatchObject({revision:'r7'});
 });
+// The network can refuse the payment for the protection wallet's fees. Orbit keeps it open and calls such a plan not
+// available: `resend` sends it again, once and for the same revision, and takes no other plan.
+describe('resend',()=>{
+ const open={scope:dest,revision:'r7',available:false,lastEnable:'pending',lastEnableRevision:'r7',transactionHash:'0x'+'a'.repeat(64),transfer_state:'not_on_network',reason:'pending',route:'operator_native',sourceAddress:source.address,guardianAddress:'0x'+'4'.repeat(40),nativeSymbol:'ETH',amountBaseUnits:'1',operatorBalanceBaseUnits:'1',operatorReserveBaseUnits:'1',estimatedFeeBaseUnits:'1'} as unknown as GuardianFundingPlan;
+ it.each([['the same plan',open],['a newer plan',{...open,revision:'r8',available:true,lastEnable:'confirmed',transactionHash:undefined}]])('sends one request for an open payment; the answer names %s',async(_what,said)=>{
+  const request=vi.fn().mockResolvedValue(answer(said)),{protection}=createSetupTransports('test',request);
+  await expect(protection.resend(context,open)).resolves.toBeUndefined();
+  expect(request).toHaveBeenCalledTimes(1);expect(request.mock.calls[0][0]).toBe('/api/console/enable_guardian_protection');
+  expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({safe:dest.safe,expected_safe:dest.address,expected_chain_id:1,revision:'r7'});
+ });
+ it.each([
+  ['an available plan',{available:true,lastEnable:'none',transactionHash:undefined}],
+  ['a payment without a hash',{transactionHash:undefined}],
+  ['an unknown outcome',{lastEnable:'unknown'}],
+  ['a settled payment',{lastEnable:'confirmed'}],
+  ['another wallet',{scope:source}],
+ ])('sends nothing for %s',async(_what,more)=>{
+  const request=vi.fn(),{protection}=createSetupTransports('test',request);
+  await expect(protection.resend(context,{...open,...more} as GuardianFundingPlan)).rejects.toThrow('Refresh');
+  expect(request).not.toHaveBeenCalled();
+ });
+ it('an answer about another wallet is not taken',async()=>{
+  const {protection}=createSetupTransports('test',vi.fn().mockResolvedValue(answer({...open,scope:source})));
+  await expect(protection.resend(context,open)).rejects.toThrow('unverified');
+ });
+ it.each([['an open payment',{}],['no payment, but not available',{lastEnable:'none',transactionHash:undefined}],['an unknown outcome',{lastEnable:'unknown',transactionHash:undefined}]])('enable still refuses %s',async(_what,more)=>{
+  const request=vi.fn(),{protection}=createSetupTransports('test',request);
+  await expect(protection.enable(context,{...open,...more} as GuardianFundingPlan)).rejects.toThrow('Refresh');expect(request).not.toHaveBeenCalled();
+ });
+});

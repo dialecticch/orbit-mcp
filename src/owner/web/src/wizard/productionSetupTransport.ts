@@ -6,6 +6,7 @@ import {parseEnvelope,parseScopedEnvelope,scopedRail,recordBody,type SetupReport
 import type {SetupContext,ScopedSetupTransport,SetupProtectionTransport,SetupArtifact,GuardianFundingPlan,LastSetupRequest} from './setupIntegration';
 import {reviewedMatchesScope} from './setupIntegration';
 import {guardianPlanMatches} from './setupReads';
+import {openTransfer} from './openTransfer';
 import {getRpcSettings,refusalData} from '../api';
 
 /** A connection the user saved for this network (or one set in Orbit's environment) is kept; the public one is recorded only
@@ -136,6 +137,13 @@ export function createSetupTransports(token:string,request:typeof fetch=fetch):{
    if(!guardianPlanMatches(plan,scope)||!plan.available)throw new Error('Refresh and review current protection funding.');
    const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision});
    if(!guardianPlanMatches(value,scope)||value.revision!==plan.revision)throw new Error('Protection request outcome is unverified. Check the saved request.');
+  },
+  // Orbit's answer can already name a newer plan once the payment has moved on, so only the wallet has to match.
+  resend:async(context,plan)=>{
+   const scope=destination(context);
+   if(!guardianPlanMatches(plan,scope)||!openTransfer(plan))throw new Error('Refresh and review current protection funding.');
+   const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision});
+   if(!guardianPlanMatches(value,scope))throw new Error('Protection request outcome is unverified. Check the saved request.');
   },
   startAgain:async(context,plan)=>{
    const scope=destination(context);

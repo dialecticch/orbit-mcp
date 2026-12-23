@@ -28,7 +28,7 @@ const deferred=()=>{let resolve!:(p:GuardianFundingPlan)=>void;const promise=new
 it('before the first plan read answers, the config-only screen holds Finishing instead of the card',async()=>{
  const first=deferred();const enable=vi.fn(async()=>{});
  const plan=vi.fn(()=>first.promise);
- await mount({plan,enable});
+ await mount({resend:vi.fn(),plan,enable});
  expect(text()).toContain('Finishing your setup.');
  expect(text()).not.toContain('hasn’t reported yet');
  expect(enable).not.toHaveBeenCalled();
@@ -39,7 +39,7 @@ it('before the first plan read answers, the config-only screen holds Finishing i
 });
 it('a first plan read that never answers still gives way to the card with Check again at the limit',async()=>{
  const enable=vi.fn(async()=>{});
- await mount({plan:vi.fn(()=>new Promise<GuardianFundingPlan>(()=>{})),enable});
+ await mount({resend:vi.fn(),plan:vi.fn(()=>new Promise<GuardianFundingPlan>(()=>{})),enable});
  expect(text()).toContain('Finishing your setup.');
  await pastLimit();
  expect(text()).not.toContain('Finishing your setup.');

@@ -323,7 +323,7 @@ export function useGuardianEnable({context,protection,onSent}:{context:SetupCont
    sessionStorage.setItem(pendingKey,JSON.stringify({revision:fresh.revision}));setPending(true);
    // Only the owner's own click is an attempt the page reports as failed; the automatic request isn't.
    if(byOwner)setAttemptedHere(true);
-   sent=true;await enableWithin(protection.enable(context,fresh));
+   sent=true;await enableWithin(resending?protection.resend(context,fresh):protection.enable(context,fresh));
    // Orbit accepted the automatic start: every tab and mount of this browser waits on it.
    if(!byOwner)writeAutoStart(key,fresh.revision);
    if(!operation.valid(ticket))return;onSent();

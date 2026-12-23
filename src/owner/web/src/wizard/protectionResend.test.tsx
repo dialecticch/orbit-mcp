@@ -6,10 +6,11 @@ vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active
 const status=vi.hoisted(()=>({now:'needs_funding'}));
 vi.mock('./useSetupStatus',()=>({readSetupStatus:vi.fn(async()=>({protection:{status:status.now}}))}));
 vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
-vi.mock('./setupReads',()=>({readSafeFunding:async()=>({}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>false,protectionReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
+vi.mock('./setupReads',async original=>({readSafeFunding:async()=>({}),readProtection:async()=>({}),guardianPlanMatches:(await original<typeof import('./setupReads')>()).guardianPlanMatches,setupReady:()=>false,protectionReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
 vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
 vi.mock('./RecoveryBackup',()=>({RecoveryBackup:()=>null,backupHoldsSetup:()=>false,backupAskedAfterSetup:()=>false}));
 const {SetupFunding,SetupProtection,GuardianPlanView,PENDING_PATIENCE_MS}=await import('./SetupFunding');
+const {createSetupTransports}=await import('./productionSetupTransport');
 const {PENDING_TRANSFER_LINE,RESEND_HINT,SEE_TRANSFER,NOT_ON_YET_TITLE,NOT_SENT_LINE,NOT_SENT_HINT,UNCONFIRMED_LINE,UNCONFIRMED_HINT}=await import('./openTransfer');
 
 // The network can refuse the payment for the protection wallet's fees. Orbit then keeps it open: the plan reads pending with
@@ -25,6 +26,19 @@ beforeEach(()=>{store.clear();status.now='needs_funding';vi.stubGlobal('sessionS
 afterEach(async()=>{await act(async()=>view?.unmount());vi.unstubAllGlobals();});
 const settle=async()=>{for(let i=0;i<10;i++)await act(async()=>{await Promise.resolve();});};
 type Protection={plan:(...a:unknown[])=>Promise<GuardianFundingPlan>;enable:(...a:unknown[])=>Promise<unknown>};
+/** The page's own transport over a stand-in Orbit: `plan` and `enable` answer its requests, so what's counted is what Orbit
+ *  is asked. An answer that names no plan is the plan as last read. */
+const overHttp=(orbit:Protection)=>{
+ let last:unknown;
+ const reply=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status});
+ return createSetupTransports('test',(async(path:string,init:RequestInit)=>{
+  const body=JSON.parse(String(init.body));
+  if(path==='/api/console/get_protection_plan')return reply(last=await orbit.plan());
+  if(path!=='/api/console/enable_guardian_protection')throw new Error(`unexpected ${path}`);
+  try{const said=await orbit.enable(undefined,body) as {scope?:unknown};return reply(said?.scope?said:last);}
+  catch(e){const {status,data}=e as {status?:number;data?:unknown};if(!status)throw e;return reply({error:'refused',data},status);}
+ }) as unknown as typeof fetch).protection;
+};
 const live={recheck:()=>{},status:{protection:{get status(){return status.now;},chain:'base'}}} as unknown as LiveSetupContext;
 const surfaces:Record<string,(p:Protection)=>JSX.Element>={
  'first setup':p=><SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={live} protection={p as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>,
@@ -55,7 +69,7 @@ describe('what the page says about an open payment',()=>{
 
 describe.each(Object.keys(surfaces))('%s',name=>{
  let protection:Protection;
- const mount=async(p:Protection)=>{protection=p;await act(async()=>{view=create(surfaces[name](p));});await settle();};
+ const mount=async(p:Protection)=>{protection=overHttp(p) as unknown as Protection;await act(async()=>{view=create(surfaces[name](protection));});await settle();};
  const again=async()=>{await act(async()=>{view.update(surfaces[name](protection));});await settle();};
  const press=async(label:string)=>{await act(async()=>{button(label)!.props.onClick();});await settle();};
 
@@ -77,6 +91,12 @@ describe.each(Object.keys(surfaces))('%s',name=>{
   await press('Check again');
   expect(enable).toHaveBeenCalledOnce();expect(enable.mock.calls[0][1]).toMatchObject({revision:'r1'});
   expect(order.slice(0,2)).toEqual(['read','send']);
+ });
+
+ it('takes an answer that already names a newer plan as sent',async()=>{
+  waitedLong();const enable=vi.fn(async(..._a:unknown[])=>open('on_network',{revision:'r2'}));
+  await mount({plan:vi.fn(async()=>open('not_on_network')),enable});await press('Check again');
+  expect(enable).toHaveBeenCalledOnce();expect(text()).not.toContain('That step did not complete.');
  });
 
  it('sends one request for a double press',async()=>{
@@ -108,6 +128,8 @@ describe.each(Object.keys(surfaces))('%s',name=>{
   now={...ready,available:false} as GuardianFundingPlan;
   await press('Approve and turn on protection');
   expect(enable).not.toHaveBeenCalled();
+  // Stopped before the attempt: no error, and nothing is marked as sent.
+  expect(text()).not.toContain('That step did not complete.');expect([...store.keys()].filter(k=>k.startsWith('orbit:setup-enable:'))).toEqual([]);
   const again=button('Approve and turn on protection');if(again)await press('Approve and turn on protection');
   expect(enable).not.toHaveBeenCalled();
  });

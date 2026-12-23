@@ -100,6 +100,9 @@ export interface GuardianFundingPlan {
 export interface SetupProtectionTransport {
  plan:(context:SetupContext)=>Promise<GuardianFundingPlan>;
  enable:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;
+ /** Send the plan's open payment again (`openTransfer`), for the same revision. Orbit calls no plan with an open payment
+  *  available, so `enable` refuses it; this takes nothing else. */
+ resend:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;
  /** Start the watchdog again for a plan whose funding went through but whose watchdog didn’t start
   *  (`watchdog_start_failed`). Same revision; Orbit signs and sends nothing, it only starts the watchdog once. */
  startAgain?:(context:SetupContext,plan:GuardianFundingPlan)=>Promise<void>;

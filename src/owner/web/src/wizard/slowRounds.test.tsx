@@ -42,7 +42,7 @@ const text=()=>JSON.stringify(view!.toJSON());
 const button=(name:string)=>view!.root.findAll(n=>n.type==='button'&&n.children.length===1&&n.children[0]===name);
 /** The browser gives a click event to the handler; a handler must not take it for anything else. */
 const press=async(name:string)=>{await act(async()=>{for(const b of button(name))if(!b.props.disabled)b.props.onClick({type:'click'});});};
-const protection={plan:()=>slow('plan',now.planMs,planOf) as Promise<GuardianFundingPlan>,enable};
+const protection={plan:()=>slow('plan',now.planMs,planOf) as Promise<GuardianFundingPlan>,enable,resend:vi.fn()};
 const page=(s:SafeScope=scope)=><SetupFunding context={{chain:'base',chainId:8453,destination:s}} identity={idOf(s)} live={{recheck} as unknown as LiveSetupContext} protection={protection} token="t" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>;
 const open=async(el=page())=>{await act(async()=>{view=create(el);});await pass(10);};
 const slowNow=()=>Object.assign(now,{statusMs:29_000,balanceMs:30_000,reviewMs:16_000,planMs:15_000});

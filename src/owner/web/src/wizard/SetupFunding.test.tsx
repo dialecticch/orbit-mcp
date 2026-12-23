@@ -19,7 +19,7 @@ it.each(['none','refused'] as const)('a lost enable response stays pending even 
  const data=new Map<string,string>();vi.stubGlobal('sessionStorage',{getItem:(k:string)=>data.get(k)??null,setItem:(k:string,v:string)=>data.set(k,v),removeItem:(k:string)=>data.delete(k)});
  const current={...plan,lastEnable};
  const enable=vi.fn(async()=>{throw new Error('Response lost after the server accepted the request');});
- await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{plan:async()=>current,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{resend:vi.fn(),plan:async()=>current,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  await act(async()=>{await view.root.findAllByType('button').find(b=>b.children.includes('Approve and turn on protection'))!.props.onClick();});
  const text=JSON.stringify(view.toJSON());
  expect(enable).toHaveBeenCalledOnce();
@@ -39,7 +39,7 @@ it.each(['funding','protection'] as const)('a failed plan read retries by itself
  try{
   let reads=0;
   const planRead=vi.fn(async()=>{reads++;if(reads===1)throw new Error('connection reset');return plan;});
-  const protection={plan:planRead,enable:vi.fn()};
+  const protection={plan:planRead,resend:vi.fn(),enable:vi.fn()};
   const live={recheck:()=>{},status:{protection:{status:'needs_funding'}}} as unknown as LiveSetupContext;
   const {SetupProtection}=await import('./SetupFunding');
   await act(async()=>{view=create(step==='funding'
@@ -59,7 +59,7 @@ it.each(['funding','protection'] as const)('Check again after a spent round read
  vi.useFakeTimers({shouldAdvanceTime:false});
  try{
   const planRead=vi.fn(async()=>{throw new Error('connection reset');});
-  const protection={plan:planRead,enable:vi.fn()};
+  const protection={plan:planRead,resend:vi.fn(),enable:vi.fn()};
   const live={recheck:()=>{},status:{protection:{status:'needs_funding'}}} as unknown as LiveSetupContext;
   const {SetupProtection}=await import('./SetupFunding');
   const reads=()=>step==='funding'?vi.mocked(getReviewedBatchStatus).mock.calls.length:planRead.mock.calls.length;
@@ -86,7 +86,7 @@ it.each([
  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
  const current={...plan,route:'safe_permission',already_approved_by:approvedBy} as GuardianFundingPlan;
  const enable=vi.fn(async()=>{});
- await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{plan:async()=>current,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{resend:vi.fn(),plan:async()=>current,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  for(let i=0;i<4;i++)await act(async()=>{await Promise.resolve();});
  if(auto)expect(enable).toHaveBeenCalledOnce();
  else{
@@ -102,7 +102,7 @@ it('never turns protection on by itself when the operator wallet would pay, what
  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
  const current={...plan,route:'operator_native',already_approved_by:'setup_permission'} as GuardianFundingPlan;
  const enable=vi.fn(async()=>{});
- await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{plan:async()=>current,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{resend:vi.fn(),plan:async()=>current,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  for(let i=0;i<4;i++)await act(async()=>{await Promise.resolve();});
  expect(enable).not.toHaveBeenCalled();
 });
@@ -398,7 +398,7 @@ it('keeps reading while Orbit turns protection on under the setup approval',asyn
  try{
   const current={...plan,already_approved_by:'setup_approval'} as unknown as GuardianFundingPlan;
   const planRead=vi.fn(async()=>current),enable=vi.fn();
-  await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{plan:planRead,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+  await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{resend:vi.fn(),plan:planRead,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
   await act(async()=>{await vi.advanceTimersByTimeAsync(0);});
   expect(planRead).toHaveBeenCalledTimes(1);
   expect(JSON.stringify(view.toJSON())).toContain('Finishing your setup.');

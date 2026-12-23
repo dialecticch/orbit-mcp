@@ -24,7 +24,7 @@ const hash='0x'+'a'.repeat(64);
 const plan={scope,revision:'r1',available:true,lastEnable:'none',route:'already_funded',already_approved_by:'nothing_to_send',sourceAddress:'0x'+'2'.repeat(40),guardianAddress:'0x'+'3'.repeat(40),nativeSymbol:'ETH',amountBaseUnits:'100',operatorReserveBaseUnits:'100',estimatedFeeBaseUnits:'10',reason:'ready'} as GuardianFundingPlan;
 // As Orbit answers: a plan with an open transfer is never `available`.
 const onItsWay={...plan,available:false,lastEnable:'pending',transactionHash:hash,transfer_state:'on_network'} as GuardianFundingPlan;
-const mount=async(protection:{plan:()=>Promise<GuardianFundingPlan>;enable:(...a:unknown[])=>Promise<unknown>})=>{
+const mount=async(protection:{plan:()=>Promise<GuardianFundingPlan>;enable:(...a:unknown[])=>Promise<unknown>;resend?:(...a:unknown[])=>Promise<unknown>})=>{
  await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={protection as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  for(let i=0;i<8;i++)await act(async()=>{await Promise.resolve();});
 };
@@ -45,15 +45,15 @@ it('says the transfer is on its way, links it, and Check again sends it again',(
 
 it('stops claiming “Running” once the transfer has waited too long, also after a reload',async()=>{
  store.set(`orbit:protection-pending-seen:${hash}`,String(Date.now()-PENDING_PATIENCE_MS-1000));
- const enable=vi.fn(async()=>{});
- await mount({plan:vi.fn(async()=>onItsWay),enable});
+ const enable=vi.fn(async()=>{}),resend=vi.fn(async()=>{});
+ await mount({plan:vi.fn(async()=>onItsWay),enable,resend});
  expect(text()).not.toContain('Finishing your setup.');
  expect(text()).toContain(PENDING_TRANSFER_LINE);
- expect(enable).not.toHaveBeenCalled();
+ expect(resend).not.toHaveBeenCalled();
  await act(async()=>{await button('Check again')!.props.onClick();});
  for(let i=0;i<8;i++)await act(async()=>{await Promise.resolve();});
- expect(enable).toHaveBeenCalledOnce();
- expect((enable.mock.calls[0] as unknown[])[1]).toMatchObject({revision:'r1'});
+ expect(resend).toHaveBeenCalledOnce();expect(enable).not.toHaveBeenCalled();
+ expect((resend.mock.calls[0] as unknown[])[1]).toMatchObject({revision:'r1'});
 });
 
 it('keeps the finishing list while a fresh transfer is on its way',async()=>{

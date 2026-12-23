@@ -24,7 +24,7 @@ const show=async(over:Partial<OnboardingStatus>)=>{
  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
  vi.stubGlobal('document',{hidden:false,addEventListener:()=>{},removeEventListener:()=>{}});
  reads.status={...status(),...over};reads.review=review();reads.protection=protection();
- const plans={plan:vi.fn(async()=>({lastEnable:'confirmed',route:'already_funded'})) as unknown as ()=>Promise<GuardianFundingPlan>,enable:vi.fn()};
+ const plans={plan:vi.fn(async()=>({lastEnable:'confirmed',route:'already_funded'})) as unknown as ()=>Promise<GuardianFundingPlan>,enable:vi.fn(),resend:vi.fn()};
  await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={identity} live={{recheck:()=>{}} as LiveSetupContext} protection={plans} token="t" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  for(let j=0;j<8;j++)await act(async()=>{await Promise.resolve();});
  return JSON.stringify(view!.toJSON());

@@ -30,7 +30,7 @@ const pass=async(ms:number)=>{await act(async()=>{await vi.advanceTimersByTimeAs
 const text=()=>JSON.stringify(view!.toJSON());
 const button=(name:string)=>view!.root.findAll(n=>n.type==='button'&&n.children.length===1&&n.children[0]===name);
 const open=async()=>{
- await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={identity} live={{recheck:()=>{}} as LiveSetupContext} protection={{plan:vi.fn(async()=>enough) as unknown as ()=>Promise<GuardianFundingPlan>,enable}} token="t" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={identity} live={{recheck:()=>{}} as LiveSetupContext} protection={{resend:vi.fn(),plan:vi.fn(async()=>enough) as unknown as ()=>Promise<GuardianFundingPlan>,enable}} token="t" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  await settle();
 };
 beforeEach(()=>{

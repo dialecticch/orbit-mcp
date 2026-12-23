@@ -21,7 +21,7 @@ const text=()=>JSON.stringify(view.toJSON());
 // → prepare_watchdog); nothing is started twice.
 it('an unfunded guardian on an added network is one Enable click away',async()=>{
  const enable=vi.fn(async()=>{});const recheck=vi.fn();
- const transport:SetupProtectionTransport={plan:vi.fn(async()=>plan),enable};
+ const transport:SetupProtectionTransport={plan:vi.fn(async()=>plan),enable,resend:vi.fn()};
  await act(async()=>{view=create(<SetupProtection context={context} live={live('needs_funding',recheck)} protection={transport} navigate={()=>{}}/>);});
  expect(text()).toContain('will be sent from your agent’s wallet.');
  expect(text()).not.toContain('Give it a minute');
@@ -33,7 +33,7 @@ it('an unfunded guardian on an added network is one Enable click away',async()=>
 it('a funded guardian whose watchdog does not watch this network yet is extended with one click',async()=>{
  const enable=vi.fn(async()=>{});
  const funded={...plan,route:'already_funded' as const,amountBaseUnits:'0'};
- await act(async()=>{view=create(<SetupProtection context={context} live={live('needs_watchdog')} protection={{plan:async()=>funded,enable}} navigate={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupProtection context={context} live={live('needs_watchdog')} protection={{resend:vi.fn(),plan:async()=>funded,enable}} navigate={()=>{}}/>);});
  expect(text()).toContain('It already has enough.');
  await act(async()=>{await view.root.findAllByType('button').find(b=>b.children.includes('Turn on protection'))!.props.onClick();});
  expect(enable).toHaveBeenCalledOnce();
@@ -41,7 +41,7 @@ it('a funded guardian whose watchdog does not watch this network yet is extended
 it('a failed Enable never shows the technical reason and reconciles before offering it again',async()=>{
  const refused={...plan,lastEnable:'refused' as const};
  const enable=vi.fn(async()=>{throw new Error('RPC -32000 insufficient funds for gas * price + value');});
- await act(async()=>{view=create(<SetupProtection context={context} live={live('needs_funding')} protection={{plan:async()=>refused,enable}} navigate={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupProtection context={context} live={live('needs_funding')} protection={{resend:vi.fn(),plan:async()=>refused,enable}} navigate={()=>{}}/>);});
  // A lost or refused request is reconciled first: the plan says refused.
  await act(async()=>{await view.root.findAllByType('button').find(b=>b.children.includes('Approve and turn on protection'))!.props.onClick();});
  expect(text()).not.toContain('-32000');
@@ -53,7 +53,7 @@ it('a failed Enable never shows the technical reason and reconciles before offer
 it('never sends an Enable whose pending marker cannot be saved',async()=>{
  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{throw new Error('storage blocked');},removeItem:()=>{}});
  const enable=vi.fn(async()=>{});
- await act(async()=>{view=create(<SetupProtection context={context} live={live('needs_funding')} protection={{plan:async()=>plan,enable}} navigate={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupProtection context={context} live={live('needs_funding')} protection={{resend:vi.fn(),plan:async()=>plan,enable}} navigate={()=>{}}/>);});
  await act(async()=>{await view.root.findAllByType('button').find(b=>b.children.includes('Approve and turn on protection'))!.props.onClick();});
  expect(enable).not.toHaveBeenCalled();
  expect(text()).toContain('That step did not complete. Nothing was sent twice.');
@@ -76,6 +76,6 @@ it('runs the spending plan that pays the guardian, then turns protection on by i
 // After protection was turned on, a watchdog that hasn't reported yet reads as finishing, not its own card.
 it('keeps the finishing list while a confirmed protection waits for its first report',async()=>{
  const confirmed={...plan,route:'already_funded' as const,lastEnable:'confirmed' as const};
- await act(async()=>{view=create(<SetupProtection context={context} live={live('watchdog_unverified')} protection={{plan:async()=>confirmed,enable:vi.fn(async()=>{})}} navigate={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupProtection context={context} live={live('watchdog_unverified')} protection={{resend:vi.fn(),plan:async()=>confirmed,enable:vi.fn(async()=>{})}} navigate={()=>{}}/>);});
  expect(text()).not.toContain('hasn’t reported yet');
 });

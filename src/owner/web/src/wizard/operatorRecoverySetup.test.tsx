@@ -22,7 +22,7 @@ const render=async(plan:GuardianFundingPlan,status:string,fundLater=false)=>{
  vi.stubGlobal('sessionStorage',{getItem:(k:string)=>fundLater&&k.startsWith('orbit:setup-fund-later:')?'yes':null,setItem:()=>{},removeItem:()=>{}});
  vi.mocked(readSetupStatus).mockImplementation(async()=>({protection:{status}}) as never);
  const enable=vi.fn(async()=>{});
- await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{plan:async()=>plan,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={{resend:vi.fn(),plan:async()=>plan,enable}} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  for(let i=0;i<8;i++)await act(async()=>{await Promise.resolve();});
  return {text:JSON.stringify(view!.toJSON()),enable};
 };

@@ -28,7 +28,7 @@ const pastLimit=async()=>{await act(async()=>{vi.advanceTimersByTime(FINISHING_L
 it('after protection was turned on, an unverified watchdog waits on Finishing, then shows the card with Check again',async()=>{
  const confirmed={...funded,available:false,lastEnable:'confirmed'} as GuardianFundingPlan;
  const enable=vi.fn(async()=>{});const recheck=vi.fn();
- await mount({plan:vi.fn(async()=>confirmed),enable},recheck);
+ await mount({resend:vi.fn(),plan:vi.fn(async()=>confirmed),enable},recheck);
  expect(text()).toContain('Finishing your setup.');
  expect(text()).not.toContain('hasn’t reported yet');
  // It checks again by itself while it waits.
@@ -45,7 +45,7 @@ it('after protection was turned on, an unverified watchdog waits on Finishing, t
 
 it('an unconfirmed answer to this page’s request is the same wait, not an error, until the limit',async()=>{
  const enable=vi.fn(async()=>{throw new Error('Protection request outcome is unverified.');});
- await mount({plan:vi.fn(async()=>funded),enable});
+ await mount({resend:vi.fn(),plan:vi.fn(async()=>funded),enable});
  expect(enable).toHaveBeenCalledOnce();
  expect(text()).toContain('Finishing your setup.');
  expect(text()).not.toContain('That step did not complete');
@@ -60,7 +60,7 @@ it('an unconfirmed answer to this page’s request is the same wait, not an erro
 
 it('a watchdog that didn’t start is an error right away, never the wait',async()=>{
  const failed={...funded,available:false,lastEnable:'confirmed',watchdog_start_failed:true} as GuardianFundingPlan;
- await mount({plan:vi.fn(async()=>failed),enable:vi.fn(async()=>{}),startAgain:vi.fn(async()=>{})} as SetupProtectionTransport);
+ await mount({resend:vi.fn(),plan:vi.fn(async()=>failed),enable:vi.fn(async()=>{}),startAgain:vi.fn(async()=>{})} as SetupProtectionTransport);
  expect(text()).not.toContain('Finishing your setup.');
  expect(text()).toContain(START_FAILED_TITLE);
  expect(buttons()).toContain('Try again');
@@ -70,7 +70,7 @@ it('a busy plan read during the wait keeps Finishing until the limit, then the c
  const confirmed={...funded,available:false,lastEnable:'confirmed'} as GuardianFundingPlan;
  let busy=false;
  const plan=vi.fn(async()=>{if(busy)throw new Error('Another protection operation is running; check its saved status');return confirmed;});
- await mount({plan,enable:vi.fn(async()=>{})});
+ await mount({resend:vi.fn(),plan,enable:vi.fn(async()=>{})});
  expect(text()).toContain('Finishing your setup.');
  // Orbit answers "busy" while it waits on the watchdog: every re-read fails, the wait holds.
  busy=true;
