@@ -37,7 +37,10 @@ use orbit_mcp::{
     safety::AuditLog,
     settings::Settings,
     setup::{CheckStatus, Fixer, preflight, probe, requirements},
-    writes::{CallSpec, ExecTarget, ExecuteArgsCore, ForkManager, SimReceiptStore},
+    writes::{
+        BridgeOrderArgs, CallSpec, ExecTarget, ExecuteArgsCore, ForkManager, SimReceiptStore,
+        SwapOrderArgs,
+    },
 };
 
 #[path = "support/e2e_accounts.rs"]
@@ -48,6 +51,8 @@ static SAFE: E2eAccount = E2eAccount::new("ORBIT_E2E_SAFE");
 static MODULE: E2eAccount = E2eAccount::new("ORBIT_E2E_MAINNET_LEGACY_MODULE");
 const WETH_MAINNET: &str = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
 const WETH_BASE: &str = "0x4200000000000000000000000000000000000006";
+const USDC_MAINNET: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+const USDC_BASE: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 /// anvil default account 0.
 const ANVIL_KEY0: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const ANVIL_ADDR0: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
@@ -325,10 +330,13 @@ async fn verify_setup_report_on_live_fork() {
     println!("verify_setup_report_on_live_fork complete");
 }
 
-/// The execute-time hard gate refuses a raw `sendOutBridgeTransfer` typed (`Error::SetupIncomplete`,
-/// instructions mentioning `addRecipient`) and sends nothing on-chain, even with a bogus or absent
-/// sim receipt: `execute_with_policy` runs `preflight::gate` before the receipt peek. The policy
-/// block of `simulate_with_policy` also carries `setup_gaps` with the same `addRecipient` instruction.
+/// A raw `sendOutBridgeTransfer` through Across is refused by `execute_with_policy` and by
+/// `simulate_with_policy`. The setup gate names the recipient that is missing on the module, for
+/// that lane and for USDC through Circle. A raw USDC send is refused typed
+/// (`Error::SetupIncomplete`) with the way that works, and its simulation carries the missing
+/// recipient in `setup_gaps`. So is a swap while one of its tokens has no price route, even with a
+/// bogus or absent sim receipt: `execute_with_policy` runs `preflight::gate` before the receipt
+/// peek. Nothing is sent on-chain by any of them.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "spawns an anvil mainnet fork; run with --ignored"]
 async fn preflight_refuses_bridge_and_sends_nothing() {
@@ -425,28 +433,160 @@ async fn preflight_refuses_bridge_and_sends_nothing() {
         ),
     }
 
-    // (b) The real pipeline entrypoint, with a bogus/absent sim receipt: refuses typed with
-    // `Error::SetupIncomplete`, not a receipt error.
-    let core = ExecuteArgsCore {
-        sim_receipt: "nonexistent".into(),
-        idempotency_key: "verify-setup-bridge-refuse-1".into(),
-        initiator: "agent".into(),
-        target: ExecTarget::Dev,
+    // The same for USDC through Circle, the way Orbit does send: the recipient isn't set up either.
+    let usdc_order = CallSpec::Bridge {
+        order: BridgeOrderArgs {
+            bridge_id: 3,
+            dest_chain: "base".into(),
+            input_token: USDC_MAINNET.into(),
+            output_token: USDC_BASE.into(),
+            input_amount: "1000000".into(),
+            min_output_amount: "1000000".into(),
+            recipient: Some(SAFE.to_string()),
+            amounts: Default::default(),
+            fill_deadline_offset_s: None,
+            cctp_finality: None,
+        },
     };
-    let res = pipeline::execute_with_policy(
-        &ctx,
-        machine,
-        &call,
-        core,
-        &orbit_mcp::writes::timings::StallMarker::new(),
-    )
-    .await;
-    match res {
-        Err(Error::SetupIncomplete { instructions, .. }) => {
+    match preflight::gate(&ctx, machine, &cfg, lib, &usdc_order).await {
+        Err(Error::SetupIncomplete {
+            instructions,
+            checks_json,
+            ..
+        }) => {
             assert!(
                 instructions.contains("addRecipient"),
                 "instructions: {instructions}"
             );
+            // Read on the chain and found missing, not a package whose routes can't be read.
+            let checks: Vec<serde_json::Value> = serde_json::from_str(&checks_json).unwrap();
+            assert!(
+                checks.iter().any(|c| c["status"] == "missing"
+                    && c["requirement"]
+                        .as_str()
+                        .is_some_and(|r| r.starts_with("bridge_recipient"))),
+                "checks: {checks_json}"
+            );
+        }
+        other => panic!("expected SetupIncomplete for USDC from preflight::gate, got {other:?}"),
+    }
+
+    // (b) The real pipeline entrypoint refuses a new Across send, before the gate and the receipt.
+    let stall = orbit_mcp::writes::timings::StallMarker::new();
+    let core = |key: &str| ExecuteArgsCore {
+        sim_receipt: "nonexistent".into(),
+        idempotency_key: key.into(),
+        initiator: "agent".into(),
+        target: ExecTarget::Dev,
+    };
+    let across_off = |e: &Error| {
+        matches!(
+            e,
+            Error::InputRefused {
+                code: "bridge_across_off",
+                ..
+            }
+        )
+    };
+    // Written as a raw call and as a bridge.
+    let typed_across = CallSpec::Bridge {
+        order: BridgeOrderArgs {
+            bridge_id: 1,
+            dest_chain: "base".into(),
+            input_token: WETH_MAINNET.into(),
+            output_token: WETH_BASE.into(),
+            input_amount: "1000000000000000".into(),
+            min_output_amount: "1".into(),
+            recipient: Some(SAFE.to_string()),
+            amounts: Default::default(),
+            fill_deadline_offset_s: None,
+            cctp_finality: None,
+        },
+    };
+    for across in [&call, &typed_across] {
+        let e = pipeline::execute_with_policy(
+            &ctx,
+            machine,
+            across,
+            core("verify-setup-bridge-refuse-1"),
+            &stall,
+        )
+        .await
+        .expect_err("a new Across send is refused");
+        assert!(across_off(&e), "{e:?}");
+    }
+
+    // (c) A raw USDC send through Circle, with a bogus/absent sim receipt: refused typed with
+    // `Error::SetupIncomplete`, and the answer names the way that works.
+    let usdc: Address = USDC_MAINNET.parse().unwrap();
+    let order = IMakinaXModule::BridgeOrder {
+        bridgeId: 3,
+        destinationChainId: U256::from(BASE_CHAIN_ID),
+        recipient: safe,
+        inputToken: usdc,
+        inputAmount: U256::from(1_000_000u64),
+        minOutputAmount: U256::from(1_000_000u64),
+        extraData: Default::default(),
+    };
+    let data = IMakinaXModule::sendOutBridgeTransferCall { order }.abi_encode();
+    let raw_usdc = CallSpec::Raw {
+        to: MODULE.to_string(),
+        data: format!("0x{}", alloy::primitives::hex::encode(&data)),
+        value: None,
+    };
+    match pipeline::execute_with_policy(
+        &ctx,
+        machine,
+        &raw_usdc,
+        core("verify-setup-usdc-refuse-1"),
+        &stall,
+    )
+    .await
+    {
+        Err(Error::SetupIncomplete { instructions, .. }) => assert!(
+            instructions.contains("bridge_id 3"),
+            "instructions: {instructions}"
+        ),
+        other => panic!("expected SetupIncomplete for a raw USDC send, got {other:?}"),
+    }
+
+    // (d) A swap into a token without a price route, also with a bogus/absent sim receipt: refuses
+    // typed with `Error::SetupIncomplete`, not a receipt error.
+    let unpriced = Address::repeat_byte(0x11);
+    let swap = CallSpec::Swap {
+        quote_id: None,
+        order: Some(SwapOrderArgs {
+            swapper_id: 1,
+            input_token: WETH_MAINNET.into(),
+            output_token: format!("{unpriced:?}"),
+            input_amount: "1000000000000000".into(),
+            min_output_amount: "1".into(),
+            data: "0x".into(),
+        }),
+    };
+    let names_the_route = |text: &str| {
+        let text = text.to_lowercase();
+        text.contains("setfeedroute") && text.contains(&format!("{unpriced:?}"))
+    };
+    let res = pipeline::execute_with_policy(
+        &ctx,
+        machine,
+        &swap,
+        core("verify-setup-swap-refuse-1"),
+        &stall,
+    )
+    .await;
+    match res {
+        Err(Error::SetupIncomplete {
+            summary,
+            instructions,
+            ..
+        }) => {
+            assert!(
+                names_the_route(&instructions),
+                "instructions: {instructions}"
+            );
+            assert!(summary.contains("no price feed route"), "{summary}");
             println!("execute_with_policy refused typed: {instructions}");
         }
         other => panic!(
@@ -466,30 +606,43 @@ async fn preflight_refuses_bridge_and_sends_nothing() {
         "block number must be unchanged — no tx mined"
     );
 
-    // (c) `simulate_with_policy` never hard-blocks on setup gaps (simulation is diagnostic), but its
-    // policy block carries `setup_gaps` alongside the decoded revert even though the sim fails on-chain.
+    // (e) `simulate_with_policy` refuses the Across send too.
+    for across in [&call, &typed_across] {
+        let e = pipeline::simulate_with_policy(
+            &ctx,
+            machine,
+            across,
+            None,
+            operator,
+            ExecTarget::Dev,
+            &stall,
+        )
+        .await
+        .expect_err("a new Across send is refused");
+        assert!(across_off(&e), "{e:?}");
+    }
+
+    // (f) It never hard-blocks on setup gaps (simulation is diagnostic): the raw USDC send's policy
+    // block carries `setup_gaps` alongside the decoded revert even though the sim fails on-chain.
     let sim = pipeline::simulate_with_policy(
         &ctx,
         machine,
-        &call,
+        &raw_usdc,
         None,
         operator,
-        orbit_mcp::writes::ExecTarget::Dev,
-        &orbit_mcp::writes::timings::StallMarker::new(),
+        ExecTarget::Dev,
+        &stall,
     )
     .await
     .expect("simulate_with_policy runs even though the call is doomed");
-    // The revert is `unauthorized_caller` (the anvil default signer is not a registered operator);
-    // the assertion is shape-only and does not depend on the specific decoded error.
     assert!(
         !sim.success,
-        "the bridge sim must revert — that's the gap under test"
+        "the bridge sim must revert: that's the gap under test"
     );
     let policy = sim
         .policy
         .as_ref()
         .expect("policy block present even on sim failure");
-    let policy_str = serde_json::to_string(policy).unwrap();
     let gaps = policy
         .get("setup_gaps")
         .expect("setup_gaps present in the sim-failed policy block");
@@ -501,7 +654,7 @@ async fn preflight_refuses_bridge_and_sends_nothing() {
         gap_instructions
             .iter()
             .any(|v| v.as_str().is_some_and(|s| s.contains("addRecipient"))),
-        "setup_gaps.instructions must mention addRecipient: {policy_str}"
+        "setup_gaps.instructions must mention addRecipient: {policy}"
     );
 
     println!("preflight_refuses_bridge_and_sends_nothing complete");
