@@ -14,6 +14,9 @@ use alloy::primitives::B256;
 use alloy::sol_types::SolValue;
 use serde_json::{Value, json};
 
+#[path = "spot_order_record_tests.rs"]
+mod spot_order_record_tests;
+
 const MACHINE: &str = "hl_safe";
 const WINDOW_MS: u64 = 60_000;
 const GOLD: u32 = 110_003;
@@ -153,10 +156,11 @@ async fn check(
     let sends = module_sends(&rows);
     let block_ms = |b: u64| async move { Some(b * 1000) };
     let coin_of = |a: u32| async move {
-        Ok::<String, &'static str>(if a == GOLD {
-            "xyz:GOLD".into()
-        } else {
-            "BTC".into()
+        // As `hl_monitor::asset_coin`: a spot pair is named from its number.
+        Ok::<String, &'static str>(match crate::hl_monitor::spot_coin(a) {
+            Some(pair) => pair,
+            None if a == GOLD => "xyz:GOLD".into(),
+            None => "BTC".into(),
         })
     };
     let (claims, unresolved) = resolve_sends(&sends, w, &block_ms, coin_of).await;

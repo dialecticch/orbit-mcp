@@ -54,7 +54,8 @@ fn buy() -> CoreLimitOrder {
         sz: 50_000_000,
         reduceOnly: false,
         tif: 3,
-        cloid: 0,
+        // The one id the reviewed instruction gives every purchase of this pair (its slot is fixed).
+        cloid: 0x0000_0000_0000_0043_4c4f_4944_0002_77b0,
     }
 }
 
@@ -343,4 +344,65 @@ fn a_spot_buy_is_judged_by_the_stricter_of_two_prices() {
     let (value, position, _) = count((2_400_000_000, 2_600_000_000));
     assert_eq!(value, U256::from(46_400_000u64), "44 + 0.1 x 24");
     assert_eq!(position, U256::from(15_600_000u64), "0.6 x 26");
+}
+
+/// The record knows a spot order; the check before a send still takes perps only.
+#[test]
+fn a_spot_order_is_read_for_the_record_and_still_refused_as_a_perp_order() {
+    let mut sale = buy();
+    sale.isBuy = false;
+    for o in [buy(), sale] {
+        assert!(order(&wire(&o)).is_err(), "not a perp order");
+        let read = order_for_record(&wire(&o)).expect("recorded");
+        assert_eq!(read.abi_encode(), o.abi_encode());
+    }
+    // A perp order is recorded exactly as the check reads it.
+    let mut perp = buy();
+    perp.asset = 3;
+    assert_eq!(
+        order_for_record(&wire(&perp)).unwrap().abi_encode(),
+        order(&wire(&perp)).unwrap().abi_encode()
+    );
+}
+
+/// Anything that isn't exactly the order the instructions send gets no order in the record.
+#[test]
+fn a_payload_that_is_not_a_whole_spot_order_is_not_recorded() {
+    let with = |change: fn(&mut CoreLimitOrder)| {
+        let mut o = buy();
+        change(&mut o);
+        order_for_record(&wire(&o))
+    };
+    assert!(with(|o| o.cloid = 0).is_none(), "no client id");
+    assert!(with(|o| o.sz = 0).is_none(), "no size");
+    assert!(with(|o| o.limitPx = 0).is_none(), "no price");
+    assert!(with(|o| o.reduceOnly = true).is_none(), "reduce-only");
+    assert!(with(|o| o.tif = 2).is_none(), "a resting order");
+    assert!(
+        with(|o| o.asset = 100_000).is_none(),
+        "neither perp nor spot"
+    );
+    let whole = wire(&buy());
+    assert!(order_for_record(&whole[..whole.len() - 1]).is_none());
+    let mut longer = whole.clone();
+    longer.push(0);
+    assert!(order_for_record(&longer).is_none());
+    let mut other_action = whole;
+    other_action[3] = 2;
+    assert!(order_for_record(&other_action).is_none());
+}
+
+/// Every purchase has the same client id, so an answer found by it can be about another one: a
+/// spot order keeps the answer it had while its record held no order.
+#[test]
+fn a_spot_order_is_not_judged_by_its_client_id() {
+    let id = format!("{:#034x}", buy().cloid);
+    let sent = json!({"order": {"cloid": id, "asset": 10107, "sz_wire": "50000000"}});
+    let later = json!({"status": "order", "order": {"status": "filled",
+        "order": {"oid": 7, "cloid": id, "origSz": "0.5", "sz": "0.0"}}});
+    let fills = json!([{"oid": 7, "sz": "0.5", "px": "24.0", "tid": 1}]);
+    assert_eq!(
+        order_outcome(&sent, Some(&later), Some(&fills)),
+        order_outcome(&json!({}), None, None)
+    );
 }
