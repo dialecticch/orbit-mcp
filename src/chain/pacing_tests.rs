@@ -695,7 +695,7 @@ async fn a_read_against_a_closed_port_is_asked_once_more_then_refused() {
             .await
             .is_err()
     );
-    assert!(started.elapsed() >= TRANSIENT_RETRY_DELAY);
+    assert!(started.elapsed() >= delay(TRANSIENT_RETRY_DELAY));
 }
 
 // --- failover lists behave as before ---
