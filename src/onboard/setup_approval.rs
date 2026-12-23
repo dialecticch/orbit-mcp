@@ -1003,17 +1003,16 @@ pub fn predicted_owners(
 
 /// An existing, confirmed Safe's wallets and threshold, read on chain: its owners as pinned (the
 /// chain agreed with the record), and the threshold from Orbit's reference connections, which must
-/// report the same wallets. Unreadable refuses; recorded answers are never used.
+/// report the same wallets and the recorded threshold. Unreadable refuses; recorded answers are never used.
 #[cfg(feature = "write")]
 pub async fn source_owners(
     ctx: &crate::pipeline::PipelineCtx,
     name: &str,
 ) -> Result<(Vec<Address>, u64), Refused> {
     let cfg = ctx.settings.machines.get(name).ok_or(NETWORK_UNREADABLE)?;
-    let mut pinned =
-        crate::owner::owner_pin_gate::pinned_owners(ctx, name, crate::owner::owner_read_bound())
-            .await
-            .map_err(|_| NETWORK_UNREADABLE)?;
+    let (mut pinned, recorded_threshold) = crate::owner::owner_pin_gate::recorded_set(ctx, name)
+        .await
+        .map_err(|_| NETWORK_UNREADABLE)?;
     let (mut live, threshold) = tokio::time::timeout(
         crate::owner::owner_read_bound(),
         super::reference_rpc::agreed_owner_set(&cfg.chain, cfg.safe, 1),
@@ -1023,7 +1022,7 @@ pub async fn source_owners(
     .map_err(|_| NETWORK_UNREADABLE)?;
     pinned.sort();
     live.sort();
-    if pinned != live {
+    if pinned != live || recorded_threshold != threshold {
         return Err(NETWORK_UNREADABLE);
     }
     Ok((pinned, threshold))

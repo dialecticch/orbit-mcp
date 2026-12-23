@@ -153,19 +153,74 @@ where
     read_twice(read, Option::is_none).await.flatten()
 }
 
-/// The settled height to compare at: the endpoint's finalized block, or its
-/// head when it does not serve the finalized tag.
+/// The oldest settled block a reference is compared at. Normal final blocks are seconds old on
+/// HyperEVM and up to about 25 minutes old on Base and Ethereum; a public endpoint can also answer
+/// with a much older one.
+pub(crate) const SETTLED_BLOCK_MAX_AGE_S: u64 = 3_600;
+/// How often a reference is asked for a settled block that is recent enough: another machine behind
+/// the same address may have one.
+const SETTLED_TRIES: usize = 3;
+/// An old answer is only asked again this soon, so a slow endpoint doesn't use up the time its
+/// callers have for the others.
+const SETTLED_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn is_recent(timestamp: u64, now: u64) -> bool {
+    now.saturating_sub(timestamp) <= SETTLED_BLOCK_MAX_AGE_S
+}
+
+/// The endpoint's finalized block, or its newest one when it does not serve the finalized tag:
+/// number and timestamp.
+async fn settled_block(p: &RootProvider) -> Option<(u64, u64)> {
+    use alloy::eips::BlockNumberOrTag::{Finalized, Latest};
+    let block = match p.get_block_by_number(Finalized).await {
+        Ok(Some(b)) => b,
+        _ => p.get_block_by_number(Latest).await.ok().flatten()?,
+    };
+    Some((block.header.number, block.header.timestamp))
+}
+
+/// The settled height to compare at. `None` when the endpoint doesn't answer (asked twice, as every
+/// reference read) or only with a block older than [`SETTLED_BLOCK_MAX_AGE_S`].
 async fn settled_height(p: &RootProvider) -> Option<u64> {
-    bounded(|| async {
-        match p
-            .get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized)
-            .await
-        {
-            Ok(Some(b)) => Some(b.header.number),
-            _ => p.get_block_number().await.ok(),
+    let read = async {
+        let started = std::time::Instant::now();
+        let mut unanswered = 0;
+        for again in 0..SETTLED_TRIES {
+            if again > 0 {
+                tokio::time::sleep(READ_RETRY_PAUSE).await;
+            }
+            match settled_block(p).await {
+                Some((number, timestamp)) => {
+                    let now = u64::try_from(chrono::Utc::now().timestamp()).ok()?;
+                    if is_recent(timestamp, now) {
+                        return Some(number);
+                    }
+                    if started.elapsed() >= SETTLED_RETRY_WINDOW {
+                        return None;
+                    }
+                }
+                None if unanswered == 1 => return None,
+                None => unanswered += 1,
+            }
         }
-    })
-    .await
+        None
+    };
+    let limit = std::time::Duration::from_secs(REFERENCE_READ_TIMEOUT_S);
+    tokio::time::timeout(limit, read).await.ok().flatten()
+}
+
+/// Every reference in `urls` that answers with a recent settled block, and that height, in the
+/// order of `urls`. Asked side by side: one slow endpoint costs its own time only.
+async fn settled_references(urls: Vec<String>) -> Vec<(RootProvider, u64)> {
+    let asked = urls
+        .iter()
+        .filter_map(|url| connect(url))
+        .map(|p| async move {
+            let h = settled_height(&p).await?;
+            Some((p, h))
+        });
+    let answers = futures::future::join_all(asked).await;
+    answers.into_iter().flatten().collect()
 }
 
 async fn head(p: &RootProvider) -> Option<u64> {
@@ -243,20 +298,13 @@ async fn first_reference(chain: &str) -> Option<(RootProvider, u64)> {
 
 /// The wallets and approvals for `safe` that at least `min_agree` reference
 /// endpoints report at one common settled height. Any reference that answers
-/// differently refuses; too few answers refuses.
+/// differently refuses; too few answers refuses. One whose settled block is old is no answer.
 pub async fn agreed_owner_set(
     chain: &str,
     safe: Address,
     min_agree: usize,
 ) -> Result<(Vec<Address>, u64), String> {
-    let mut refs = Vec::new();
-    for url in endpoints(chain) {
-        if let Some(p) = connect(&url)
-            && let Some(h) = settled_height(&p).await
-        {
-            refs.push((p, h));
-        }
-    }
+    let refs = settled_references(endpoints(chain)).await;
     let Some(h) = refs.iter().map(|(_, h)| *h).min() else {
         return Err(NO_REFERENCE.into());
     };
@@ -291,14 +339,7 @@ pub async fn agreed_owner_set_quick(
     deadline: std::time::Duration,
 ) -> Result<(Vec<Address>, u64), String> {
     let read = async {
-        let mut refs = Vec::new();
-        for url in rotation(chain) {
-            if let Some(p) = connect(&url)
-                && let Some(h) = settled_height(&p).await
-            {
-                refs.push((p, h));
-            }
-        }
+        let refs = settled_references(rotation(chain)).await;
         let Some(h) = refs.iter().map(|(_, h)| *h).min() else {
             return Err(NO_REFERENCE.to_string());
         };

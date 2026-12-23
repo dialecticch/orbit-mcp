@@ -19,6 +19,13 @@ pub struct StubState {
     pub hash: B256,
     /// The timestamp served for every height.
     pub timestamp: u64,
+    /// The final block and its age in seconds; `None`: the newest one, just made.
+    pub final_block: Option<(u64, u64)>,
+    pub final_requests: usize,
+    /// Final blocks (number, age in seconds) answered first, one per request.
+    pub final_first: Vec<(u64, u64)>,
+    /// The `finalized` tag isn't served, and the newest block is this many seconds old.
+    pub no_final_tag: Option<u64>,
     pub owners: BTreeMap<Address, (Vec<Address>, u64)>,
     /// Exact answers: (to, calldata) → return bytes.
     pub calls: BTreeMap<(Address, Vec<u8>), Vec<u8>>,
@@ -390,6 +397,25 @@ pub async fn serve(stub: Stub) -> String {
                     ))),
                     "eth_getBlockByNumber" => {
                         let tag = req["params"][0].as_str().unwrap_or_default();
+                        let ago = |s: u64| {
+                            (chrono::Utc::now().timestamp().unsigned_abs()).saturating_sub(s)
+                        };
+                        match (tag, st.no_final_tag) {
+                            ("finalized", Some(_)) => return fail(),
+                            ("finalized", None) => {
+                                st.final_requests += 1;
+                                let (n, age) = if st.final_first.is_empty() {
+                                    st.final_block.unwrap_or((st.head, 0))
+                                } else {
+                                    st.final_first.remove(0)
+                                };
+                                return ok(block(n, st.hash, ago(age)));
+                            }
+                            ("latest", Some(age)) => {
+                                return ok(block(st.head, st.hash, ago(age)));
+                            }
+                            _ => {}
+                        }
                         let n = match tag {
                             "latest" | "finalized" | "safe" => st.head,
                             hex => u64::from_str_radix(hex.trim_start_matches("0x"), 16)

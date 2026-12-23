@@ -192,13 +192,21 @@ pub(crate) async fn recorded_set_for(
         .find(|(_, c)| c.safe == cfg.safe && c.chain == cfg.chain)
         .map(|(n, _)| n.clone())
         .ok_or(PinRefusal::NotRunHere)?;
+    recorded_set(ctx, &name).await
+}
+
+/// [`recorded_set_for`] by the Safe's name.
+pub(crate) async fn recorded_set(
+    ctx: &PipelineCtx,
+    name: &str,
+) -> Result<(Vec<Address>, u64), PinRefusal> {
     let owners = pinned_owners(
         ctx,
-        &name,
+        name,
         std::time::Duration::from_secs(super::OWNER_READ_TIMEOUT_S),
     )
     .await?;
-    let at = locate(ctx, &name).ok_or(PinRefusal::NotRunHere)?;
+    let at = locate(ctx, name).ok_or(PinRefusal::NotRunHere)?;
     let threshold = owner_pin::trusted(&ctx.settings.state_dir(), &at.qs_key, at.chain_id, at.safe)
         .ok()
         .flatten()

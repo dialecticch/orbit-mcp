@@ -1270,3 +1270,66 @@ mod read_retry {
         );
     }
 }
+
+const DAYS_OLD: u64 = 147_600;
+
+fn final_at(final_block: (u64, u64)) -> Stub {
+    let s = endpoint(0x11, vec![OWNER]);
+    s.lock().unwrap().final_block = Some(final_block);
+    s
+}
+
+/// Asked up to three times: the first recent block counts, three old ones are no answer. An hour is
+/// the limit.
+#[tokio::test]
+async fn an_old_settled_block_is_asked_again_twice() {
+    let old = (50, DAYS_OLD);
+    for (first, last, height, requests) in [
+        (vec![old, old], (95, 1_500), Some(95), 3),
+        (vec![old, old, old], (95, 1_500), None, 3),
+        (vec![], (95, 59 * 60), Some(95), 1),
+        (vec![], (95, 61 * 60), None, 3),
+    ] {
+        let s = final_at(last);
+        s.lock().unwrap().final_first = first;
+        let p = connect(&rpc::serve(s.clone()).await).unwrap();
+        assert_eq!(settled_height(&p).await, height);
+        assert_eq!(s.lock().unwrap().final_requests, requests);
+    }
+}
+
+/// A slow reference with an old answer isn't asked again for longer than the callers' limits allow:
+/// the other one still answers within the shortest of them.
+#[tokio::test]
+async fn a_slow_old_reference_leaves_time_for_the_recent_one() {
+    let slow = final_at((50, DAYS_OLD));
+    slow.lock().unwrap().delay_ms = 3_100;
+    references(&[slow.clone(), final_at((95, 900))]).await;
+    let started = std::time::Instant::now();
+    let limit = super::super::copied_owners::READ_DEADLINE;
+    assert_eq!(
+        agreed_owner_set_quick("base", SAFE, 1, limit).await,
+        Ok((vec![OWNER], 1))
+    );
+    assert!(started.elapsed() < limit / 2, "{:?}", started.elapsed());
+    assert_eq!(slow.lock().unwrap().final_requests, 1, "not asked again");
+}
+
+/// Without the `finalized` tag, a recent newest block is used as before.
+#[tokio::test]
+async fn a_reference_without_the_final_tag_is_read_at_its_newest_block() {
+    for (age, answers) in [(2, true), (DAYS_OLD, false)] {
+        let s = endpoint(0x11, vec![OWNER]);
+        s.lock().unwrap().no_final_tag = Some(age);
+        references(&[s]).await;
+        let read = agreed_owner_set("base", SAFE, 1).await;
+        assert_eq!(read.is_ok(), answers);
+    }
+}
+
+#[test]
+fn a_settled_block_is_recent_for_an_hour() {
+    let now = 1_800_000_000;
+    assert!(is_recent(now, now) && is_recent(now + 5, now));
+    assert!(is_recent(now - 3_600, now) && !is_recent(now - 3_601, now));
+}
