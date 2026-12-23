@@ -695,8 +695,9 @@ function useProtectionAuto({plan,key,protectionStatus,byPressOnly,held,pending,b
  },[planPays,planPhase,pending,busy,loading]); // eslint-disable-line react-hooks/exhaustive-deps
  const checkPlanAgain=()=>{clearTimeout(planTimer.current);planAttempts.current=0;setPlanPhase('idle');recheck();};
  // While protection isn't on, the step reads the plan again by itself, so gas that arrives (nothing_to_send)
- // turns protection on above with no reload and no click.
- const notOn=protectionStatus==='needs_funding'||protectionStatus==='needs_watchdog'||protectionStatus==='watchdog_unverified'||protectionStatus==='watchdog_stuck';
+ // turns protection on above with no reload and no click. A status Orbit couldn't read (`unknown`) is asked for again as
+ // well: the step would otherwise keep that one answer and wait on it.
+ const notOn=protectionStatus==='needs_funding'||protectionStatus==='needs_watchdog'||protectionStatus==='watchdog_unverified'||protectionStatus==='watchdog_stuck'||protectionStatus==='unknown';
  useEffect(()=>{if(!plan||!notOn||busy)return;const t=setInterval(recheckByItself,WAITING_GAS_RECHECK_MS);return()=>clearInterval(t);},[!!plan,notOn,busy]); // eslint-disable-line react-hooks/exhaustive-deps
  const holding=!planPays&&sentHold.current>0&&!!plan&&plan.already_approved_by!=='setup_permission'&&plan.already_approved_by!=='nothing_to_send';
  useEffect(()=>{
