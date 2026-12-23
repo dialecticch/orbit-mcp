@@ -9,7 +9,8 @@ vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
 vi.mock('./setupReads',()=>({readSafeFunding:async()=>({}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
 vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
 vi.mock('./RecoveryBackup',()=>({RecoveryBackup:()=>null}));
-const {SetupFunding,GuardianPlanView,PENDING_PATIENCE_MS,PENDING_TRANSFER_LINE,SEE_TRANSFER,RESEND_HINT}=await import('./SetupFunding');
+const {SetupFunding,GuardianPlanView,PENDING_PATIENCE_MS}=await import('./SetupFunding');
+const {PENDING_TRANSFER_LINE,SEE_TRANSFER,RESEND_HINT}=await import('./openTransfer');
 // The transfer that pays the protection wallet's fees can sit unconfirmed (priced out). The page says it is on its way,
 // links it, and its Check again asks Orbit to send it again at today's fee (same plan revision); it never spins
 // "Turn on protection: Running…" for good, and a reload doesn't restart the wait.

@@ -9,7 +9,8 @@ vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
 vi.mock('./setupReads',()=>({readSafeFunding:async()=>({}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>false,protectionReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
 vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
 vi.mock('./RecoveryBackup',()=>({RecoveryBackup:()=>null,backupHoldsSetup:()=>false,backupAskedAfterSetup:()=>false}));
-const {SetupFunding,SetupProtection,GuardianPlanView,PENDING_PATIENCE_MS,PENDING_TRANSFER_LINE,RESEND_HINT,SEE_TRANSFER,NOT_ON_YET_TITLE,NOT_SENT_LINE,NOT_SENT_HINT,UNCONFIRMED_LINE,UNCONFIRMED_HINT}=await import('./SetupFunding');
+const {SetupFunding,SetupProtection,GuardianPlanView,PENDING_PATIENCE_MS}=await import('./SetupFunding');
+const {PENDING_TRANSFER_LINE,RESEND_HINT,SEE_TRANSFER,NOT_ON_YET_TITLE,NOT_SENT_LINE,NOT_SENT_HINT,UNCONFIRMED_LINE,UNCONFIRMED_HINT}=await import('./openTransfer');
 
 // The network can refuse the payment for the protection wallet's fees. Orbit then keeps it open: the plan reads pending with
 // its hash, and never `available`. Check again has to reach Orbit all the same, once per press and only for that payment,

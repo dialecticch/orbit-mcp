@@ -20,6 +20,7 @@ import {RecoveryBackup,backupHoldsSetup,backupAskedAfterSetup} from './RecoveryB
 import {FinishingList} from './Working';
 import {ProtectionRestartCard,holdAutoStart,useRestartCard} from './ProtectionRestartCard';
 import {txExplorerUrl} from './timeline';
+import {openTransfer,transferWords,SEE_TRANSFER} from './openTransfer';
 
 import {QuietChecking} from './QuietChecking';
 import {useSetupDone} from './Stepper';
@@ -171,20 +172,6 @@ export function refusalOf(e:unknown,chain:string):ProtectionRefusal|null{
  const data=(e as {data?:{code?:string;retry?:boolean}}|null)?.data;
  return {line,waiting:data?.code==='protection_waiting_for_gas'||data?.retry===true,...(data?.code==='protection_plan_changed'?{changed:true}:{})};
 }
-/** A transfer Orbit made for the protection wallet's fees that isn't settled yet. */
-const openTransfer=(plan:GuardianFundingPlan|null)=>plan?.lastEnable==='pending'&&!!plan.transactionHash;
-/** The network has the transfer that pays the protection wallet's fees; not yet confirmed (owner-approved wording). */
-export const PENDING_TRANSFER_LINE='The network fees for your protection wallet are on their way. This usually takes a minute or two.';
-/** While Orbit can't say that the transfer is on its way, the title says how things stand. */
-export const NOT_ON_YET_TITLE='Protection isn’t on yet.';
-/** The network doesn't know the transfer: nothing is on its way, and Check again sends the same one. */
-export const NOT_SENT_LINE='The payment for your protection wallet’s network fees didn’t reach the network.';
-export const NOT_SENT_HINT='Check again sends the same payment again. It can only go through once, so you never pay twice.';
-/** Orbit can't tell whether the network has it: never "on its way". */
-export const UNCONFIRMED_LINE='The payment for your protection wallet’s network fees isn’t confirmed yet.';
-export const UNCONFIRMED_HINT='Check again looks once more. If the payment never arrived, Orbit sends it again. It can only go through once, so you never pay twice.';
-export const SEE_TRANSFER='See the transfer';
-export const RESEND_HINT='If it’s stuck, Check again sends it again with a higher network fee. Only one of the two can go through, so nothing is paid twice.';
 /** How long a sent transfer may stay unconfirmed under "Finishing your setup." before the page shows it, with Check again. */
 export const PENDING_PATIENCE_MS=2*60*1000;
 const pendingSeenKey=(hash:string)=>`orbit:protection-pending-seen:${hash}`;
@@ -243,10 +230,8 @@ export function GuardianPlanView({plan,busy,sending,pending,onEnable,onCheck,onR
  if(said?.waiting&&!said.changed)return <section className="wz-stop wz-working" data-stop="watchdog-plan" data-enable="waiting"><h2 className="wz-h">Turning on protection.</h2><p className="wz-lede" role="status">{said.line}</p><p className="wz-small wz-muted">This page checks again by itself. <button type="button" className="wz-text-link" disabled={busy} onClick={onCheck}>Check now</button></p></section>;
  if(said&&!said.changed)return <section className="wz-stop" data-stop="watchdog-plan" data-enable="refused"><h2 className="wz-h">Protection isn’t on yet.</h2><p className="wz-lede" role="status">{said.line}</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
  const sentHash=plan?.lastEnable==='pending'&&plan.transactionHash?plan.transactionHash:null;
- if(pending&&sentHash){const state=plan?.transfer_state==='not_on_network'||plan?.transfer_state==='on_network'?plan.transfer_state:'unconfirmed',notSent=state==='not_on_network';
-  const url=plan&&!notSent?txExplorerUrl(plan.scope.chain,sentHash):null;
-  const [line,hint]=notSent?[NOT_SENT_LINE,NOT_SENT_HINT]:state==='on_network'?[PENDING_TRANSFER_LINE,RESEND_HINT]:[UNCONFIRMED_LINE,UNCONFIRMED_HINT];
-  return <section className="wz-stop" data-stop="watchdog-plan" data-enable={notSent?'not-sent':state==='on_network'?'on-its-way':'unconfirmed'}><h2 className="wz-h">{state==='on_network'?'Turning on protection.':NOT_ON_YET_TITLE}</h2><p className="wz-lede" role="status">{line}</p>{url&&<p className="wz-small"><a className="wz-text-link" href={url} target="_blank" rel="noopener noreferrer">{SEE_TRANSFER}</a></p>}<button className="wz-primary" disabled={busy} onClick={onResend??onCheck}>{sending?'Checking…':'Check again'}</button>{onResend&&<p className="wz-small wz-muted">{hint}</p>}</section>;}
+ if(pending&&sentHash){const open=transferWords(plan),url=plan&&open.link?txExplorerUrl(plan.scope.chain,sentHash):null;
+  return <section className="wz-stop" data-stop="watchdog-plan" data-enable={open.state}><h2 className="wz-h">{open.title}</h2><p className="wz-lede" role="status">{open.line}</p>{url&&<p className="wz-small"><a className="wz-text-link" href={url} target="_blank" rel="noopener noreferrer">{SEE_TRANSFER}</a></p>}<button className="wz-primary" disabled={busy} onClick={onResend??onCheck}>{sending?'Checking…':'Check again'}</button>{onResend&&<p className="wz-small wz-muted">{open.hint}</p>}</section>;}
  if(pending)return <section className="wz-stop" data-stop="watchdog-plan" data-enable="pending"><h2 className="wz-h">Turning on protection.</h2><p className="wz-lede" role="status">Your last request to turn on protection is still being confirmed. This usually takes under a minute.</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;
  // While the approved spending plan pays the guardian, Enable is never offered (Orbit refuses it).
  if(plan?.already_approved_by==='spending_plan')return <section className="wz-stop" data-stop="watchdog-plan" data-plan="spending_plan"><h2 className="wz-h">Turn on protection.</h2><p className="wz-lede" role="status">Your spending plan pays your protection wallet’s network fees. Protection turns on once they have arrived.</p><button className="wz-primary" disabled={busy} onClick={onCheck}>Check again</button></section>;

@@ -2,11 +2,13 @@
 // and the protection plan. Settings › Protection shows those words, the plan's amount and fee (Orbit's plain figures,
 // never a page guess) and one "Approve and turn on protection". The click is the consent: it sends exactly the plan's
 // revision (enable_guardian_protection), then starts the watchdog again (prepare_watchdog). Nothing is sent before it,
-// and never over a request still being confirmed.
+// and never over a request still being confirmed. A payment that is still open can only be sent again, on Check again.
 import {useEffect,useRef,useState} from 'react';
 import {consoleCall,type WatchdogIdentity} from '../api';
+import {openTransfer,transferWords,SEE_TRANSFER} from '../wizard/openTransfer';
+import {txExplorerUrl} from '../wizard/timeline';
 
-export interface TopUpPlan {revision:string;available:boolean;route?:string;lastEnable?:string;expires_at?:number;plain?:{amount?:string|null;estimatedFee?:string|null;/** The most this approval can send. */ atMost?:string|null}|null}
+export interface TopUpPlan {revision:string;available:boolean;route?:string;lastEnable?:string;scope?:{chain:string};/** The open payment and what the network knows about it (see openTransfer.ts). */ transactionHash?:string;transfer_state?:string;expires_at?:number;plain?:{amount?:string|null;estimatedFee?:string|null;/** The most this approval can send. */ atMost?:string|null}|null}
 const refusalWords=(e:unknown):string=>{
  const x=e as {status?:number;data?:{owner_words?:unknown};body?:{data?:{owner_words?:unknown}}}|null;
  const w=x?.body?.data?.owner_words??x?.data?.owner_words;
@@ -31,14 +33,29 @@ export function ProtectionTopUp({identity,words,plan,note,onDone,onCheck,onPlanC
   }catch(e){if(onPlanChanged&&planChanged(e))onPlanChanged(refusalWords(e));else setLine(refusalWords(e));}
   finally{sending.current=false;setBusy(false);}
  };
+ // Check again on an open payment: read first, then one request for exactly that payment. When the read finds it settled or
+ // replaced, nothing is sent and the new state shows.
+ const reread=onCheck??onDone;
+ const resend=async()=>{
+  if(!plan||!openTransfer(plan)||sending.current)return;
+  sending.current=true;setBusy(true);setLine(null);
+  try{
+   const fresh=await consoleCall<TopUpPlan>('get_protection_plan',identity);
+   if(openTransfer(fresh)&&fresh.revision===plan.revision)await consoleCall('enable_guardian_protection',{...identity,revision:plan.revision});
+   reread();
+  }catch{setLine('That step did not complete. Nothing was sent twice.');}
+  finally{sending.current=false;setBusy(false);}
+ };
+ const open=openTransfer(plan)?transferWords(plan):null,url=open?.link&&plan?.scope?.chain?txExplorerUrl(plan.scope.chain,plan.transactionHash!):null;
  const amount=plan?.plain?.amount,fee=plan?.plain?.estimatedFee,atMost=plan?.plain?.atMost;
  return <div className="protection-topup" data-protection-topup="">
-  <p role="status">{words}</p>
+  {open?<><p><strong>{open.title}</strong></p><p role="status">{open.line}</p></>:<p role="status">{words}</p>}
   {(amount||fee)&&<dl className="readable-details">{amount&&<div><dt>For your protection wallet</dt><dd>{amount}</dd></div>}{amount&&atMost&&<div><dt>At most with this approval</dt><dd>{atMost}</dd></div>}{fee&&<div><dt>Estimated network fee</dt><dd>{fee}</dd></div>}</dl>}
-  {inFlight?<p className="small muted">Your last request to turn on protection is still being confirmed. This usually takes under a minute.</p>
+  {open?<>{url&&<p className="small"><a className="v-link" href={url} target="_blank" rel="noopener noreferrer">{SEE_TRANSFER}</a></p>}<div className="actions"><button type="button" className="primary" disabled={busy} onClick={()=>void resend()}>{busy?'Checking…':'Check again'}</button></div><p className="small muted">{open.hint}</p></>
+   :inFlight?<p className="small muted">Your last request to turn on protection is still being confirmed. This usually takes under a minute.</p>
    :plan&&<div className="actions"><button type="button" className="primary" disabled={busy||!plan.available} onClick={()=>void approve()}>{busy?'Turning on protection…':plan.route==='already_funded'?'Turn on protection':'Approve and turn on protection'}</button></div>}
   {line&&<p className="small" role="status">{line}</p>}
-  {onCheck&&<p className="small muted"><button type="button" className="v-link" disabled={busy} onClick={()=>{setLine(null);onCheck();}}>Check again</button></p>}
+  {onCheck&&!open&&<p className="small muted"><button type="button" className="v-link" disabled={busy} onClick={()=>{setLine(null);onCheck();}}>Check again</button></p>}
  </div>;
 }
 
