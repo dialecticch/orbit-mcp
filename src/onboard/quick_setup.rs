@@ -2158,6 +2158,9 @@ pub const MODULE_SAFE_KEY: &str = "module_safe";
 
 /// The refusal when a second wallet on a network would need its module planned
 /// while the network's module record is another wallet's (one record per network).
+/// `configure_safe`'s refusal of a new Safe on a network whose setup records belong to another configured Safe.
+pub const NETWORK_ALREADY_HAS_A_WALLET: &str = "Orbit can set up only one wallet per network in this version, and this network already has one set up with Orbit. Nothing was changed.";
+
 pub const MODULE_ONE_WALLET_PER_NETWORK: &str = "Orbit can set up only one wallet per network with Orbit's module provider in this version; this wallet's module isn't set up yet";
 
 /// The Safe a module receipt belongs to: its [`MODULE_SAFE_KEY`], or, for a receipt
