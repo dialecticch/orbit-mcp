@@ -9127,6 +9127,12 @@ default_context = true
         let mut settings = svc.settings();
         settings.machines.get_mut("demo").unwrap().rootfile =
             Some(crate::settings::RootfileSource::Local(rootfile.clone()));
+        // A local package source: with none set, the composition downloads one.
+        settings.compose = Some(crate::settings::ComposeSection {
+            integrations_dir: stage_integrations(dir.path()).display().to_string(),
+            integrations_ref: crate::compose::REVIEWED_INTEGRATIONS_REF.to_string(),
+            integrations_repo: None,
+        });
         let svc = Service::new(settings).await.unwrap();
         assert_eq!(
             crate::setup::cooldowns::chosen_seconds(&state, "mainnet"),
@@ -9180,7 +9186,7 @@ default_context = true
         // fixture, the next step is the stored-caliber check, which comes after
         // the wait check in compose_root.
         let reached = match &removal {
-            Err(e) => e.message.contains("caliber"),
+            Err(e) => e.message.contains("no caliber is stored"),
             Ok(_) => true,
         };
         assert!(reached, "{removal:?}");
