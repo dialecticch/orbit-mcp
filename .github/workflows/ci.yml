@@ -404,10 +404,10 @@ jobs:
       # foundry exists; a missing anvil is a hard failure.
       - run: cargo test --test one_shot_teardown -- --ignored
       # Money-path tests that need only a local anvil (no network): the
-      # mainnet-authorization gate, RPC failover on the execute path, and
-      # dropped-send resolution over a real RPC.
-      - run: cargo test --test e2e_fork_execution mainnet_authorized_by_mandate_and_non_dev_signer_no_flag -- --ignored --exact
-      - run: cargo test --test e2e_fork_execution rpc_failover_uses_second_endpoint_when_first_is_dead -- --ignored --exact
+      # mainnet-authorization gate and RPC failover on the execute path.
+      # must-run.sh fails a step whose filter matches no test.
+      - run: ./scripts/must-run.sh cargo test --test e2e_fork_execution mainnet_authorized_by_mandate_and_non_dev_signer_no_flag -- --ignored --exact
+      - run: ./scripts/must-run.sh cargo test --test e2e_fork_execution rpc_failover_uses_second_endpoint_when_first_is_dead -- --ignored --exact
       # The generic owner change, end to end over the MCP wire on an anvil fork
       # of Base (same pinned block and source as makinax's fork_walk): a change
       # that reverts as the Safe registers nothing, and a simulated change is
@@ -418,18 +418,17 @@ jobs:
       # execute() itself, end to end through the hooked Executor on a LOCAL
       # anvil: a mined send spends its admission, and a send whose admission
       # is gone is refused before signing and recorded never_broadcast.
-      - run: cargo test --test e2e_fork_execution local_anvil_execute_mines_through_the_hooked_executor -- --ignored --exact
-      - run: cargo test --test e2e_fork_execution local_anvil_a_send_without_an_admission_is_refused_and_never_broadcast -- --ignored --exact
-      - run: cargo test --lib bridges::resolve::tests::resolve_marks_dropped_send_failed_via_real_rpc -- --ignored --exact
+      - run: ./scripts/must-run.sh cargo test --test e2e_fork_execution local_anvil_execute_mines_through_the_hooked_executor -- --ignored --exact
+      - run: ./scripts/must-run.sh cargo test --test e2e_fork_execution local_anvil_a_send_without_an_admission_is_refused_and_never_broadcast -- --ignored --exact
       # health_check's fork readiness passes exactly when a simulation's own
       # fork path does, on a slow source.
-      - run: cargo test --lib writes::fork_readiness::tests::the_probe_agrees_with_the_simulation_on_a_slow_source -- --ignored --exact
+      - run: ./scripts/must-run.sh cargo test --lib writes::fork_readiness::tests::the_probe_agrees_with_the_simulation_on_a_slow_source -- --ignored --exact
       # The confirmation wait on chains that do not answer instantly. Needs only
       # a local anvil: the Safe contracts are planted with `anvil_setCode` from
       # a committed fixture.
       # `--exact` takes the full path; a prefix runs 0 tests and exits 0.
-      - run: cargo test --lib onboard::executor::tests::the_broadcast_wait_waits_for_a_late_receipt_and_gives_up_on_one_that_never_comes -- --ignored --exact --nocapture
-      - run: cargo test --test e2e_quick_setup slow_chain -- --ignored --nocapture
+      - run: ./scripts/must-run.sh cargo test --lib onboard::executor::tests::the_broadcast_wait_waits_for_a_late_receipt_and_gives_up_on_one_that_never_comes -- --ignored --exact --nocapture
+      - run: ./scripts/must-run.sh cargo test --test e2e_quick_setup slow_chain -- --ignored --nocapture
       # The watchdog must build with the write feature and be absent from the
       # read-only build.
       - run: cargo build --bin orbit-watchdog

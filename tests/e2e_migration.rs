@@ -8,7 +8,6 @@
 //! Env: ORBIT_E2E_SAFE            the Safe under test (required; the tests skip without it)
 //!      ORBIT_E2E_MODULE          its Base module (required by the Base test)
 //!      ORBIT_E2E_MAINNET_MODULE  its mainnet module (required by the mainnet test)
-//!      ORBIT_E2E_MAINNET_OPERATOR  that module's authorized operator (mainnet test)
 //!      ORBIT_E2E_{BASE,MAINNET}_RPC, ORBIT_E2E_{BASE,MAINNET}_FORK_BLOCK  (optional)
 #![cfg(feature = "write")]
 
@@ -26,6 +25,9 @@ use orbit_mcp::{
 #[path = "support/e2e_accounts.rs"]
 mod e2e_accounts;
 use e2e_accounts::E2eAccount;
+#[path = "support/fork_operator.rs"]
+mod fork_operator;
+use fork_operator::{FORK_OPERATOR, register_fork_operator};
 
 // The accounts come from the environment, so a module rotation needs no change
 // here, and a stale one fails loudly with an error naming chain, block and
@@ -39,8 +41,8 @@ const NEW_MODULE: &str = "0x00000000000000000000000000000000000000AA";
 const BASE_RPC: &str = "https://base-rpc.publicnode.com";
 
 // Fixture: the old mainnet module, fully configured, with live Aave positions
-// (aUSDC + aweETH) and feed routes for the three underlyings only, plus its
-// authorized operator.
+// (aUSDC + aweETH) and feed routes for the three underlyings only. The test
+// registers its own operator on the fork.
 const MAINNET_RPC: &str = "https://ethereum-rpc.publicnode.com";
 static MAINNET_MODULE: E2eAccount = E2eAccount::new("ORBIT_E2E_MAINNET_MODULE");
 
@@ -228,14 +230,6 @@ async fn post_state_never_requires_position_token_feeds_on_live_module() {
     }
     let rpc = env_or("ORBIT_E2E_MAINNET_RPC", MAINNET_RPC);
     let module = MAINNET_MODULE.to_string();
-    // The module's authorized operator is not recorded in the repository.
-    let Ok(operator) = std::env::var("ORBIT_E2E_MAINNET_OPERATOR") else {
-        eprintln!(
-            "SKIPPED: set ORBIT_E2E_MAINNET_OPERATOR to the authorized operator of \
-             ORBIT_E2E_MAINNET_MODULE to run this fork test"
-        );
-        return;
-    };
     let (anvil, block) = spawn_fork(&rpc, "ORBIT_E2E_MAINNET_FORK_BLOCK");
     let url = anvil.endpoint();
     let provider = ProviderBuilder::new()
@@ -251,6 +245,7 @@ async fn post_state_never_requires_position_token_feeds_on_live_module() {
         "fixture rot: module {module} has NO bytecode on chain `mainnet` at block {block} (rpc {rpc}) — \
          point ORBIT_E2E_MAINNET_MODULE/ORBIT_E2E_MAINNET_FORK_BLOCK at a maintained module"
     );
+    register_fork_operator(&provider, module_addr).await;
 
     let toml = format!(
         r#"
@@ -289,7 +284,7 @@ rootfile = "local:{root}/tests/fixtures/mainnet-aave-20260708.toml"
         &[],
         orbit_mcp::setup::ADVISORY_REQUIREMENTS,
         module_addr,
-        Some(operator.parse().unwrap()),
+        Some(FORK_OPERATOR),
         None,
     )
     .await

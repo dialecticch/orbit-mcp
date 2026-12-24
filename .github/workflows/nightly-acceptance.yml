@@ -434,6 +434,11 @@ jobs:
               [ "$(cat "$RUNNER_TEMP/nightly-class/$name.class" 2>/dev/null)" = network ] \
                 || echo test > "$RUNNER_TEMP/nightly-class/$name.class"
               echo "::error::$bin $path did not pass"
+            # A test that skips itself returns early and still reports "1 passed".
+            elif grep -Eq '(^|[^A-Za-z_])SKIP(PED)?([^A-Za-z_]|$)' "$RUNNER_TEMP/nightly-class/$name.log"; then
+              failed+=("$bin $path (skipped itself)")
+              echo test > "$RUNNER_TEMP/nightly-class/$name.class"
+              echo "::error::$bin $path skipped itself: NOT RUN"
             fi
           }
           case "$GROUP" in

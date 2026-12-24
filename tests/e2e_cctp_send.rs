@@ -55,9 +55,9 @@ sol! {
 /// hardcoded (`getModulesPaginated`), because the Safe only accepts calls from
 /// an enabled module (`GS104` otherwise).
 const SAFE: &str = "0xe599729C2EF323B5758211ee4908CF384Eb18E44";
-/// The Base module's operator is not recorded in the repository: the fork test
-/// reads it from this variable and skips, saying so, when it is unset.
-const OPERATOR_ENV: &str = "ORBIT_E2E_BASE_OPERATOR";
+/// The operator that sends. No key exists for it: the test registers it on the
+/// fork through the module's own `addOperator`, so no real operator is needed.
+const FORK_OPERATOR: &str = "0x1111111111111111111111111111111111111111";
 const USDC_BASE: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
 const BASE_CHAIN_ID: u64 = 8453;
 const MAINNET_CHAIN_ID: u64 = 1;
@@ -83,16 +83,6 @@ async fn rpc_send(
 #[tokio::test]
 #[ignore = "requires anvil and a Base RPC"]
 async fn cctp_send_emits_a_one_to_one_permissionless_burn() {
-    let Some(operator_hex) = std::env::var(OPERATOR_ENV)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    else {
-        eprintln!(
-            "SKIPPED: set {OPERATOR_ENV} to the operator of the Base module on the Safe \
-             {SAFE} to run this fork test"
-        );
-        return;
-    };
     let fork_rpc = std::env::var("ORBIT_E2E_RPC_BASE")
         .unwrap_or_else(|_| "https://mainnet.base.org".to_string());
     let anvil = Anvil::new()
@@ -104,7 +94,7 @@ async fn cctp_send_emits_a_one_to_one_permissionless_burn() {
         .erased();
 
     let safe: Address = SAFE.parse().unwrap();
-    let operator: Address = operator_hex.parse().unwrap();
+    let operator: Address = FORK_OPERATOR.parse().unwrap();
     let modules = orbit_mcp::chain::module::ISafe::new(safe, &p)
         .getModulesPaginated(
             "0x0000000000000000000000000000000000000001"
