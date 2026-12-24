@@ -10,6 +10,7 @@
 //! Reliability invariant (never cry wolf): a failed READ is `unverified`,
 //! never `missing` — an RPC flake must not report "not configured".
 
+mod absent_module;
 pub mod cache;
 pub mod conformance;
 // Reads the signed mandate (write build only, like `policy`).
