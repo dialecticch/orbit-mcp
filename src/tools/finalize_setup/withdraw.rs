@@ -146,13 +146,31 @@ impl Service {
         live_root: Option<B256>,
     ) -> Option<B256> {
         let live = live_root.filter(|r| *r != B256::ZERO)?;
+        self.withdrawal_left(machine, live).then_some(live)
+    }
+
+    /// The same for a withdrawn first update: the Safe finished its setup without permissions, and
+    /// still has none. Its own answer, so that a zero root never passes for permissions in force.
+    pub(crate) fn no_permissions_kept_by_withdrawal(
+        &self,
+        machine: &str,
+        live_root: Option<B256>,
+    ) -> bool {
+        live_root == Some(B256::ZERO) && self.withdrawal_left(machine, B256::ZERO)
+    }
+
+    /// Whether the bound update was withdrawn and would have replaced exactly `live`.
+    fn withdrawal_left(&self, machine: &str, live: B256) -> bool {
         let state = self.settings().state_dir();
-        let cfg = self.machine_cfg(machine).ok()?;
-        let (binding, digest) = waiting_update(&state, machine, &cfg).ok()??;
-        (is_withdrawn(&state, machine, digest)
+        let Ok(cfg) = self.machine_cfg(machine) else {
+            return false;
+        };
+        let Ok(Some((binding, digest))) = waiting_update(&state, machine, &cfg) else {
+            return false;
+        };
+        is_withdrawn(&state, machine, digest)
             && binding.root != live
-            && binding.previous?.root == live)
-            .then_some(live)
+            && binding.previous.is_some_and(|p| p.root == live)
     }
 
     /// Read the chain, then withdraw the waiting permission update. `Ok(None)`, with no chain

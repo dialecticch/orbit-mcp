@@ -143,6 +143,26 @@ impl Service {
         )
     }
 
+    /// Whether the permissions the bound update brings are the live ones. A finalized update counts
+    /// too: it ran, even when its rootfile isn't loaded any more.
+    pub(crate) fn bound_update_is_live(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        live_root: Option<B256>,
+    ) -> bool {
+        std::fs::read(binding_path(&self.settings().state_dir(), machine))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok())
+            .is_some_and(|b| {
+                b.previous.is_some()
+                    && b.kind.is_root()
+                    && b.safe == cfg.safe
+                    && b.module == cfg.module
+                    && live_root == Some(b.root)
+            })
+    }
+
     /// `Some(waiting)` from a readable binding (or none), `None` when a
     /// binding exists but cannot be read.
     fn zero_root_update_state(&self, machine: &str) -> Option<bool> {

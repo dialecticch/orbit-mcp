@@ -38,6 +38,8 @@ struct Knobs {
     reverted: Mutex<Vec<String>>,
     /// The module's live root, when it is no longer the one the Safe was finished with.
     live_root: Mutex<Option<B256>>,
+    /// The Safe finished its setup without permissions: its config names no rootfile.
+    no_rootfile: bool,
     in_flight: std::sync::atomic::AtomicUsize,
     max_in_flight: std::sync::atomic::AtomicUsize,
 }
@@ -198,8 +200,13 @@ async fn finished_base_safe_with(
         let probe = base_service(dir, "http://127.0.0.1:1").await;
         probe.libraries()["demo"].root()
     };
+    let no_rootfile = knobs.no_rootfile;
     let (url, counts, server) = slow_base_rpc(root, knobs).await;
-    let svc = base_service(dir, &url).await;
+    let svc = if no_rootfile {
+        base_service_without_permissions(dir, &url).await
+    } else {
+        base_service(dir, &url).await
+    };
     svc.set_test_operator(Some(operator()));
     crate::onboard::surface::record(dir, crate::onboard::surface::Surface::Chat).unwrap();
     // Owner export, as the Safe's setup was approved.
@@ -278,6 +285,17 @@ async fn finished_base_safe_with(
 }
 
 async fn base_service(dir: &std::path::Path, rpc: &str) -> Service {
+    service_of(dir, base_settings(dir, rpc)).await
+}
+
+/// [`base_service`] for a Safe whose config names no rootfile.
+async fn base_service_without_permissions(dir: &std::path::Path, rpc: &str) -> Service {
+    let mut settings = base_settings(dir, rpc);
+    settings.machines.get_mut("demo").unwrap().rootfile = None;
+    service_of(dir, settings).await
+}
+
+fn base_settings(dir: &std::path::Path, rpc: &str) -> crate::settings::Settings {
     let toml = format!(
         r#"
 [mcp]
@@ -304,7 +322,10 @@ default_context = true
         guardian = guardian(),
         root = env!("CARGO_MANIFEST_DIR"),
     );
-    let mut settings: crate::settings::Settings = toml::from_str(&toml).unwrap();
+    toml::from_str(&toml).unwrap()
+}
+
+async fn service_of(dir: &std::path::Path, mut settings: crate::settings::Settings) -> Service {
     settings.state_dir = Some(dir.to_path_buf());
     settings.owner.token_file = dir.join("owner-token");
     settings.config_path = Some(dir.join("config.toml"));
@@ -557,6 +578,20 @@ async fn composed(dir: &std::path::Path, ts: i64, fixture: &str) -> B256 {
     lib.unwrap().root()
 }
 
+fn install(svc: &Service, id: &str, mut manifest: serde_json::Value) {
+    manifest["verification"]["manifest_sig"] = serde_json::json!("");
+    let package = crate::packages::registry::InstalledPackage {
+        package_id: id.into(),
+        version: "test".into(),
+        installed_at_unix: 0,
+        api_key: None,
+        content_hash: None,
+        signed_manifest: None,
+        manifest: serde_json::from_value(manifest).unwrap(),
+    };
+    svc.inner.packages.install("demo", package).unwrap();
+}
+
 /// [`finished_base_safe_with`] with its packages installed and its permissions composed by Orbit.
 async fn finished_with_packages(
     dir: &std::path::Path,
@@ -564,18 +599,8 @@ async fn finished_with_packages(
 ) -> (Service, Counts, tokio::task::JoinHandle<()>, B256) {
     let (svc, counts, server) = finished_base_safe_with(dir, knobs).await;
     for id in crate::onboard::setup_plan::required_package_ids(8453) {
-        let mut manifest = crate::packages::test_support::demo_manifest(&id, None);
-        manifest["verification"]["manifest_sig"] = serde_json::json!("");
-        let package = crate::packages::registry::InstalledPackage {
-            package_id: id,
-            version: "test".into(),
-            installed_at_unix: 0,
-            api_key: None,
-            content_hash: None,
-            signed_manifest: None,
-            manifest: serde_json::from_value(manifest).unwrap(),
-        };
-        svc.inner.packages.install("demo", package).unwrap();
+        let manifest = crate::packages::test_support::demo_manifest(&id, None);
+        install(&svc, &id, manifest);
     }
     let root = composed(dir, 100, IN_FORCE).await;
     assert_eq!(svc.libraries()["demo"].root(), root);
@@ -761,5 +786,175 @@ async fn a_withdrawal_keeps_only_the_permissions_it_would_have_replaced() {
     assert_eq!(p["first_setup_complete"], false, "{p}");
     assert!(body["protection"].is_null(), "{body}");
     assert_eq!(listed(&svc, &body), ["Finish setting up Base"]);
+    server.abort();
+}
+
+/// A package with positions, picked after setup finished without permissions.
+const PICKED: &str = "dialectic/picked-later";
+
+/// A Safe whose setup finished without permissions, its packages having no positions, and then the
+/// first permissions update prepared for [`PICKED`]. `selected`: the package went through the
+/// selection, so the setup plan names it. `(service, counts, server, prepared, knobs)`.
+async fn with_a_first_update(
+    dir: &std::path::Path,
+    selected: bool,
+) -> (
+    Service,
+    Counts,
+    tokio::task::JoinHandle<()>,
+    B256,
+    Arc<Knobs>,
+) {
+    use crate::onboard::quick_setup::{QuickSetupState, Receipt, Store};
+    use crate::onboard::setup_plan;
+    use crate::packages::test_support::{content_only_manifest, demo_manifest};
+    let knobs = Arc::new(Knobs {
+        live_root: Mutex::new(Some(B256::ZERO)),
+        no_rootfile: true,
+        ..Default::default()
+    });
+    let (svc, counts, server) = finished_base_safe_with(dir, knobs.clone()).await;
+    let mut ids = setup_plan::required_package_ids(8453);
+    for id in &ids {
+        install(&svc, id, content_only_manifest(id));
+    }
+    Store::new(dir.join("quick-setup"))
+        .put(&Receipt {
+            state: QuickSetupState::BatchProposed,
+            chain: "base".into(),
+            predicted: None,
+            actual: None,
+            detail: BTreeMap::new(),
+            expected_owners: None,
+            inputs: None,
+        })
+        .unwrap();
+    if selected {
+        ids.push(PICKED.into());
+        let plan = setup_plan::SetupPlan {
+            package_ids: ids,
+            proposal_transport: setup_plan::ProposalTransport::OwnerExport,
+        };
+        let finished = setup_plan::LiveSetupFacts {
+            live_root_zero: true,
+            initial_binding: false,
+            rootfile: false,
+        };
+        setup_plan::select_before_composition(dir, "base", &plan, &finished).unwrap();
+    }
+    install(&svc, PICKED, demo_manifest(PICKED, None));
+    let next = composed(dir, 100, UPDATED).await;
+    crate::tools::finalize_setup::save_update_between(&svc, Some(B256::ZERO), next, 0);
+    watchdog_checks(&svc);
+    (svc, counts, server, next, knobs)
+}
+
+/// The first permissions update is shown as waiting until its own permissions are live, whether or
+/// not the setup plan names its package. Then it is an executed one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_update_waits_until_its_permissions_are_live() {
+    for selected in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, counts, server, next, knobs) = with_a_first_update(dir.path(), selected).await;
+        let (body, _, _) = measure(&svc, &counts).await;
+        let p = &body["batch_prerequisites"];
+        assert_eq!(p["configuration_only"], !selected, "{p}");
+        assert_eq!(p["root_update"]["state"], "waiting", "{selected}: {p}");
+        assert!(!p["root_update"]["tx_builder_json"].is_null(), "{p}");
+        assert_eq!(
+            listed(&svc, &body),
+            ["Approve a permissions update on Base"],
+            "{selected}"
+        );
+
+        *knobs.live_root.lock().unwrap() = Some(next);
+        let (body, _, _) = measure(&svc, &counts).await;
+        let p = &body["batch_prerequisites"];
+        assert_eq!(p["root_update"]["state"], "executed", "{selected}: {p}");
+        server.abort();
+    }
+}
+
+/// An update that ran and was finalized never reads as waiting again, also when its permissions file
+/// isn't the loaded one any more: the owner is not handed the same batch twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finalized_update_whose_file_is_not_loaded_is_an_executed_one() {
+    for first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, counts, server, next, knobs) = if first {
+            with_a_first_update(dir.path(), true).await
+        } else {
+            let knobs = Arc::new(Knobs::default());
+            let (svc, counts, server, _, next) =
+                with_a_prepared_update(dir.path(), knobs.clone()).await;
+            (svc, counts, server, next, knobs)
+        };
+        let path = crate::onboard::zero_root_update::binding_path(dir.path(), "demo");
+        let mut bound: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        bound["finalized"] = true.into();
+        std::fs::write(&path, bound.to_string()).unwrap();
+        *knobs.live_root.lock().unwrap() = Some(next);
+        assert!(svc.root_update_pending("demo"), "its file is not loaded");
+        let (body, _, _) = measure(&svc, &counts).await;
+        let p = &body["batch_prerequisites"];
+        assert_eq!(p["root_update"]["state"], "executed", "{first}: {p}");
+        assert_eq!(body["current"], "finalize_root_update", "{first}: {body}");
+        server.abort();
+    }
+}
+
+/// Withdrawing it leaves the wallet as it was: set up, without permissions, its protection read and
+/// shown, and nothing asked of the owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_first_update_leaves_a_finished_safe_with_its_protection() {
+    for selected in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, counts, server, _, _) = with_a_first_update(dir.path(), selected).await;
+        assert!(svc.withdraw_waiting_update("demo").await.unwrap().is_some());
+        let (body, _, _) = measure(&svc, &counts).await;
+        let p = &body["batch_prerequisites"];
+        assert_eq!(p["root_update"]["state"], "withdrawn", "{selected}: {p}");
+        assert_eq!(p["execution_confirmed"], true, "{selected}: {p}");
+        assert_eq!(p["first_setup_complete"], true, "{selected}: {p}");
+        // Nothing is live, so nothing is active and nothing is left to activate.
+        assert_eq!(p["local_root_active"], false, "{p}");
+        assert_ne!(body["current"], "finalize_setup", "{body}");
+        assert_eq!(body["next"], p["root_update"]["next"], "{body}");
+        assert_eq!(protection_of(&body)["status"], "healthy", "{body}");
+        assert!(listed(&svc, &body).is_empty(), "{:?}", listed(&svc, &body));
+
+        watchdog_stops(&svc);
+        let (body, _, _) = measure(&svc, &counts).await;
+        assert_eq!(listed(&svc, &body), ["Protection isn’t running on Base"]);
+        server.abort();
+    }
+}
+
+/// Zero live permissions finish a setup only through a withdrawn update from none: not while the
+/// update waits, not when the root couldn't be read, and never for a first setup or an update from
+/// permissions that are gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_permissions_count_as_kept_only_after_a_withdrawn_first_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, counts, server, next, _) = with_a_first_update(dir.path(), true).await;
+    let none_kept = |live| svc.no_permissions_kept_by_withdrawal("demo", live);
+    assert!(!none_kept(Some(B256::ZERO)), "it still waits");
+    assert!(svc.withdraw_waiting_update("demo").await.unwrap().is_some());
+    assert!(none_kept(Some(B256::ZERO)));
+    assert!(!none_kept(None) && !none_kept(Some(next)));
+    for previous in [None, Some(B256::repeat_byte(9))] {
+        let digest = crate::tools::finalize_setup::save_update_between(&svc, previous, next, 0);
+        let mark = dir
+            .path()
+            .join("withdrawn-permission-updates")
+            .join(format!("{}.json", hex::encode("demo")));
+        let named = serde_json::json!({"safe_tx_hash": digest}).to_string();
+        std::fs::write(mark, named).unwrap();
+        assert!(!none_kept(Some(B256::ZERO)), "{previous:?}");
+        let (body, _, _) = measure(&svc, &counts).await;
+        let p = &body["batch_prerequisites"];
+        assert_eq!(p["execution_confirmed"], false, "{previous:?}: {p}");
+    }
     server.abort();
 }
