@@ -57,13 +57,32 @@ pub const MAX_RETRIES: u32 = 4;
 pub const RETRY_BUDGET: Duration = Duration::from_secs(20);
 
 /// The first backoff when the endpoint names no wait; it doubles per try, up to [`BACKOFF_CAP`].
-/// Unit tests use a short one so a stand-in that stays busy does not slow the suite.
-pub const BACKOFF_BASE: Duration = if cfg!(test) {
-    Duration::from_millis(5)
-} else {
-    Duration::from_millis(250)
-};
+/// Unit tests use a short one ([`delay`]) so a stand-in that stays busy does not slow the suite.
+pub const BACKOFF_BASE: Duration = Duration::from_millis(250);
 const BACKOFF_CAP: Duration = Duration::from_secs(4);
+
+/// Whether a binary's own unit tests asked for short waits ([`use_test_delays`]).
+static TEST_DELAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Short waits for the rest of this process, for the unit tests of a binary: they link this
+/// library built without `cfg(test)`. Only the waits change, never how often a read is asked
+/// again. A release build (no debug assertions) ignores it.
+#[doc(hidden)]
+pub fn use_test_delays() {
+    TEST_DELAYS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `real`, or a short wait in unit tests. A binary's tests get 10 ms, so that a backoff, at least
+/// half of it, is never under the 5 ms the watchdog's tests expect between two asks.
+fn delay(real: Duration) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(5)
+    } else if cfg!(debug_assertions) && TEST_DELAYS.load(std::sync::atomic::Ordering::Relaxed) {
+        Duration::from_millis(10)
+    } else {
+        real
+    }
+}
 
 /// The longest a `Retry-After` holds every other caller of the endpoint. The read that got it
 /// still waits the whole time (within [`RETRY_BUDGET`]); a longer wait is left to the callers that
@@ -419,11 +438,7 @@ pub fn retryable(req: &RequestPacket) -> bool {
 }
 
 /// How long a read waits before its one further try after a transient failure.
-pub const TRANSIENT_RETRY_DELAY: Duration = if cfg!(test) {
-    Duration::from_millis(5)
-} else {
-    Duration::from_millis(500)
-};
+pub const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Whether a failed answer is one that usually passes when asked again: the endpoint answered
 /// HTTP 5xx, or the request timed out, could not connect, or lost its connection. An answer the
@@ -528,7 +543,7 @@ fn jitter_unit() -> f64 {
 /// The wait before try `attempt + 1` when the endpoint named none: doubling from
 /// [`BACKOFF_BASE`], capped, with jitter over its upper half.
 pub fn backoff(attempt: u32) -> Duration {
-    let full = BACKOFF_BASE
+    let full = delay(BACKOFF_BASE)
         .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
         .min(BACKOFF_CAP);
     full.mul_f64(0.5 + 0.5 * jitter_unit())
@@ -599,7 +614,7 @@ where
                 tracing::debug!(
                     "an RPC read failed in a way that usually passes; asking once more"
                 );
-                tokio::time::sleep(TRANSIENT_RETRY_DELAY.min(policy.max_wait)).await;
+                tokio::time::sleep(delay(TRANSIENT_RETRY_DELAY).min(policy.max_wait)).await;
                 continue;
             }
             for b in buckets {

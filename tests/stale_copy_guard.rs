@@ -27,27 +27,73 @@ fn no_shipped_copy_tells_a_person_to_type_a_retired_name() {
     // it forbids next to a subcommand.
     let retired = [concat!("makina", "x"), concat!("makina", "x-mcp")];
     let bytes = std::fs::read(env!("CARGO_BIN_EXE_orbit-mcp")).unwrap();
-    let mut hits = Vec::new();
-    for name in retired {
-        for sub in SUBCOMMANDS {
-            let needle = format!("{name} {sub}");
-            let mut i = 0;
-            while let Some(at) = bytes[i..]
-                .windows(needle.len())
-                .position(|w| w == needle.as_bytes())
-                .map(|p| p + i)
-            {
-                let ctx = &bytes[at.saturating_sub(30)..(at + needle.len() + 20).min(bytes.len())];
-                hits.push(String::from_utf8_lossy(ctx).into_owned());
-                i = at + 1;
-            }
-        }
-    }
+    let hits = retired_commands(&bytes, &retired, SUBCOMMANDS);
     assert!(
         hits.is_empty(),
         "shipped copy tells a person to type a retired command name:\n  {}",
         hits.join("\n  ")
     );
+}
+
+/// Every `<name> <subcommand>` in `bytes`, with the text around it. One pass over the binary: a
+/// pass per name and subcommand took minutes in a debug build.
+fn retired_commands(bytes: &[u8], names: &[&str], subcommands: &[&str]) -> Vec<String> {
+    let needles: Vec<String> = names
+        .iter()
+        .flat_map(|name| subcommands.iter().map(move |sub| format!("{name} {sub}")))
+        .collect();
+    let mut starts = [false; 256];
+    for needle in &needles {
+        starts[usize::from(needle.as_bytes()[0])] = true;
+    }
+    let mut hits = Vec::new();
+    for (at, b) in bytes.iter().enumerate() {
+        if !starts[usize::from(*b)] {
+            continue;
+        }
+        for needle in &needles {
+            if bytes[at..].starts_with(needle.as_bytes()) {
+                let ctx = &bytes[at.saturating_sub(30)..(at + needle.len() + 20).min(bytes.len())];
+                hits.push(String::from_utf8_lossy(ctx).into_owned());
+            }
+        }
+    }
+    hits
+}
+
+/// Positive control: every retired name with every subcommand is found, at the start, in the
+/// middle and at the end of the bytes, and nothing else is.
+#[test]
+fn the_retired_name_scan_finds_every_name_and_subcommand() {
+    let names = [concat!("makina", "x"), concat!("makina", "x-mcp")];
+    let subs = ["init", "doctor", "call"];
+    for name in names {
+        for sub in subs {
+            let hit = format!("{name} {sub}");
+            for text in [
+                hit.clone(),
+                format!("\0\u{e9}run {hit} now\0"),
+                format!("m{hit}"),
+            ] {
+                let found = retired_commands(text.as_bytes(), &names, &subs);
+                assert_eq!(found.len(), 1, "{text:?}: {found:?}");
+                assert!(found[0].contains(&hit), "{text:?}: {found:?}");
+            }
+            let twice = format!("{hit}{hit}");
+            assert_eq!(retired_commands(twice.as_bytes(), &names, &subs).len(), 2);
+        }
+        for text in [
+            name.to_string(),
+            format!("{name}  init"),
+            format!("{name}_init"),
+            format!("{name} other"),
+        ] {
+            assert!(
+                retired_commands(text.as_bytes(), &names, &subs).is_empty(),
+                "{text:?}"
+            );
+        }
+    }
 }
 
 /// `AX-` at `i` starts an internal reference: digits, then the end of the

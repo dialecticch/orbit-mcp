@@ -3924,10 +3924,12 @@ async fn estimate_swap<P: Provider<alloy::network::Ethereum>>(
 /// whole process (`chain::block_tags`), and the OS hands a freed port out
 /// again, so a mock that answers past-block reads with today's state would
 /// leak that mark to a later mock on the same port. The path segment makes
-/// every mock's URL its own.
+/// every mock's URL its own. A mock that says "too many requests" is asked again as often as a
+/// real endpoint, after short waits.
 #[cfg(test)]
 fn mock_rpc_url(listener: &tokio::net::TcpListener) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    orbit_mcp::chain::pacing::use_test_delays();
     format!(
         "http://{}/mock-{}",
         listener.local_addr().unwrap(),

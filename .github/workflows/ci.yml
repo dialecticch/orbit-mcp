@@ -72,21 +72,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # -D warnings turns warn-by-default lints (duplicate attributes, dead
       # code) into failures.
-      - run: cargo test --workspace --all-targets --no-fail-fast
+      # The library suite runs under a scratch HOME, and the step also fails if
+      # a test resolves paths into the real `~/.orbit`.
+      - name: The whole test suite, which does not touch the real state dir
+        run: ./scripts/test-with-scratch-home.sh
         env:
           RUSTFLAGS: "-D warnings"
           CARGO_INCREMENTAL: "0"
       - name: Disk usage after the test build
         if: always()
         run: df -h /
-      # Runs with the same RUSTFLAGS and CARGO_INCREMENTAL as the test step so
-      # cargo reuses its lib test binary. Fails if a test resolves paths into
-      # the real `~/.orbit`.
-      - name: The test suite does not touch the real state dir
-        run: ./scripts/state-dir-isolation.sh
-        env:
-          RUSTFLAGS: "-D warnings"
-          CARGO_INCREMENTAL: "0"
 
   # Clippy gate; RUSTFLAGS=-D warnings on the test jobs covers rustc.
   fmt-clippy:
