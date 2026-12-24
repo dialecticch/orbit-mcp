@@ -559,7 +559,11 @@ pub async fn serve(stub: Stub) -> String {
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let url = format!("http://{addr}");
+    // Each stand-in gets a URL no earlier one had, even on a reused port, so
+    // nothing cached per endpoint this process (the chain id) carries over.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let url = format!("http://{addr}/?stub={n}");
     // The port may have served an earlier stand-in; its pace must not carry over.
     crate::chain::pacing::forget(&url);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
