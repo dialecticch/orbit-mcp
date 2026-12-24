@@ -574,3 +574,52 @@ mod one_figure {
         assert!(fp::Outside::cost(why).cost_rose);
     }
 }
+
+/// Housekeeping removes old plan files, not what became of them: a spending-plan line that
+/// names a removed route still reads as ended. An unconfirmed deposit keeps its file however
+/// old it is, and a missing or altered note is never an ending.
+#[tokio::test]
+async fn a_removed_route_still_reads_as_ended() {
+    let f = super::tests::fixture().await;
+    let v = prepare(&f.ctx, &f.routes, "base", "hyperevm", Role::Operator, None)
+        .await
+        .unwrap();
+    let id: B256 = v["plan_id"].as_str().unwrap().parse().unwrap();
+    let mut record = native::load::<Plan, Sent>(&dir(&f.ctx), id).unwrap();
+    let late = record.plan.expires_at + PRUNE_AFTER_SECONDS + 1;
+
+    prune(&f.ctx, late - 1);
+    assert!(is_route(&f.ctx, id), "kept while recent");
+    prune(&f.ctx, late);
+    assert!(!is_route(&f.ctx, id));
+    assert!(attempt_final(&f.ctx, id).unwrap());
+    assert_eq!(kept_outcome(&f.ctx, id), Some(Outcome::NeverSigned));
+
+    // Another plan's note, an altered one, or none at all: not an ending.
+    let note = std::fs::read(kept_path(&f.ctx, id)).unwrap();
+    let other = B256::repeat_byte(7);
+    std::fs::write(kept_path(&f.ctx, other), &note).unwrap();
+    assert!(attempt_final(&f.ctx, other).is_err());
+    std::fs::write(kept_path(&f.ctx, id), b"{").unwrap();
+    assert!(attempt_final(&f.ctx, id).is_err());
+    std::fs::remove_file(kept_path(&f.ctx, id)).unwrap();
+    assert!(attempt_final(&f.ctx, id).is_err());
+
+    // Signed, outcome unknown: the file stays and it isn't final.
+    native::save(&dir(&f.ctx), id, &record).unwrap();
+    send(f.ctx.clone(), id, Some(&f.routes), |_| None, || true)
+        .await
+        .unwrap();
+    prune(&f.ctx, late + 365 * 86_400);
+    assert!(is_route(&f.ctx, id));
+    assert!(!attempt_final(&f.ctx, id).unwrap());
+
+    // Settled: removed, and the ending is known.
+    record = native::load::<Plan, Sent>(&dir(&f.ctx), id).unwrap();
+    record.sent.as_mut().unwrap().resolved = true;
+    native::save(&dir(&f.ctx), id, &record).unwrap();
+    prune(&f.ctx, late);
+    assert!(!is_route(&f.ctx, id));
+    assert!(attempt_final(&f.ctx, id).unwrap());
+    assert_eq!(kept_outcome(&f.ctx, id), Some(Outcome::Resolved));
+}

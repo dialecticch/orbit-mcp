@@ -305,10 +305,49 @@ pub fn was_signed(ctx: &PipelineCtx, id: B256) -> Result<bool> {
 /// Whether this route is proven final: nothing was ever signed, or its deposit
 /// was proven absent (`not_on_chain`), or Relay's word or the receipt settled it
 /// (`resolved`). A signed deposit with no such proof is not final, whatever its
-/// window says.
+/// window says. A plan file [`prune`] removed answers through the outcome it kept;
+/// a plan with neither is an error, never final.
 pub fn attempt_final(ctx: &PipelineCtx, id: B256) -> Result<bool> {
-    native::load::<Plan, Sent>(&dir(ctx), id)
-        .map(|r| r.sent.as_ref().is_none_or(|s| s.not_on_chain || s.resolved))
+    if !is_route(ctx, id) && kept_outcome(ctx, id).is_some() {
+        return Ok(true);
+    }
+    native::load::<Plan, Sent>(&dir(ctx), id).map(|r| outcome(&r).is_some())
+}
+
+/// How a route ended, once that is proven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    NeverSigned,
+    NotOnChain,
+    Resolved,
+}
+
+fn outcome(r: &native::Record<Plan, Sent>) -> Option<Outcome> {
+    match &r.sent {
+        None => Some(Outcome::NeverSigned),
+        Some(s) if s.not_on_chain => Some(Outcome::NotOnChain),
+        Some(s) if s.resolved => Some(Outcome::Resolved),
+        Some(_) => None,
+    }
+}
+
+/// What stays of a plan whose file was removed.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    plan_id: B256,
+    outcome: Outcome,
+}
+
+fn kept_path(ctx: &PipelineCtx, id: B256) -> std::path::PathBuf {
+    dir(ctx).join(format!("{id:x}.settled"))
+}
+
+/// The kept outcome of exactly this plan; one that can't be read is none.
+fn kept_outcome(ctx: &PipelineCtx, id: B256) -> Option<Outcome> {
+    let bytes = crate::watchdog_config::read(&kept_path(ctx, id)).ok()?;
+    let kept: Kept = serde_json::from_slice(&bytes).ok()?;
+    (kept.plan_id == id).then_some(kept.outcome)
 }
 
 pub fn is_route(ctx: &PipelineCtx, id: B256) -> bool {
@@ -964,15 +1003,27 @@ fn mark_resolved(ctx: &PipelineCtx, id: B256) {
 /// or are confirmed settled. `resolved` is only ever set from a receipt plus
 /// Relay's final word, a reverted receipt, Relay's "delivered" for this deposit,
 /// or proof that the deposit is not on the chain. Never an unconfirmed send.
+/// The outcome is kept first, so a spending plan that names the route can still
+/// see that it ended; a plan whose outcome can't be kept stays.
 /// Best effort; the caller holds both send locks.
 pub fn prune(ctx: &PipelineCtx, at: i64) {
     for id in native::ids(&dir(ctx)).unwrap_or_default() {
         let Ok(record) = native::load::<Plan, Sent>(&dir(ctx), id) else {
             continue;
         };
-        let done = record.sent.as_ref().is_none_or(|s| s.resolved);
-        if done && record.plan.expires_at + PRUNE_AFTER_SECONDS < at {
-            native::remove(&dir(ctx), id);
+        let Some(outcome) = outcome(&record) else {
+            continue;
+        };
+        if record.plan.expires_at + PRUNE_AFTER_SECONDS < at {
+            let kept = Kept {
+                plan_id: id,
+                outcome,
+            };
+            let saved = serde_json::to_vec(&kept)
+                .is_ok_and(|b| crate::watchdog_config::save(&kept_path(ctx, id), &b).is_ok());
+            if saved {
+                native::remove(&dir(ctx), id);
+            }
         }
     }
 }
