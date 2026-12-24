@@ -9127,6 +9127,14 @@ default_context = true
         let mut settings = svc.settings();
         settings.machines.get_mut("demo").unwrap().rootfile =
             Some(crate::settings::RootfileSource::Local(rootfile.clone()));
+        // A local catalog checkout, so composing never downloads from the network
+        // (a GitHub outage turned this test red on 18 Dec).
+        let staged = stage_integrations(dir.path());
+        settings.compose = Some(crate::settings::ComposeSection {
+            integrations_dir: staged.display().to_string(),
+            integrations_ref: crate::compose::REVIEWED_INTEGRATIONS_REF.to_string(),
+            integrations_repo: None,
+        });
         let svc = Service::new(settings).await.unwrap();
         assert_eq!(
             crate::setup::cooldowns::chosen_seconds(&state, "mainnet"),
