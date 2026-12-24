@@ -10,6 +10,8 @@
 //!
 //! If the relay cannot start, or stops serving later, the real http(s) URL is used and a warning (never the URL) is logged. A `ws`/`wss` source is never put on argv: without the relay its fork is pointed at a closed local port and fails, and the warning says why.
 //!
+//! A free endpoint refuses or cuts some requests. anvil gives up on the first read that is cut while it starts, so the relay asks again itself: reads only, at the endpoint's shared pace, a few times with pauses, and never past the fork's own timeout. An answer the network gave, a contract's revert included, is passed on unchanged.
+//!
 //! Proxy settings: anvil reaches `http://127.0.0.1` directly even with `HTTP_PROXY`/`ALL_PROXY` set, so no `NO_PROXY` is needed on the spawn. The relay's own upstream client uses reqwest's defaults, so it follows the system proxy settings.
 
 use std::collections::HashMap;
@@ -17,11 +19,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::chain::pacing::{MAX_RETRIES, RETRY_BUDGET, backoff};
+
 /// Most bytes of one upstream answer the relay will pass on.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Most requests the relay forwards at once; more wait for a free slot
 /// (within the fork's own timeout, then 503).
 const MAX_CONCURRENT: usize = 64;
+/// The longest one try of a read waits, so a connection that stalls leaves time to ask again.
+const READ_TRY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct Route {
@@ -181,56 +187,72 @@ fn serve(
             let Some(route) = route else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            // Past the cap a request waits for a free slot rather than being refused (anvil backs off on a 503). The wait and the upstream call share one deadline, the fork's own timeout from the request's arrival, so the relay never outlasts the request.
+            // Every wait and every try share one deadline, the fork's own timeout from the request's arrival, so the relay never outlasts the request.
             let deadline = tokio::time::Instant::now() + route.timeout;
-            let Ok(Ok(_slot)) =
-                tokio::time::timeout_at(deadline, st.slots.clone().acquire_owned()).await
-            else {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            };
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            let sent = st
-                .client
-                .post(route.upstream)
-                .timeout(left)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body)
-                .send()
-                .await;
-            let Ok(mut resp) = sent else {
-                tracing::warn!("fork relay: the upstream did not answer");
-                return bad_gateway();
-            };
-            let status =
-                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-            let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).cloned();
-            if resp
-                .content_length()
-                .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
-            {
-                tracing::warn!("fork relay: the upstream answer was too large");
-                return bad_gateway();
-            }
-            let mut bytes = Vec::new();
-            loop {
-                match resp.chunk().await {
-                    Ok(Some(c)) => {
-                        if bytes.len() + c.len() > MAX_RESPONSE_BYTES {
-                            tracing::warn!("fork relay: the upstream answer was too large");
-                            return bad_gateway();
-                        }
-                        bytes.extend_from_slice(&c);
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        tracing::warn!("fork relay: the upstream answer was cut off");
-                        return bad_gateway();
-                    }
+            let calls = Calls::of(&body);
+            let pace = crate::chain::pacing::bucket(&route.upstream);
+            let (mut tries, mut waited) = (0u32, Duration::ZERO);
+            let reply = loop {
+                // Past the cap a request waits for a free slot rather than being refused (anvil backs off on a 503). The slot is held for one try only, never through a pause.
+                let turn = async {
+                    pace.acquire(calls.count()).await;
+                    st.slots.clone().acquire_owned().await
+                };
+                let Ok(Ok(slot)) = tokio::time::timeout_at(deadline, turn).await else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                let mut left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
-            }
+                if calls.only_reads {
+                    left = left.min(READ_TRY_TIMEOUT);
+                }
+                let reply = ask(&st.client, &route.upstream, body.clone(), left).await;
+                drop(slot);
+                let pause = match &reply {
+                    Ok(r) if calls.says_slow_down(r) => {
+                        let named = r.retry_after();
+                        pace.on_rate_limited(named);
+                        Some(named.unwrap_or_else(|| backoff(tries)))
+                    }
+                    Ok(r) if (500..=599).contains(&r.status) => Some(backoff(tries)),
+                    Ok(_) => {
+                        pace.on_answered();
+                        None
+                    }
+                    Err(Miss::Cut(_)) => Some(backoff(tries)),
+                    Err(Miss::TooLarge) => None,
+                };
+                let Some(pause) = pause.filter(|_| calls.only_reads && tries < MAX_RETRIES) else {
+                    break reply;
+                };
+                // A pause that would use up the budget or the deadline isn't worth taking: anvil gets the upstream's own answer now.
+                if waited + pause >= RETRY_BUDGET || tokio::time::Instant::now() + pause >= deadline
+                {
+                    break reply;
+                }
+                tries += 1;
+                waited += pause;
+                tracing::debug!(
+                    try_number = tries,
+                    wait_ms = pause.as_millis() as u64,
+                    "fork relay: a read was refused or cut off; asking again"
+                );
+                tokio::time::sleep(pause).await;
+            };
+            let Reply {
+                status,
+                bytes,
+                retry_after,
+            } = match reply {
+                Ok(reply) => reply,
+                Err(miss) => {
+                    tracing::warn!("fork relay: {}", miss.words());
+                    return bad_gateway();
+                }
+            };
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut out = (status, bytes).into_response();
             out.headers_mut().insert(
                 header::CONTENT_TYPE,
@@ -259,6 +281,145 @@ fn serve(
     });
     // The runtime ended: whatever stopped it, no later address is handed out.
     alive.store(false, Ordering::SeqCst);
+}
+
+/// What one request to the relay asks for.
+struct Calls {
+    /// Each call's id (as JSON) and method.
+    methods: Vec<(String, String)>,
+    /// Every call only reads, so it may be asked again.
+    only_reads: bool,
+}
+
+impl Calls {
+    fn of(body: &[u8]) -> Self {
+        let methods: Option<Vec<(String, String)>> =
+            serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| {
+                    each(&v)
+                        .map(|c| Some((c["id"].to_string(), c["method"].as_str()?.to_string())))
+                        .collect()
+                });
+        let methods = methods.unwrap_or_default();
+        let only_reads = !methods.is_empty()
+            && methods
+                .iter()
+                .all(|(_, m)| crate::chain::pacing::is_read_method(m));
+        Self {
+            methods,
+            only_reads,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.methods.len().max(1)
+    }
+
+    /// Whether the upstream asked for fewer requests: HTTP 429, or a JSON-RPC error that says so by the shared rule ([`crate::chain::pacing::is_rate_limit_error`]), which never counts a contract's revert.
+    fn says_slow_down(&self, reply: &Reply) -> bool {
+        if reply.status == 429 {
+            return true;
+        }
+        // An error is short; a large answer is data and isn't parsed.
+        if reply.bytes.len() > 64 * 1024 {
+            return false;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&reply.bytes) else {
+            return false;
+        };
+        each(&v).any(|a| {
+            let Some(code) = a["error"]["code"].as_i64() else {
+                return false;
+            };
+            let id = a["id"].to_string();
+            let method = self.methods.iter().find(|(i, _)| *i == id);
+            crate::chain::pacing::is_rate_limit_error(
+                method.map_or("", |(_, m)| m),
+                code,
+                a["error"]["message"].as_str().unwrap_or_default(),
+                !a["error"]["data"].is_null(),
+            )
+        })
+    }
+}
+
+/// The members of a batch, or the one call itself.
+fn each(v: &serde_json::Value) -> std::slice::Iter<'_, serde_json::Value> {
+    match v {
+        serde_json::Value::Array(all) => all.iter(),
+        one => std::slice::from_ref(one).iter(),
+    }
+}
+
+/// One answer of the upstream.
+struct Reply {
+    status: u16,
+    bytes: Vec<u8>,
+    retry_after: Option<reqwest::header::HeaderValue>,
+}
+
+impl Reply {
+    fn retry_after(&self) -> Option<Duration> {
+        let secs = self.retry_after.as_ref()?.to_str().ok()?.trim().parse();
+        secs.ok().map(Duration::from_secs)
+    }
+}
+
+/// Why a try has no answer to pass on.
+enum Miss {
+    /// No connection, or it was lost or ran out of time before the answer was complete.
+    Cut(&'static str),
+    TooLarge,
+}
+
+impl Miss {
+    /// A fixed line: reqwest's own text can carry the URL, and the URL is the secret.
+    fn words(&self) -> &'static str {
+        match self {
+            Miss::Cut(why) => why,
+            Miss::TooLarge => "the upstream answer was too large",
+        }
+    }
+}
+
+/// Send `body` to `upstream` once and read the whole answer within `left`.
+async fn ask(
+    client: &reqwest::Client,
+    upstream: &str,
+    body: axum::body::Bytes,
+    left: Duration,
+) -> Result<Reply, Miss> {
+    let mut resp = client
+        .post(upstream)
+        .timeout(left)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| Miss::Cut("the upstream did not answer"))?;
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(Miss::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(c) = resp
+        .chunk()
+        .await
+        .map_err(|_| Miss::Cut("the upstream answer was cut off"))?
+    {
+        if bytes.len() + c.len() > MAX_RESPONSE_BYTES {
+            return Err(Miss::TooLarge);
+        }
+        bytes.extend_from_slice(&c);
+    }
+    Ok(Reply {
+        status: resp.status().as_u16(),
+        bytes,
+        retry_after: resp.headers().get(reqwest::header::RETRY_AFTER).cloned(),
+    })
 }
 
 /// The address anvil should fork from in place of `source`: this process's
@@ -329,6 +490,10 @@ impl Relay {
         address
     }
 }
+
+#[cfg(test)]
+#[path = "fork_proxy_retry_tests.rs"]
+mod retry_tests;
 
 #[cfg(test)]
 mod tests {

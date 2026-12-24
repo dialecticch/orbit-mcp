@@ -911,6 +911,56 @@ fn source_safe_error(
     )
 }
 
+/// What one trial run of a setup batch found after all its calls ran.
+#[cfg(feature = "write")]
+struct TrialRun {
+    calls_executed: usize,
+    passed: usize,
+    /// Every check that didn't pass, in words.
+    still: Vec<String>,
+    /// How many of `still` got no answer, as opposed to a failed one.
+    unread: usize,
+    module_absent_after: bool,
+}
+
+/// Whether a trial run ended only because the network didn't answer. A call that reverts, a check that
+/// fails, or a fork without the new module is the run's own result.
+#[cfg(feature = "write")]
+fn trial_ended_for_the_network(run: &Result<TrialRun, crate::owner_tx::sim::ApplyFailure>) -> bool {
+    match run {
+        Err(failure) => crate::owner_tx::sim::is_network(failure),
+        Ok(t) => t.unread > 0 && t.unread == t.still.len() && !t.module_absent_after,
+    }
+}
+
+#[cfg(all(test, feature = "write"))]
+#[test]
+fn only_a_trial_the_network_ended_runs_again() {
+    use crate::owner_tx::sim::ApplyFailure;
+    let ran = |still: usize, unread: usize, module_absent_after: bool| {
+        Ok(TrialRun {
+            calls_executed: 3,
+            passed: 1,
+            still: vec!["a check".into(); still],
+            unread,
+            module_absent_after,
+        })
+    };
+    assert!(trial_ended_for_the_network(&ran(2, 2, false)));
+    assert!(!trial_ended_for_the_network(&ran(0, 0, false)), "proven");
+    assert!(
+        !trial_ended_for_the_network(&ran(2, 1, false)),
+        "one check really failed"
+    );
+    assert!(
+        !trial_ended_for_the_network(&ran(1, 1, true)),
+        "a fork without the module"
+    );
+    assert!(trial_ended_for_the_network(&Err(ApplyFailure::Infra(
+        "receipt for call #1 never arrived".into()
+    ))));
+}
+
 /// Whether the proof fork lacks the Safe the batch is for (it is behind the network). An unread
 /// answer is not "lacks": the batch's own simulation then decides.
 #[cfg(feature = "write")]
@@ -1916,7 +1966,105 @@ impl Service {
                         session.teardown().await;
                         return Err(simulation_not_ready_refusal());
                     }
-                    match session.apply(&batch, 0).await {
+                    // One whole trial: every call, then every check on the state after them.
+                    let creates_module = plan
+                        .calls
+                        .iter()
+                        .any(|c| crate::onboard::setup_batch::is_module_creation(&c.sig));
+                    let trial = || async {
+                        let calls_executed = session.apply(&batch, 0).await?;
+                        let mut forked = settings.clone();
+                        forked.rpc_urls.insert(
+                            cfg.chain.clone(),
+                            crate::settings::Endpoints::One(session.url().to_string()),
+                        );
+                        let mut still: Vec<String> = Vec::new();
+                        let mut passed = 0usize;
+                        let mut module_absent_after = false;
+                        // Checks that got no answer, as opposed to a failed one.
+                        let mut unread = 0usize;
+                        match crate::chain::Providers::from_settings(&forked).await {
+                            Err(e) => {
+                                unread += 1;
+                                still.push(format!("fork provider bundle: {e}"));
+                            }
+                            Ok(fork_providers) => {
+                                // When THIS batch installs the composed root, the loaded (pre-install, often placeholder)
+                                // library is the wrong post-state expectation; recheck against the composed one.
+                                let composed_lib = if installs_root {
+                                    match composed.as_ref() {
+                                        Some((p, _)) => {
+                                            crate::instructions::library::InstructionLibrary::load(
+                                                &crate::settings::RootfileSource::Local(p.clone()),
+                                            )
+                                            .await
+                                            .ok()
+                                        }
+                                        None => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                let recheck_lib = composed_lib.as_ref().unwrap_or(lib);
+                                if creates_module && let Ok(p) = fork_providers.get(&cfg.chain) {
+                                    module_absent_after =
+                                        alloy::providers::Provider::get_code_at(p, cfg.module)
+                                            .await
+                                            .is_ok_and(|code| code.is_empty());
+                                }
+                                let rechecks = crate::setup::probe::run_checks(
+                                    &fork_providers,
+                                    &forked,
+                                    &machine,
+                                    &cfg,
+                                    recheck_lib,
+                                    &plan.covered,
+                                )
+                                .await;
+                                for c in &rechecks {
+                                    match c.status {
+                                        crate::setup::CheckStatus::Ok => passed += 1,
+                                        crate::setup::CheckStatus::Unverified => {
+                                            unread += 1;
+                                            still.push(format!("{}: {}", c.requirement, c.detail));
+                                        }
+                                        _ => still.push(format!("{}: {}", c.requirement, c.detail)),
+                                    }
+                                }
+                                if module_enabled == Some(false) {
+                                    match fork_providers.get(&cfg.chain) {
+                                        Ok(p) => match crate::chain::module::ISafe::new(cfg.safe, p)
+                                            .isModuleEnabled(cfg.module)
+                                            .call()
+                                            .await
+                                        {
+                                            Ok(true) => passed += 1,
+                                            Ok(false) => still.push(
+                                                "module still NOT enabled on the Safe after the batch".into(),
+                                            ),
+                                            Err(e) => {
+                                                unread += 1;
+                                                still.push(format!("isModuleEnabled recheck: {e}"));
+                                            }
+                                        },
+                                        Err(e) => {
+                                            unread += 1;
+                                            still.push(format!("fork provider: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok::<_, ApplyFailure>(TrialRun {
+                            calls_executed,
+                            passed,
+                            still,
+                            unread,
+                            module_absent_after,
+                        })
+                    };
+                    let ended = session.run(trial_ended_for_the_network, trial).await;
+                    match ended {
                         Err(ApplyFailure::Reverted {
                             call_index,
                             call,
@@ -1936,80 +2084,13 @@ impl Service {
                                 "NOT verified (simulation infra failure: {reason}) — verify each call on-chain after signing"
                             ))
                         }
-                        Ok(calls_executed) => {
-                            let mut forked = settings.clone();
-                            forked.rpc_urls.insert(
-                                cfg.chain.clone(),
-                                crate::settings::Endpoints::One(session.url().to_string()),
-                            );
-                            let mut still: Vec<String> = Vec::new();
-                            let mut passed = 0usize;
-                            let creates_module = plan
-                                .calls
-                                .iter()
-                                .any(|c| crate::onboard::setup_batch::is_module_creation(&c.sig));
-                            let mut module_absent_after = false;
-                            match crate::chain::Providers::from_settings(&forked).await {
-                                Err(e) => still.push(format!("fork provider bundle: {e}")),
-                                Ok(fork_providers) => {
-                                    // When THIS batch installs the composed root, the loaded (pre-install, often placeholder)
-                                    // library is the wrong post-state expectation; recheck against the composed one.
-                                    let composed_lib = if installs_root {
-                                        match composed.as_ref() {
-                                        Some((p, _)) => {
-                                            crate::instructions::library::InstructionLibrary::load(
-                                                &crate::settings::RootfileSource::Local(p.clone()),
-                                            )
-                                            .await
-                                            .ok()
-                                        }
-                                        None => None,
-                                    }
-                                    } else {
-                                        None
-                                    };
-                                    let recheck_lib = composed_lib.as_ref().unwrap_or(lib);
-                                    if creates_module && let Ok(p) = fork_providers.get(&cfg.chain)
-                                    {
-                                        module_absent_after =
-                                            alloy::providers::Provider::get_code_at(p, cfg.module)
-                                                .await
-                                                .is_ok_and(|code| code.is_empty());
-                                    }
-                                    let rechecks = crate::setup::probe::run_checks(
-                                        &fork_providers,
-                                        &forked,
-                                        &machine,
-                                        &cfg,
-                                        recheck_lib,
-                                        &plan.covered,
-                                    )
-                                    .await;
-                                    for c in &rechecks {
-                                        match c.status {
-                                            crate::setup::CheckStatus::Ok => passed += 1,
-                                            _ => still
-                                                .push(format!("{}: {}", c.requirement, c.detail)),
-                                        }
-                                    }
-                                    if module_enabled == Some(false) {
-                                        match fork_providers.get(&cfg.chain) {
-                                        Ok(p) => match crate::chain::module::ISafe::new(cfg.safe, p)
-                                            .isModuleEnabled(cfg.module)
-                                            .call()
-                                            .await
-                                        {
-                                            Ok(true) => passed += 1,
-                                            Ok(false) => still.push(
-                                                "module still NOT enabled on the Safe after the batch".into(),
-                                            ),
-                                            Err(e) => still.push(format!("isModuleEnabled recheck: {e}")),
-                                        },
-                                        Err(e) => still.push(format!("fork provider: {e}")),
-                                    }
-                                    }
-                                }
-                            }
+                        Ok(TrialRun {
+                            calls_executed,
+                            passed,
+                            still,
+                            module_absent_after,
+                            ..
+                        }) => {
                             session.teardown().await;
                             if still.is_empty() {
                                 // State the denominator: "every covered check passes" is also true of a batch that covers none.
