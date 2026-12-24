@@ -716,28 +716,10 @@ impl Service {
                         if conflicting_aliases {
                             doc.warnings.push("Aliases for this Safe have different module or rootfile settings; aggregate coverage is uncertain.".into());
                         }
-                        let mut usd_reference = false;
                         let safe = cfg.as_ref().map(|c| c.safe).unwrap_or_default();
-                        if args.fresh
-                            && let Some(cfg) = &cfg
-                            && let Ok(provider) = self.providers().get(&cfg.chain)
-                        {
-                            // What is left, often nothing after a
-                            // cut-off read; then the saved currency below
-                            // decides. Display only (`accounting_basis`).
-                            usd_reference = tokio::time::timeout(
-                                left(),
-                                IMakinaXModule::new(cfg.module, &provider)
-                                    .accountingCurrency()
-                                    .block(doc.block.into())
-                                    .call(),
-                            )
-                            .await
-                            .is_ok_and(|r| r.is_ok_and(|a| a.is_zero()));
-                        }
-                        if !usd_reference && let Some(cfg) = &cfg {
-                            usd_reference = self
-                                .inner
+                        // The reading saved this Safe's accounting currency at its block.
+                        let saved = cfg.as_ref().and_then(|cfg| {
+                            self.inner
                                 .indexer
                                 .lock()
                                 .unwrap()
@@ -747,8 +729,27 @@ impl Service {
                                 .and_then(|row| {
                                     crate::portfolio::snapshot_currency(&row, cfg, doc.block)
                                 })
-                                .is_some_and(|currency| currency.is_zero());
-                        }
+                        });
+                        let usd_reference = match (saved, &cfg) {
+                            (Some(currency), _) => currency.is_zero(),
+                            // Not saved at this block: ask the chain, within what is left
+                            // of the time. Display only (`accounting_basis`).
+                            (None, Some(cfg)) if args.fresh => {
+                                match self.providers().get(&cfg.chain) {
+                                    Ok(provider) => tokio::time::timeout(
+                                        left(),
+                                        IMakinaXModule::new(cfg.module, &provider)
+                                            .accountingCurrency()
+                                            .block(doc.block.into())
+                                            .call(),
+                                    )
+                                    .await
+                                    .is_ok_and(|r| r.is_ok_and(|a| a.is_zero())),
+                                    Err(_) => false,
+                                }
+                            }
+                            _ => false,
+                        };
                         allocation_identity.push((safe, usd_reference));
                         let mut encoded = serde_json::to_value(&doc).unwrap_or_default();
                         encoded["display_name"] =
@@ -1255,9 +1256,9 @@ impl Service {
         match args.view.as_deref().unwrap_or("values") {
             "values" => {}
             "events" => {
-                // Translate the time range to a block range via the snapshot
-                // ledger (falls back to the full event range when no snapshots
-                // cover the window).
+                // An event's own time decides whether it is in the window. One without a
+                // time is placed by block, between the last reading at or before the start
+                // and the first at or after the end.
                 let guard = self.inner.indexer.lock().unwrap();
                 let names: Vec<_> = if fleet {
                     self.settings().machines.keys().cloned().collect()
@@ -1266,30 +1267,18 @@ impl Service {
                 };
                 let mut events = Vec::new();
                 let mut per_safe_checkpoints = serde_json::Map::new();
-                let retention = crate::indexer::integrity::effective_retention(
-                    &guard,
-                    self.settings().mcp.snapshot_retention_days,
-                );
-                let thinned_before =
-                    crate::indexer::integrity::retention_cutoff(retention.days(), now);
                 for name in &names {
-                    let snaps = guard.snapshots_between(name, from, to).map_err(|e| {
+                    let unread = |e: crate::Error| {
                         McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-                    })?;
-                    let (mut from_block, to_block) = match (snaps.first(), snaps.last()) {
-                        (Some(a), Some(b)) => (a.block, b.block),
-                        _ => (0, u64::MAX),
                     };
-                    // Where readings are kept one a day, the first one
-                    // in the window can be a day after its start; begin at the
-                    // last reading before it instead, so no event is missed.
-                    if thinned_before.is_some_and(|cut| from < cut) && !snaps.is_empty() {
-                        from_block = guard
-                            .snapshot_block_at_or_before(name, from)
-                            .ok()
-                            .flatten()
-                            .map_or(0, |b| b.min(from_block));
-                    }
+                    let from_block = guard
+                        .snapshot_block_at_or_before(name, from)
+                        .map_err(unread)?
+                        .unwrap_or(0);
+                    let to_block = guard
+                        .snapshot_block_at_or_after(name, to)
+                        .map_err(unread)?
+                        .unwrap_or(u64::MAX);
                     events.extend(
                         guard
                             .events_in_window_latest(name, from_block, to_block, from, to, 501)
@@ -4543,6 +4532,90 @@ impl Service {
             settings.mcp.poll_interval_s,
             &errors,
         )
+    }
+}
+
+#[cfg(test)]
+mod history_events_window_tests {
+    use super::*;
+
+    /// Readings at 1,000 and 5,000 (nothing between: the computer was off), and
+    /// events with and without a time of their own.
+    async fn listed(from: i64, to: i64) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = crate::tools::tests::offline_service(dir.path()).await;
+        let machine = svc.resolve_machine(None).unwrap().0;
+        {
+            let store = svc.inner.indexer.lock().unwrap();
+            for ts in [1_000i64, 5_000] {
+                store
+                    .insert_snapshot(&crate::indexer::SnapshotRow {
+                        machine: machine.clone(),
+                        block: ts as u64,
+                        ts_unix: ts,
+                        nav: "1".into(),
+                        nav_currency: "USD".into(),
+                        nav_decimals: Some(6),
+                        positions_json: "[]".into(),
+                        balances_json: "[]".into(),
+                        guardrails_json: "{}".into(),
+                        warnings_json: "[]".into(),
+                    })
+                    .unwrap();
+            }
+            for (name, block, ts) in [
+                ("old", 500u64, Some(500i64)),
+                ("early", 2_000, Some(2_000)),
+                ("late", 4_000, Some(4_000)),
+                ("untimed", 3_000, None),
+                ("untimed-old", 400, None),
+            ] {
+                store
+                    .insert_event(&crate::indexer::store::EventRow {
+                        machine: machine.clone(),
+                        block,
+                        tx_hash: name.into(),
+                        log_index: 0,
+                        kind: "Swap".into(),
+                        initiator: "external".into(),
+                        payload_json: "{}".into(),
+                        ts_unix: ts,
+                    })
+                    .unwrap();
+            }
+        }
+        let answer = svc
+            .get_history(Parameters(GetHistoryArgs {
+                machine: Some(machine),
+                from: Some(from.to_string()),
+                to: Some(to.to_string()),
+                resolution: None,
+                view: Some("events".into()),
+            }))
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&answer.content[0].as_text().unwrap().text).unwrap();
+        let mut names: Vec<String> = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["tx_hash"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn events_before_the_windows_first_reading_are_listed() {
+        // Only the reading at 5,000 is inside.
+        assert_eq!(listed(1_500, 6_000).await, ["early", "late", "untimed"]);
+    }
+
+    #[tokio::test]
+    async fn a_window_without_a_reading_lists_only_its_own_events() {
+        assert_eq!(listed(1_500, 2_500).await, ["early", "untimed"]);
+        assert_eq!(listed(3_500, 4_500).await, ["late", "untimed"]);
     }
 }
 

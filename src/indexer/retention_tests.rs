@@ -201,6 +201,18 @@ fn the_last_reading_before_a_time_gives_its_block() {
 }
 
 #[test]
+fn the_first_reading_after_a_time_gives_its_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = IndexerStore::open(&dir.path().join("p.db")).unwrap();
+    assert_eq!(s.snapshot_block_at_or_after("m", 0).unwrap(), None);
+    s.insert_snapshot(&row("m", 10, "a")).unwrap();
+    s.insert_snapshot(&row("m", 50, "b")).unwrap();
+    assert_eq!(s.snapshot_block_at_or_after("m", 10).unwrap(), Some(10));
+    assert_eq!(s.snapshot_block_at_or_after("m", 11).unwrap(), Some(50));
+    assert_eq!(s.snapshot_block_at_or_after("m", 51).unwrap(), None);
+}
+
+#[test]
 fn the_upgrade_check_runs_once_per_build_and_keeps_its_result() {
     use crate::indexer::integrity::*;
     let dir = tempfile::tempdir().unwrap();
