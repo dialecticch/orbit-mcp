@@ -1,18 +1,21 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
+import {readFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import type {OnboardingStatus,SafeSettings,WatchdogSettings} from '../api';
 import type {SafeScope} from '../console/ownerNavigation';
 import type {GuardianFundingPlan,LiveSetupContext} from './setupIntegration';
 // On a poor connection every answer takes up to 30 s, longer than the page's own timers. A round of reads that is still open
 // must never be cut or doubled: the page goes on by itself once the answers are in. A press meanwhile is remembered.
-type Slow={statusMs:number;balanceMs:number;reviewMs:number;planMs:number;healthy:boolean;money:string;/** What the status says about protection, when it differs from the protection answer. */says?:string};
+type Slow={statusMs:number;balanceMs:number;reviewMs:number;planMs:number;healthy:boolean;money:string;/** What the status says about protection, when it differs from the protection answer. */says?:string;/** The balance or plan read fails with this instead of answering. */balanceFails?:Error;planFails?:Error};
 const now=vi.hoisted(()=>({} as Slow));
 const seen=vi.hoisted(()=>({status:{open:0,most:0,asked:0,cut:0},balance:{open:0,most:0,asked:0,cut:0},plan:{open:0,most:0,asked:0,cut:0},scopes:[] as string[]}));
 /** Answers after `ms`; a read whose caller leaves it counts as cut. */
 const slow=vi.hoisted(()=>(what:'status'|'balance'|'plan',ms:number,answer:()=>unknown,signal?:AbortSignal)=>new Promise((ok,no)=>{
  const c=seen[what];c.asked++;c.open++;c.most=Math.max(c.most,c.open);
  let done=false;
- const t=setTimeout(()=>{done=true;c.open--;ok(answer());},ms);
+ const t=setTimeout(()=>{done=true;c.open--;const fails=what==='balance'?now.balanceFails:what==='plan'?now.planFails:undefined;if(fails)no(fails);else ok(answer());},ms);
  signal?.addEventListener('abort',()=>{if(done)return;clearTimeout(t);c.open--;c.cut++;no(new Error('cut'));});
 }));
 const hash='0x'+'a'.repeat(64),address=(n:string)=>'0x'+n.repeat(40);
@@ -30,7 +33,7 @@ vi.mock('./setupReads',async original=>({...await original<typeof import('./setu
  readSafeFunding:vi.fn((s:SafeScope)=>slow('balance',now.balanceMs,()=>({scope:s,block:10,available:true,balances:[{raw:now.money}],feeds:[]}))),
  readProtection:vi.fn(async(s:SafeScope)=>protectionOf(s))}));
 vi.mock('./SetupReview',()=>({SetupReview:()=>null}));
-const {SetupFunding,SetupProtection,resetFinishingWaits,STATUS_READ_MS}=await import('./SetupFunding');
+const {SetupFunding,SetupProtection,resetFinishingWaits,protectionBusy,STATUS_READ_MS}=await import('./SetupFunding');
 
 let planNow:Partial<GuardianFundingPlan>={};
 const planOf=()=>({scope,revision:hash,available:true,lastEnable:'confirmed',route:'already_funded',already_approved_by:null,guardianAddress:address('3'),sourceAddress:address('2'),nativeSymbol:'ETH',amountBaseUnits:'0',operatorBalanceBaseUnits:'5000',operatorReserveBaseUnits:'100',estimatedFeeBaseUnits:'10',reason:'ready',...planNow}) as unknown as GuardianFundingPlan;
@@ -49,7 +52,7 @@ const slowNow=()=>Object.assign(now,{statusMs:29_000,balanceMs:30_000,reviewMs:1
 beforeEach(()=>{
  vi.useFakeTimers();resetFinishingWaits();planNow={};enable.mockReset();recheck.mockReset();seen.scopes=[];
  for(const k of ['status','balance','plan'] as const)Object.assign(seen[k],{open:0,most:0,asked:0,cut:0});
- Object.assign(now,{statusMs:0,balanceMs:0,reviewMs:0,planMs:0,healthy:false,money:'5',says:undefined});
+ Object.assign(now,{statusMs:0,balanceMs:0,reviewMs:0,planMs:0,healthy:false,money:'5',says:undefined,balanceFails:undefined,planFails:undefined});
  const kept=new Map<string,string>();
  vi.stubGlobal('sessionStorage',{getItem:(k:string)=>kept.get(k)??null,setItem:(k:string,v:string)=>{kept.set(k,v);},removeItem:(k:string)=>{kept.delete(k);}});
  vi.stubGlobal('document',{hidden:false,addEventListener:()=>{},removeEventListener:()=>{}});
@@ -120,4 +123,41 @@ it('a read that never answers ends after its time, and the page asks again',asyn
  await pass(STATUS_READ_MS-1000);expect(seen.status).toMatchObject({asked:1,cut:0});
  now.statusMs=0;now.healthy=true;await pass(20_000);
  expect(seen.status.cut).toBe(1);expect(text()).toContain('Your Orbit is ready.');
+});
+describe('a balance read that fails',()=>{
+ const refused=()=>Object.assign(new Error('Orbit stopped the balance check'),{status:400});
+ it('leaves the rest of the round standing: the step can be pressed, and “ready” waits for a real balance',async()=>{
+  now.says='needs_funding';now.balanceFails=refused();planNow={lastEnable:'none',route:'operator_native',amountBaseUnits:'5'};await open();
+  const go=button('Approve and turn on protection');expect(go).toHaveLength(1);expect(go[0].props.disabled).toBe(false);
+  now.says=undefined;now.healthy=true;await pass(60_000);
+  expect(text()).toContain('Finishing your setup.');expect(text()).not.toContain('Your Orbit is ready.');
+  now.balanceFails=undefined;await pass(10_000);expect(text()).toContain('Your Orbit is ready.');
+ });
+ it('never says ready without one, and offers Check again after its time',async()=>{
+  now.healthy=true;now.balanceFails=refused();await open();await pass(11*60_000);
+  expect(text()).not.toContain('Your Orbit is ready.');expect(text()).not.toContain('Finishing your setup.');
+  const asked=seen.balance.asked;await pass(60_000);expect(seen.balance.asked).toBe(asked);
+  now.balanceFails=undefined;await press('Check again');await pass(1000);expect(text()).toContain('Your Orbit is ready.');
+ });
+ it('an answer for another wallet is still a failed round, never “not read yet”',async()=>{
+  now.healthy=true;now.balanceFails=new Error('Orbit answered for another wallet.');await open();await pass(3000);
+  expect(text()).not.toContain('Your Orbit is ready.');expect(seen.plan.asked).toBe(0);
+ });
+});
+describe('Orbit is busy with protection',()=>{
+ const busy=()=>new Error('Another protection operation is running; check its saved status');
+ const asks={lastEnable:'none',route:'operator_native',amountBaseUnits:'5'} as const;
+ it('knows Orbit’s own sentence',()=>{
+  const rust=readFileSync(join(dirname(fileURLToPath(import.meta.url)),'../../../../tools/protection_tools.rs'),'utf8');
+  expect(rust).toContain('const BUSY: &str = "Another protection operation is running";');expect(protectionBusy(busy())).toBe(true);expect(protectionBusy(new Error('other'))).toBe(false);
+ });
+ it('a plan read then is a wait, not a failure, and goes on by itself',async()=>{
+  now.says='needs_funding';planNow=asks;now.planFails=busy();await open();await pass(60_000);
+  expect(text()).toContain('Reading what your protection wallet needs…');expect(text()).not.toContain('couldn’t be read');
+  now.planFails=undefined;await pass(6_000);expect(button('Approve and turn on protection')).toHaveLength(1);
+ });
+ it('after two minutes it is a failed read with Check again',async()=>{
+  now.says='needs_funding';planNow=asks;now.planFails=busy();await open();await pass(200_000);
+  expect(text()).toContain('couldn’t be read');expect(button('Check again')).toHaveLength(1);
+ });
 });

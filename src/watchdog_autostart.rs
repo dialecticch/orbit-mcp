@@ -149,7 +149,9 @@ pub fn note_ran_here(state: &Path) {
     let path = ran_here_path(state);
     match here(state).and_then(|h| serde_json::to_vec(&h).ok()) {
         Some(bytes) => {
-            let _ = config::save(&path, &bytes);
+            if let Err(why) = config::save(&path, &bytes) {
+                tracing::warn!(reason = %crate::redact::scrub(&why), "could not note that protection runs on this computer; it may not start again by itself");
+            }
         }
         // An older record must not vouch for a computer Orbit can't name.
         None => {
@@ -245,6 +247,26 @@ pub fn start_saved(state: &Path, binary: &Path) -> Started {
     let Ok(_startup) = runtime::StartupLock::acquire(state) else {
         return Started::Later("Protection is being started or changed right now.".into());
     };
+    start_locked(state, binary)
+}
+/// The one try at the end of a restart whose new settings didn't start: on the settings the watchdog
+/// last ran with, with every check of [`start_saved`].
+#[cfg(unix)]
+pub(crate) fn start_earlier(state: &Path, binary: &Path) -> Started {
+    let Ok(_startup) = runtime::StartupLock::acquire(state) else {
+        return Started::Later("Protection is being started or changed right now.".into());
+    };
+    if turned_off(state).is_some() {
+        return Started::No(format!("{TURNED_OFF}."));
+    }
+    {
+        let Ok(_runtime) = runtime::RuntimeLock::claim_for_start(state) else {
+            return Started::AlreadyRunning;
+        };
+        if let Err(why) = crate::watchdog_restart::progress::put_back_earlier(state) {
+            return Started::No(why);
+        }
+    }
     start_locked(state, binary)
 }
 /// [`start_saved`] for a caller that holds the startup lock.
@@ -447,7 +469,7 @@ pub fn at_orbit_start(state: PathBuf) {
             };
             if cycle.live() {
                 note_ran_here(&state);
-            } else {
+            } else if !left_to_a_restart(&state) {
                 bring_back(&state);
             }
             // Also when the login start was the one that just brought it back.
@@ -457,6 +479,12 @@ pub fn at_orbit_start(state: PathBuf) {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "could not check whether protection has to start");
     }
+}
+
+/// A restart in progress starts it itself, on the reviewed settings.
+#[cfg(unix)]
+fn left_to_a_restart(state: &Path) -> bool {
+    crate::watchdog_restart::progress::is_open(state)
 }
 
 #[cfg(unix)]
@@ -540,7 +568,7 @@ pub fn turned_off_words(state: &Path) -> Option<String> {
 const STOP_POLLS: u32 = 240;
 /// Turns protection off and keeps it off, after `confirm` was given the wallets that lose it.
 #[cfg(unix)]
-fn turn_off(
+pub(crate) fn turn_off(
     state: &Path,
     confirm: impl FnOnce(&[String]) -> bool,
     polls: u32,
@@ -593,6 +621,10 @@ fn turn_off(
             }
             return Err(why);
         }
+    }
+    // After the mark, which alone already keeps a restart from starting it.
+    if let Err(why) = crate::watchdog_restart::progress::turned_off(state) {
+        tracing::warn!(reason = %why, "the end of a restart was not noted");
     }
     Ok("Protection is off on this computer and stays off, also after a restart. To turn it on again, ask your agent to turn protection on.".into())
 }

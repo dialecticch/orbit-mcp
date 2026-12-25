@@ -429,6 +429,33 @@ async fn a_borrow_without_an_accounting_step_is_refused() {
     assert_eq!(refusal(&ctx, &g1, &borrow, true).await, None);
 }
 
+/// A reading saved before the update carries its end, so a send up to one read's time budget
+/// before that may be missing from it. A newer one carries its beginning.
+#[tokio::test]
+async fn a_reading_from_before_the_update_is_never_taken_as_fresher() {
+    for (guardrails, current) in [
+        ("{}", false),
+        ("not json", false),
+        (r#"{"in_flight_in_balances":[]}"#, true),
+    ] {
+        let ctx = ctx().await;
+        sent(&ctx, "success", None);
+        let read = now() + 5;
+        save_at(&ctx, &[position(COLLATERAL, 10_000, false)], 1, read);
+        {
+            let store = ctx.indexer.lock().unwrap();
+            let mut row = store.latest_snapshot(SAFE_NAME).unwrap().unwrap();
+            row.guardrails_json = guardrails.into();
+            row.block = 2;
+            store.insert_snapshot(&row).unwrap();
+        }
+        let got = borrow_limit::is_current(&ctx, SAFE_NAME, 2, read);
+        assert_eq!(got, current, "{guardrails}");
+        // Not the saved reading: judged as before.
+        assert!(!borrow_limit::is_current(&ctx, SAFE_NAME, 3, read));
+    }
+}
+
 /// One Safe under two names, its network spelled in two ways: a send under one outdates the
 /// other's reading. A network nobody knows is never current; another network doesn't matter.
 #[tokio::test]

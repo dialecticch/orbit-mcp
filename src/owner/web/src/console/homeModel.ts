@@ -65,7 +65,7 @@ export function agentWord(state:AgentRunState|null):string|null {
 export type NeedsYouAction={kind:'proposal';id:string}|{kind:'root-update';scope:SafeScope}|{kind:'setup';scope?:SafeScope}
  /** Renew a due plan (Change plan, with that plan picked). */
  |{kind:'renew';tier:'basic'|'pro'}
- |{kind:'open';to:'billing'|'wallets'|'connections'|'protection'|'layout'|'changes'|'recovery'|'hyperliquid';safe?:string|null;scope?:SafeScope};
+ |{kind:'open';to:'billing'|'wallets'|'connections'|'protection'|'layout'|'changes'|'recovery'|'hyperliquid'|'activity';safe?:string|null;scope?:SafeScope};
 export interface NeedsYouItem {id:string;title:string;detail?:string;action?:{label:string;to:NeedsYouAction}}
 
 /** A due plan, in Billing's words: "Your Pro plan needs renewing. Payment was due on 22 November 2026." The date is
@@ -132,12 +132,16 @@ export interface NeedsYouInput {
  /** No Safe is set up at all. */
  noSafes:boolean;
 }
+/** A wallet that isn’t set up with Orbit asks for nothing while another one is: its setup isn't what the owner is waiting for.
+ *  On its own it keeps the way into setup. Read from the list: a scope from the address bar carries no such mark. */
+export const setAside=(scope:SafeScope,scopes:readonly SafeScope[]):boolean=>!!(scopes.find(s=>s.safe===scope.safe)??scope).notSetUp&&scopes.some(s=>!s.notSetUp&&!s.notConfirmed);
 /** The Needs-you items only the page can see: each Safe's setup status. Reviews,
  * signatures and notices come from the server's list. */
 export function pageNeeds({scopes,statuses,setupDone,noSafes}:NeedsYouInput):NeedsYouItem[] {
  const items:NeedsYouItem[]=[];
  if(noSafes)items.push({id:'setup',title:'Finish setting up your agent',detail:'A few steps, then your agent can start.',action:{label:'Continue setup',to:{kind:'setup'}}});
  scopes.forEach((scope,i)=>{
+  if(setAside(scope,scopes))return;
   const network=chainName(scope.chain);
   if(waitingRootUpdate(statuses[i]??null,scope.safe))items.push({id:`root:${scope.safe}`,title:`Approve a permissions update on ${network}`,detail:'Your agent prepared it. Nothing changes until you approve it.',action:{label:'Review',to:{kind:'root-update',scope}}});
   else if(protectionNeeds([scope],[statuses[i]??null]).length)items.push(...protectionNeeds([scope],[statuses[i]??null]));

@@ -537,6 +537,7 @@ async fn network_identity(
         tuning,
         deadline,
         || async {
+            // Asked each time: the owner approves limits on what this review reads.
             provider
                 .get_chain_id()
                 .await
@@ -1258,6 +1259,36 @@ pub fn saved_reviews(ctx: &PipelineCtx, machine: &str) -> Result<Vec<Review>> {
     }
     reviews.sort_by_key(|r| std::cmp::Reverse(r.created_at));
     Ok(reviews)
+}
+
+/// Whether a settings review that can still be used names this Safe, under any name. A review that
+/// can't be read is an error, never "none".
+pub(crate) fn open_review_for(ctx: &PipelineCtx, chain_id: u64, safe: Address) -> Result<bool> {
+    let unreadable = "Saved settings reviews are unavailable";
+    let entries = match std::fs::read_dir(ctx.settings.state_dir().join("module-settings-reviews"))
+    {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(unreadable.into()),
+    };
+    for entry in entries {
+        let path = entry.map_err(|_| unreadable)?.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let review: Review = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or(unreadable)?;
+        if review.before.safe == safe
+            && review.before.chain_id == chain_id
+            && now().saturating_sub(review.created_at) <= REVIEW_LIFETIME_S
+            && !cancelled(ctx, &review.id)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn cancelled(ctx: &PipelineCtx, id: &str) -> Result<bool> {

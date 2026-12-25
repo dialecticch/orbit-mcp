@@ -208,7 +208,8 @@ impl Snapshot {
         }
         Ok(())
     }
-    /// The wire `settings_review`: the snapshot without bound values.
+    /// The wire `settings_review`: the snapshot without bound values. It is also saved with the
+    /// review and compared again later, by earlier builds too, so it has only the snapshot's fields.
     pub fn review(&self) -> serde_json::Value {
         serde_json::json!({
             "digest": self.digest,
@@ -247,7 +248,7 @@ pub fn owner_text_lines(text: &OwnerText) -> Vec<String> {
             }
         }
         if let Some(note) = &section.note {
-            lines.push(note.clone());
+            lines.extend(note.lines().map(str::to_owned));
         }
     }
     lines

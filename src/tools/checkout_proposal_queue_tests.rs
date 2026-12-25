@@ -105,3 +105,24 @@ async fn an_unapproved_proposal_key_signs_nothing_and_offers_the_file() {
     assert_eq!(posts.load(Ordering::SeqCst), 0);
     task.abort();
 }
+
+/// The link is there on HyperEVM too, and never for a network Orbit doesn't know.
+#[test]
+fn every_known_network_with_a_safe_app_has_the_queue_link() {
+    let safe = reviewed_target().safe;
+    for chain in ["mainnet", "base", "hyperevm"] {
+        let id = crate::chain::chain_id_for(chain).unwrap();
+        let link = queue_link(id, safe);
+        assert!(link.is_some(), "{chain}");
+        assert_eq!(
+            link,
+            crate::kit_chain::safe_queue_url(chain, safe),
+            "{chain}"
+        );
+    }
+    assert!(queue_link(42161, safe).is_none());
+    // Spelled out: another prefix opens a page without this Safe.
+    let link = queue_link(999, safe).unwrap();
+    let start = "https://app.safe.global/transactions/queue?safe=hyper-evm:0x";
+    assert!(link.starts_with(start), "{link}");
+}

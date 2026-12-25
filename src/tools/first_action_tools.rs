@@ -227,7 +227,9 @@ impl Service {
                 json!({"ready": false, "safe": args.safe, "chain": cfg.chain,
                 "ownership_not_confirmed": true, "checked_at": chrono::Utc::now().to_rfc3339(),
                 "reason": crate::onboard::connected_safe::NOT_CONFIRMED,
-                "next": crate::onboard::connected_safe::NOT_CONFIRMED_NEXT}),
+                "next": crate::onboard::connected_safe::not_confirmed_next(
+                    self.wallets_can_be_taken_out(),
+                )}),
             );
         }
         let base = json!({"ready": false, "safe": args.safe, "safe_address": cfg.safe, "chain": cfg.chain,

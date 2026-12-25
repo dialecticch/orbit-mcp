@@ -58,7 +58,6 @@ impl ResumeFacts {
         let read = crate::hl_monitor::read_watch(state, safe);
         let unreadable = read.is_err();
         let w = read.ok().flatten().filter(|w| !w.foreign.is_empty());
-        let alert_stop = w.as_ref().is_some_and(|w| w.stopped_by_alert);
         let alert = w
             .as_ref()
             .map(|w| (crate::hl_monitor::alert_digest(w), w.foreign.len()));
@@ -73,7 +72,7 @@ impl ResumeFacts {
         let stopped = crate::hl_agent::LocalStop::for_safe(state, safe).engaged() || unreadable;
         let key_stays_stopped = alert.is_some()
             && stopped
-            && (!alert_stop || crate::hl_agent::LocalStop::for_safe(state, safe).is_deliberate());
+            && !crate::hl_agent::LocalStop::for_safe(state, safe).is_alerts_own();
         Self {
             safe,
             alert,
@@ -378,7 +377,6 @@ impl Service {
             "alert": (!w.foreign.is_empty()).then(|| json!({
                 "title": crate::hl_monitor::words::ALERT_TITLE,
                 "detail": crate::hl_monitor::words::alert_detail(
-                    &w,
                     &crate::hl_agent::LocalStop::for_safe(&state, safe),
                 ),
                 "count": w.foreign.len(),
@@ -472,9 +470,8 @@ mod tests {
             );
         }
         // The alert says so before the owner signs.
-        let w = crate::hl_monitor::load_watch(d.path(), safe).unwrap();
         assert_eq!(
-            crate::hl_monitor::words::alert_detail(&w, &stop),
+            crate::hl_monitor::words::alert_detail(&stop),
             crate::hl_monitor::words::ALERT_DETAIL_KEY_STAYS_STOPPED
         );
         let ask = resume_ask("hl", &facts).unwrap();
@@ -520,7 +517,7 @@ mod tests {
         let w = crate::hl_monitor::load_watch(d.path(), safe).unwrap();
         assert!(w.stopped_by_alert, "the record missed the deliberate stop");
         assert_eq!(
-            crate::hl_monitor::words::alert_detail(&w, &stop),
+            crate::hl_monitor::words::alert_detail(&stop),
             crate::hl_monitor::words::ALERT_DETAIL_KEY_STAYS_STOPPED
         );
         let facts = ResumeFacts::read(d.path(), safe);
@@ -541,9 +538,8 @@ mod tests {
         raise_alert(d.path(), safe);
         let facts = ResumeFacts::read(d.path(), safe);
         assert!(!facts.key_stays_stopped);
-        let w = crate::hl_monitor::load_watch(d.path(), safe).unwrap();
         assert_eq!(
-            crate::hl_monitor::words::alert_detail(&w, &stop),
+            crate::hl_monitor::words::alert_detail(&stop),
             crate::hl_monitor::words::ALERT_DETAIL
         );
         let ask = resume_ask("hl", &facts).unwrap();

@@ -28,6 +28,9 @@ use crate::{
 /// tools map 1:1 onto the first three variants.
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+// The published schema takes no other field, and the tools refuse one (`tools::inputs::whole_call`).
+// Not serde's own rule: calls Orbit saved earlier are read with this type too.
+#[schemars(deny_unknown_fields)]
 pub enum CallSpec {
     ManagePosition {
         /// Qualified management action name, e.g. "aavev3.add_collateral.USDC".
@@ -87,6 +90,7 @@ pub enum CallSpec {
 }
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema, Clone)]
+#[schemars(deny_unknown_fields)]
 pub struct BridgeOrderArgs {
     // This field's doc ships in the MCP tool schema; `bridges::BridgeKind` is the single source for the ids, and `the_bridge_id_schema_doc_agrees_with_bridge_kind` asserts the doc agrees with it. Keep the doc short.
     /// On-chain bridge id: 1 = Across v4, 2 = LayerZero OFT, 3 = Circle CCTP v2.
@@ -190,6 +194,7 @@ impl BridgeOrderArgs {
 /// get_swap_quote `quote_id`; a raw one (a swap `order` without a quote, or a
 /// harvest `swap_orders` entry) is passed as is.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema, Clone)]
+#[schemars(deny_unknown_fields)]
 pub struct SwapOrderArgs {
     /// The module's registered swapper id for the router the `data` calls:
     /// the Safe's `[safes.<name>.swappers]` mapping (a swapper_not_configured

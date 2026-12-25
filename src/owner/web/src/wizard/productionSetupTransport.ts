@@ -1,3 +1,4 @@
+import {OrbitSilent,READ_LIMIT_MS,patientKey,patientRead} from '../transport';
 import {ownersMismatch} from './ownersMismatch';
 import type {ReviewedBatchIdentity} from '../api';
 import type {SafeScope} from '../console/ownerNavigation';
@@ -6,7 +7,7 @@ import {parseEnvelope,parseScopedEnvelope,scopedRail,recordBody,type SetupReport
 import type {SetupContext,ScopedSetupTransport,SetupProtectionTransport,SetupArtifact,GuardianFundingPlan,LastSetupRequest} from './setupIntegration';
 import {reviewedMatchesScope} from './setupIntegration';
 import {guardianPlanMatches} from './setupReads';
-import {openTransfer} from './openTransfer';
+import {isReplacement,openTransfer,shownPlan} from './openTransfer';
 import {getRpcSettings,refusalData} from '../api';
 
 /** A connection the user saved for this network (or one set in Orbit's environment) is kept; the public one is recorded only
@@ -52,11 +53,22 @@ function destination(context:SetupContext):SafeScope {
  if(!context.destination)throw new Error('A verified destination wallet is required.');
  return context.destination;
 }
+/** A read that ends as unanswered after the page's usual limit; the request is dropped with it. */
+async function limitedRead<T>(ask:(signal:AbortSignal)=>Promise<T>):Promise<T> {
+ const stop=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined;
+ try{return await Promise.race([ask(stop.signal),new Promise<never>((_ok,no)=>{timer=setTimeout(()=>{no(new OrbitSilent());stop.abort();},READ_LIMIT_MS);})]);}
+ finally{clearTimeout(timer);}
+}
+/** How long the setup page waits for a protection plan (SetupFunding's PLAN_READ_MS). */
+const SETUP_PLAN_WAIT_MS=30_000;
 /** Actual guarded owner endpoints. No browser-generated transaction or receipt. */
 export function createSetupTransports(token:string,request:typeof fetch=fetch):{transport:ScopedSetupTransport;protection:SetupProtectionTransport} {
  const call=async(path:string,body?:unknown,signal?:AbortSignal):Promise<any>=>{
-  const response=await request(path,{method:body===undefined?'GET':'POST',headers:{Authorization:`Bearer ${token}`,...(body===undefined?{}:{'Content-Type':'application/json'})},cache:'no-store',signal,...(body===undefined?{}:{body:JSON.stringify(body)})});
-  const value=await response.json();
+  let response:Response,value:any;
+  try{
+   response=await request(path,{method:body===undefined?'GET':'POST',headers:{Authorization:`Bearer ${token}`,...(body===undefined?{}:{'Content-Type':'application/json'})},cache:'no-store',signal,...(body===undefined?{}:{body:JSON.stringify(body)})});
+   value=await response.json();
+  }catch(e){throw Object.assign(e instanceof Error?e:new Error('Orbit didn’t answer.'),{noAnswer:true});}
   // Typed refusal data rides with the error, so the page keys on a code. A refusal's own owner_words (setup-scope refusals carry them) are what any screen shows.
   const ownerWords=typeof value?.data?.owner_words==='string'&&value.data.owner_words.trim()?value.data.owner_words.trim():null;
   // The HTTP status rides along too: a typed 4xx is Orbit refusing before anything was sent.
@@ -110,7 +122,7 @@ export function createSetupTransports(token:string,request:typeof fetch=fetch):{
   discardBatch:async context=>{await tool('discard_setup_batch',args(context));},
   recoverBatch:async(context,id)=>{
    if(id&&!reviewedMatchesScope(id,destination(context)))throw new Error('The saved batch belongs to another wallet.');
-   const value=await call(`/api/onboarding/artifact?${query(context,id)}`);checkScope(value,context);
+   const value=await limitedRead(signal=>call(`/api/onboarding/artifact?${query(context,id)}`,undefined,signal));checkScope(value,context);
    if(value.artifact===null)return null;
    const artifact=value.artifact as SetupArtifact;
    if(!artifact||typeof artifact.json!=='string'||!artifact.body||!reviewedMatchesScope(artifact.identity,destination(context))||(id&&artifact.identity.safe_tx_hash.toLowerCase()!==id.safe_tx_hash.toLowerCase())||!reviewedMatchesScope(artifact.body.reviewed_batch,destination(context))||artifact.body.reviewed_batch.safe_tx_hash.toLowerCase()!==artifact.identity.safe_tx_hash.toLowerCase())throw new Error('The original reviewed batch could not be recovered.');
@@ -129,14 +141,19 @@ export function createSetupTransports(token:string,request:typeof fetch=fetch):{
  };
  const protection:SetupProtectionTransport={
   plan:async context=>{
-   const scope=destination(context),value=await tool('get_protection_plan',identity(scope)) as GuardianFundingPlan;
-   if(!guardianPlanMatches(value,scope))throw new Error('Protection review does not match this wallet.');return value;
+   const scope=destination(context),path='/api/console/get_protection_plan',body=identity(scope);
+   const value=await patientRead(patientKey(path,body)!,signal=>call(path,body,signal),SETUP_PLAN_WAIT_MS) as GuardianFundingPlan;
+   if(!guardianPlanMatches(value,scope))throw new Error('Protection review does not match this wallet.');
+   const shown=shownPlan(value);return shown===value||guardianPlanMatches(shown,scope)?shown:value;
   },
   enable:async(context,plan)=>{
    const scope=destination(context);
    if(!guardianPlanMatches(plan,scope)||!plan.available)throw new Error('Refresh and review current protection funding.');
-   const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision});
-   if(!guardianPlanMatches(value,scope)||value.revision!==plan.revision)throw new Error('Protection request outcome is unverified. Check the saved request.');
+   // An offer names the payment it takes the place of; Orbit refuses it without. When that one landed after all, Orbit
+   // answers with its plan.
+   const offered=isReplacement(plan);
+   const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision,...(offered?{replaces:plan.replaces!.revision}:{})});
+   if(!guardianPlanMatches(value,scope)||value.revision!==plan.revision&&!(offered&&value.revision===plan.replaces!.revision))throw new Error('Protection request outcome is unverified. Check the saved request.');
   },
   // Orbit's answer can already name a newer plan once the payment has moved on, so only the wallet has to match.
   resend:async(context,plan)=>{
@@ -147,7 +164,7 @@ export function createSetupTransports(token:string,request:typeof fetch=fetch):{
   },
   startAgain:async(context,plan)=>{
    const scope=destination(context);
-   if(!guardianPlanMatches(plan,scope)||!plan.watchdog_start_failed)throw new Error('Refresh and review current protection.');
+   if(!guardianPlanMatches(plan,scope)||!plan.watchdog_start_failed||isReplacement(plan))throw new Error('Refresh and review current protection.');
    const value=await tool('enable_guardian_protection',{...identity(scope),revision:plan.revision});
    if(!guardianPlanMatches(value,scope))throw new Error('Protection request outcome is unverified. Check the saved request.');
   },

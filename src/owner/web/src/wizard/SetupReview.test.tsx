@@ -33,7 +33,6 @@ describe('executed setup history',()=>{
  });
 });
 
-
 describe('actual saved setup review',()=>{
  const artifact={identity:actual.body.reviewed_batch,json:JSON.stringify(actual.body.tx_builder_json),body:{...actual.body,effect_review:emitted}} as unknown as SetupArtifact;
  const destination={safe:artifact.identity.safe,chain:'base',chainId:8453,address:artifact.identity.expected_safe};
@@ -267,7 +266,7 @@ describe('actual saved setup review',()=>{
    // …and is not carried into another Safe.
    expect(JSON.stringify(view.toJSON())).not.toContain('Transaction Builder');
    expect(buttons(view).find(n=>label(n)==='Send to your Safe app instead')?.props.disabled).toBe(true);
-   expect(JSON.stringify(view.toJSON())).toContain('The reviewed transaction is on record, but its export file is unavailable.');
+   expect(JSON.stringify(view.toJSON())).toContain('Orbit couldn’t open your saved setup. It wasn’t prepared again.');
   }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
  });
  it.each(['verified','unverified','wrong_hash'] as const)('retries only the saved simulation and labels historical evidence: %s',async outcome=>{
@@ -440,6 +439,17 @@ describe('review saved while generation is in flight',()=>{
  });
 });
 
+it('says why a step was refused in Orbit’s words',async()=>{
+ vi.stubGlobal('sessionStorage',{getItem:()=>null});
+ vi.mocked(getReviewedBatchStatus).mockResolvedValue({...confirmed,postconditions:{root_matches:true,module_enabled:true,operator_active:true},execution_postconditions_met:true});
+ const finalize=vi.fn().mockRejectedValue(Object.assign(new Error('raw detail'),{data:{owner_words:'Orbit’s own sentence.'}}));
+ const transport={finalize,recoverBatch:vi.fn().mockResolvedValue(null)} as unknown as ScopedSetupTransport;let view!:ReactTestRenderer;
+ try{
+  await act(async()=>{view=create(<SetupReview context={{chain:'mainnet',chainId:1,destination:scope}} identity={identity} live={{readiness:{proposal_transport:'owner_export'},recheck:vi.fn()} as unknown as LiveSetupContext} transport={transport} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
+  const text=JSON.stringify(view.toJSON());
+  expect(text).toContain('Orbit’s own sentence.');expect(text).not.toContain('raw detail');expect(text).not.toContain('That step did not complete');
+ }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
+});
 
 it('retains exact review and activation retry after local activation fails',async()=>{
  vi.stubGlobal('sessionStorage',{getItem:()=>null});
@@ -460,7 +470,6 @@ it('retains exact review and activation retry after local activation fails',asyn
   expect(onVerified).not.toHaveBeenCalled();
  }finally{await act(async()=>view?.unmount());vi.unstubAllGlobals();}
 });
-
 
 it.each([false,true])('offers explicit pre-artifact owner-export repair and preserves refusal (%s)',async fail=>{
  vi.stubGlobal('sessionStorage',{getItem:()=>null});
@@ -574,12 +583,11 @@ describe('an unchecked setup is tried again',()=>{
   try{
    view=await mount(live,recoverBatch);
    expect(generates()).toBe(1);
-   expect(JSON.stringify(view.toJSON())).toContain('Orbit couldn’t check your setup safely just now');
+   expect(JSON.stringify(view.toJSON())).toContain('Orbit couldn’t check your setup just now and is trying again. Nothing is lost.');
    for(let i=0;i<20;i++)await act(async()=>{await vi.advanceTimersByTimeAsync(10_000);});
    const tries=generates();
-   expect(tries).toBeGreaterThan(1);
-   expect(tries).toBeLessThanOrEqual(6);
-   expect(view.root.findAllByType('button').some(b=>b.children.join('')==='Try again')).toBe(true);
+   expect(tries).toBe(5);
+   expect(view.root.findAllByType('button').some(b=>b.children.join('')==='Check again')).toBe(true);
   }finally{await act(async()=>view?.unmount());vi.useRealTimers();vi.unstubAllGlobals();}
  });
  it('does not retry by itself when Orbit says retrying can’t help',async()=>{
@@ -643,6 +651,20 @@ describe('what the setup also approves',()=>{
    for(const words of ['Gas top-ups on Base','0.0005 ETH each time','It is not a total.','Wait between actions','At most one swap every 2 minutes','You chose this wait.'])expect(placed(words),words).toEqual(['folded']);
    for(const words of ['Trading markets on Base','BTC perpetual, USDC margin','About leverage.','Orbit’s signer on your Hyperliquid account','A new setting','A new row'])expect(placed(words),words).toEqual(['plain']);
    expect(placed('You also approve the settings below.')).toEqual(['plain','folded']);
+  });
+ });
+ it('says a copied wait once in plain view, in Orbit’s words, and nothing about a wait the owner chose',async()=>{
+  const line='Wait between actions of the same kind: 2 minutes, copied from your wallet on Base.';
+  const wait=(more:object)=>({kind:'module_cooldowns',title:'Wait between actions',rows:[{text:'At most one swap every 2 minutes',status:'added'}],...more});
+  const top={kind:'gas_top_up',title:'Gas top-ups on Base',rows:[{text:'0.0005 ETH each time',status:'added'}]};
+  const copied=wait({note:`${line}\nYour signature turns this on.`});
+  await shown([top,steps,copied],(_view,placed)=>{
+   expect(placed(line)).toEqual(['plain']);
+   for(const words of ['At most one swap every 2 minutes','Your signature turns this on.'])expect(placed(words),words).toEqual(['folded']);
+  });
+  await shown([top,steps,wait({note:'You chose this wait. Your signature turns it on.'})],(view,placed)=>{
+   expect(placed('copied from')).toEqual([]);expect(view.root.findAll(n=>n.props['data-wait-copied']!==undefined)).toHaveLength(0);
+   expect(placed('You chose this wait.')).toEqual(['folded']);
   });
  });
  it('folds nothing without the summary that names the top-ups, also once the approval has started',async()=>{

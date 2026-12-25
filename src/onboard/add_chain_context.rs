@@ -265,8 +265,45 @@ pub fn read(settings: &Settings, args: &Args) -> Result<serde_json::Value, Strin
         "note": same.note,
         "rule": SAME_ADDRESS_RULE,
     });
+    // Before the spelling below, so a revision from an earlier Orbit still stands.
     context["revision"] = serde_json::json!(revision(&context)?);
+    spell_addresses(&mut context);
     Ok(context)
+}
+
+/// Writes every address of the answer in checksum form: the calls that take them back in refuse
+/// any other. Named one by one, so a wallet's name that looks like an address stays as it is.
+fn spell_addresses(context: &mut serde_json::Value) {
+    fn spell(v: Option<&mut serde_json::Value>) {
+        if let Some(v) = v
+            && let Some(address) = v.as_str().and_then(|s| s.parse::<Address>().ok())
+        {
+            *v = serde_json::json!(address.to_checksum(None));
+        }
+    }
+    for at in [
+        "/source/safe",
+        "/source/module",
+        "/destination/safe",
+        "/destination/module",
+        "/return_to/source_safe",
+        "/same_address/address",
+    ] {
+        spell(context.pointer_mut(at));
+    }
+    let destination = &mut context["destination"];
+    if let Some(signers) = destination
+        .pointer_mut("/recorded_inputs/signers")
+        .and_then(|v| v.as_array_mut())
+    {
+        signers.iter_mut().for_each(|s| spell(Some(s)));
+    }
+    if let Some(receipts) = destination["receipts"].as_array_mut() {
+        for receipt in receipts {
+            spell(receipt.get_mut("predicted"));
+            spell(receipt.get_mut("actual"));
+        }
+    }
 }
 
 /// When a new network's Safe has the same address as the source's, in one statement. The

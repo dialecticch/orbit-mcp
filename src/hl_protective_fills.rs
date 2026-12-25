@@ -80,10 +80,23 @@ pub fn placed(store: &IndexerStore, machine: &str, protective: &BTreeSet<u64>) -
         .collect()
 }
 
+/// `sl` or `tp` for each of Orbit's protective orders that has a placing row.
+pub fn kinds(
+    store: &Mutex<IndexerStore>,
+    machine: &str,
+    protective: &BTreeSet<u64>,
+) -> BTreeMap<u64, String> {
+    let guard = store.lock().unwrap_or_else(|p| p.into_inner());
+    placed(&guard, machine, protective)
+        .into_iter()
+        .map(|p| (p.oid, p.kind))
+        .collect()
+}
+
 /// A signed decimal as an integer at 10^-SCALE.
 const SCALE: u32 = 10;
 
-fn fixed(text: &str) -> Option<i128> {
+pub(crate) fn fixed(text: &str) -> Option<i128> {
     let (neg, digits) = match text.strip_prefix('-') {
         Some(d) => (true, d),
         None => (false, text),

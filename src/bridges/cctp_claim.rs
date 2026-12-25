@@ -62,6 +62,10 @@ pub struct ClaimFacts {
     pub mint: Option<MintInfo>,
     /// When we last submitted a claim, if we have.
     pub claim_submitted_unix: Option<i64>,
+    /// The burn names the only address that may claim it.
+    pub named_claimer: bool,
+    /// The destination no longer accepts this attestation.
+    pub expired: bool,
     pub now: i64,
 }
 
@@ -143,12 +147,22 @@ pub fn decide(facts: &ClaimFacts) -> ClaimAction {
         Some(true) => return ClaimAction::AlreadyClaimed { nonce },
         // A failed read is not permission. Waiting here is what makes the
         // escalation clock — not a blind submit — the answer to a broken RPC.
+        None if facts.named_claimer => {
+            return ClaimAction::Wait {
+                why: super::claim_pass::NAMED_CLAIMER_UNREAD.into(),
+            };
+        }
         None => {
             return ClaimAction::Wait {
                 why: "could not read usedNonces on the destination transmitter, so whether this \
                       message was already claimed is UNKNOWN — not submitting a claim on an \
                       unverified replay check"
                     .into(),
+            };
+        }
+        Some(false) if facts.named_claimer => {
+            return ClaimAction::Wait {
+                why: super::claim_pass::NAMED_CLAIMER.into(),
             };
         }
         Some(false) => {}
@@ -167,6 +181,13 @@ pub fn decide(facts: &ClaimFacts) -> ClaimAction {
                  flight; will recover the same attempt after {CLAIM_INFLIGHT_S}s if it never lands",
                 facts.now - at
             ),
+        };
+    }
+
+    // 6. A claim the destination would only refuse.
+    if facts.expired {
+        return ClaimAction::Wait {
+            why: super::claim_pass::EXPIRED_ATTESTATION.into(),
         };
     }
 
@@ -212,6 +233,16 @@ impl Escalation {
 /// identically at boot, in the poller, and from `health_check` — a stuck transfer
 /// must not be visible only to whichever surface happens to run first.
 pub fn escalation(p: &PendingBridge, attestation: &Attestation, now: i64) -> Option<Escalation> {
+    escalation_unless(p, attestation, None, now)
+}
+
+/// The same; `no_claim` says why nobody can use the attestation in hand, so none is offered.
+pub(crate) fn escalation_unless(
+    p: &PendingBridge,
+    attestation: &Attestation,
+    no_claim: Option<&str>,
+    now: i64,
+) -> Option<Escalation> {
     if p.state.is_terminal() || p.bridge != crate::bridges::BridgeKind::CctpV2.label() {
         return None;
     }
@@ -229,6 +260,11 @@ pub fn escalation(p: &PendingBridge, attestation: &Attestation, now: i64) -> Opt
         p.source_tx.as_deref().unwrap_or("<unknown>"),
         p.dest_chain,
     );
+    if let Some(why) = no_claim {
+        return Some(Escalation::Unattested {
+            message: format!("{head}. {why}."),
+        });
+    }
     if let Attestation::Complete { message, .. } = attestation
         && !message.is_empty()
         && let Err(reason) = super::metadata::verify_pending_message(p, message)
@@ -281,8 +317,8 @@ pub fn escalation(p: &PendingBridge, attestation: &Attestation, now: i64) -> Opt
         _ => Some(Escalation::Unattested {
             message: format!(
                 "{head}. Circle has NOT attested it yet ({}), so there is no claim to submit — \
-                 calldata does not exist for an unattested message. Check Circle's status; a \
-                 re-attest can be requested for the burn's nonce. Escalated because {mins} minutes \
+                 calldata does not exist for an unattested message. Check Circle's status, \
+                 and don't send it again. Escalated because {mins} minutes \
                  is past {}× the expected attestation time.",
                 attestation.label(),
                 ESCALATE_AFTER_S / iris::EXPECTED_ATTESTATION_S,
@@ -359,6 +395,8 @@ mod tests {
             nonce_used,
             mint: None,
             claim_submitted_unix: None,
+            named_claimer: false,
+            expired: false,
             now: 1_800_000_000,
         }
     }
@@ -520,9 +558,10 @@ mod tests {
             Some(Escalation::Unattested { message }) => {
                 assert!(message.contains("no claim to submit"), "{message}");
                 assert!(
-                    message.contains("re-attest"),
-                    "the actual remedy: {message}"
+                    message.contains("Check Circle's status, and don't send it again."),
+                    "{message}"
                 );
+                assert!(!message.contains("re-attest"), "{message}");
             }
             other => panic!("expected Unattested, got {other:?}"),
         }

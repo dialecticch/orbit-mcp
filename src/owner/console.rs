@@ -315,22 +315,47 @@ pub async fn console_dispatch(
     action: ConsoleAction,
     input: Value,
 ) -> ConsoleOutcome {
-    let tool = action.row().mcp_tool;
+    dispatch_from(service, action, input, false).await
+}
+
+/// [`console_dispatch`] for a request from the owner page itself (owner token, same origin).
+pub(super) async fn console_dispatch_from_page(
+    service: &Service,
+    action: ConsoleAction,
+    input: Value,
+) -> ConsoleOutcome {
+    dispatch_from(service, action, input, true).await
+}
+
+async fn dispatch_from(
+    service: &Service,
+    action: ConsoleAction,
+    input: Value,
+    from_owner_page: bool,
+) -> ConsoleOutcome {
+    let tool_name = action.row().mcp_tool;
     let args = input.as_object().cloned();
     let outcome = crate::tools::identity_compat::console_call(
         service,
-        tool,
+        tool_name,
         input,
         unwrap_result,
         // Each action's future lives on the heap, so the owner page's worker stack holds a
         // pointer, not the largest arm.
-        |input| dispatch(service, action, input),
+        |input| {
+            if from_owner_page && action == ConsoleAction::RecordRpcProfile {
+                return tool(input, move |a| {
+                    service.record_rpc_profile_from_owner_page(a)
+                });
+            }
+            dispatch(service, action, input)
+        },
     )
     .await;
     // A connected wallet Orbit can't confirm as the user's is never asked money for.
     let settings = service.settings();
     let hold = |v: &mut Value| {
-        crate::onboard::connected_safe::hold_answer(&settings, tool, args.as_ref(), v);
+        crate::onboard::connected_safe::hold_answer(&settings, tool_name, args.as_ref(), v);
     };
     let words = |text: String| {
         let mut v = Value::String(text);
@@ -549,9 +574,9 @@ fn dispatch(
             tool(input, move |a| service.get_add_chain_context(Parameters(a)))
         }
         ConsoleAction::RefreshState => tool(input, move |a| service.refresh_state(Parameters(a))),
-        ConsoleAction::OnboardingStatus => {
-            tool(input, move |a| service.get_onboarding_status(Parameters(a)))
-        }
+        ConsoleAction::OnboardingStatus => tool(input, move |a| async move {
+            service.setup_fee_on_page(service.get_onboarding_status(Parameters(a)).await)
+        }),
         ConsoleAction::ListOperations => {
             tool(input, move |a| service.list_operations(Parameters(a)))
         }
@@ -686,8 +711,9 @@ fn dispatch(
         ConsoleAction::ProposeMandate => {
             tool(input, move |a| service.propose_owner_mandate(Parameters(a)))
         }
-        ConsoleAction::RunQuickSetup => tool(input, move |a| {
-            service.run_quick_setup_to_completion(Parameters(a))
+        ConsoleAction::RunQuickSetup => tool(input, move |a| async move {
+            let done = service.run_quick_setup_to_completion(Parameters(a)).await;
+            service.setup_fee_on_page(done)
         }),
         ConsoleAction::OnboardingBatch => tool(input, move |a| {
             service.generate_onboarding_batch(Parameters(a))

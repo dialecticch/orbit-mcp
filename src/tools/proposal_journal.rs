@@ -604,6 +604,38 @@ pub(crate) fn read_reviewed_attempt(
     Ok(Some(record))
 }
 
+/// The Safe nonces of the changes Orbit sent, or may have sent, to the Safe app for this Safe. One
+/// the service refused is over. One the owner only downloaded isn't here: Orbit never sent it. A
+/// record that can't be read, or has a status this version doesn't know, is an error.
+pub(crate) fn unsettled_nonces(
+    state: &Path,
+    chain_id: u64,
+    safe: Address,
+) -> Result<Vec<u64>, String> {
+    let dir = state
+        .join("proposal-attempts")
+        .join(format!("{:x}", scope_hash(chain_id, safe)?));
+    if !checked_dir(state, &dir, false)? {
+        return Ok(Vec::new());
+    }
+    let unreadable = |_| "Proposal attempts are unreadable".to_string();
+    let mut nonces = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(unreadable)? {
+        let path = entry.map_err(unreadable)?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if !name.ends_with(".json") || name.ends_with(".answer.json") {
+            continue;
+        }
+        let attempt: ReviewedAttempt =
+            serde_json::from_slice(&crate::watchdog_config::read(&path)?)
+                .map_err(|_| "Proposal attempt is invalid".to_string())?;
+        if attempt.status != Status::Refused {
+            nonces.push(attempt.preimage.nonce);
+        }
+    }
+    Ok(nonces)
+}
+
 pub(crate) fn persist_reviewed_attempt(
     state: &Path,
     attempt: &ReviewedAttempt,

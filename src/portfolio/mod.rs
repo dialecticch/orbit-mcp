@@ -13,6 +13,7 @@ pub mod history_stale;
 #[cfg(test)]
 mod history_stale_tests;
 mod holdings;
+pub mod left_out;
 #[cfg(test)]
 mod owner_freshness_words_tests;
 pub mod poller;
@@ -114,6 +115,27 @@ pub struct InFlightBridge {
     /// `None` means the scans are running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracking_gap: Option<crate::bridges::TrackingGap>,
+    /// The funds were claimed at the destination and only the matching arrival is still being
+    /// looked for. Internal: `exposure::roll_up` leaves such an op out of the cautious total.
+    /// Not stored: an entry rebuilt from its JSON loses this and the limits would count the funds
+    /// again. Build entries from the operation's record (`to_in_flight_entry`).
+    #[serde(skip)]
+    pub arrived: bool,
+    /// Set when the sender's total no longer credits this op, because a reading of the Safe that
+    /// received it holds the money. Internal and not stored, like `arrived`.
+    #[serde(skip)]
+    pub counted_there: Option<CountedThere>,
+}
+
+/// Where an arrived transfer is counted instead of at its sender.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountedThere {
+    /// The receiving Safe's name.
+    pub machine: String,
+    /// Its readings from this block on hold the money.
+    pub block: u64,
+    /// What the sender's total credited before, at the sender's scale.
+    pub value: Signed,
 }
 
 fn bridge_state_label(s: crate::bridges::BridgeState) -> String {
@@ -134,7 +156,8 @@ pub(crate) const TRANSFERS_UNREADABLE: &str = "Bridge ledger is unavailable. In-
 
 /// Pending `kind="bridge"` ops for `machine`, parsed. Short lock (dropped before
 /// returning), never held across an await. Unparseable detail_json is skipped
-/// from the list and reported as a warning.
+/// from the list and reported as a warning. The money belongs to the wallet that sent it, whatever
+/// name the row is under (`own_transfer`).
 fn parsed_pending_bridges(
     store: &Mutex<IndexerStore>,
     machine: &str,
@@ -143,20 +166,22 @@ fn parsed_pending_bridges(
     Vec<String>,
     bool,
 ) {
-    let ops = match store
-        .lock()
-        .ok()
-        .and_then(|guard| guard.pending_operations().ok())
-    {
+    let own = |guard: &IndexerStore| -> crate::Result<Vec<crate::indexer::store::OperationRow>> {
+        let mut own = Vec::new();
+        for op in guard.pending_operations()? {
+            if guard.own_transfer(&op, machine)? {
+                own.push(op);
+            }
+        }
+        Ok(own)
+    };
+    let ops = match store.lock().ok().and_then(|guard| own(&guard).ok()) {
         Some(ops) => ops,
         None => return (Vec::new(), vec![TRANSFERS_UNREADABLE.into()], false),
     };
     let mut out = Vec::new();
     let mut warnings = Vec::new();
-    for op in ops
-        .into_iter()
-        .filter(|o| o.machine == machine && o.kind == "bridge")
-    {
+    for op in ops {
         match crate::bridges::recovery::classify(&op) {
             crate::bridges::recovery::BridgeRow::Canonical(p) => out.push((op.id, p)),
             // An interrupted send: reconcile rebuilds its record from the receipt; until
@@ -200,22 +225,127 @@ fn to_in_flight_entry(op_id: String, p: &crate::bridges::PendingBridge) -> InFli
         state: bridge_state_label(p.state),
         sent_unix: p.sent_unix,
         tracking_gap: p.tracking.clone(),
+        arrived: crate::bridges::arrived_mint_unread(p),
+        counted_there: None,
     }
+}
+
+/// The arrived ones among `parsed` whose money is in the latest reading of the Safe that received
+/// it: that Safe's name and the block from which its readings hold it. Without such a reading the
+/// sender goes on counting the transfer, so it never drops out of the total.
+fn counted_at_destination(
+    store: &Mutex<IndexerStore>,
+    parsed: &[(String, crate::bridges::PendingBridge)],
+) -> BTreeMap<String, (String, u64)> {
+    let arrived: Vec<_> = parsed
+        .iter()
+        .filter(|(_, p)| crate::bridges::arrived_mint_unread(p))
+        .filter_map(|(id, p)| {
+            let block = crate::bridges::arrived_by_block(p)?;
+            Some((
+                id,
+                p.dest_chain_id,
+                p.recipient.parse::<Address>().ok()?,
+                block,
+            ))
+        })
+        .collect();
+    if arrived.is_empty() {
+        return BTreeMap::new();
+    }
+    let g = store.lock().unwrap();
+    let readings: Vec<(SnapshotRow, SnapshotIdentity)> = g
+        .snapshot_machines()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|machine| {
+            let row = g.latest_snapshot(machine).ok()??;
+            let v: serde_json::Value = serde_json::from_str(&row.guardrails_json).ok()?;
+            let identity = serde_json::from_value(v.get("snapshot_identity")?.clone()).ok()?;
+            Some((row, identity))
+        })
+        .collect();
+    arrived
+        .into_iter()
+        .filter_map(|(id, chain_id, safe, block)| {
+            let (row, _) = readings.iter().find(|(row, identity)| {
+                identity.safe == safe
+                    && crate::chain::chain_id_for(&identity.chain) == Some(chain_id)
+                    && row.block >= block
+            })?;
+            Some((id.clone(), (row.machine.clone(), block)))
+        })
+        .collect()
+}
+
+/// Takes the credit of `counted` transfers out of `entries` and returns their sum.
+fn hand_over_counted(
+    entries: &mut [InFlightBridge],
+    counted: &BTreeMap<String, (String, u64)>,
+) -> Signed {
+    let mut handed_over = Signed::ZERO;
+    for e in entries {
+        let (Some((machine, block)), Some(value), Some(true)) =
+            (counted.get(&e.op_id), e.value_raw, e.valuation_complete)
+        else {
+            continue;
+        };
+        handed_over = handed_over + value;
+        e.value_raw = Some(Signed::ZERO);
+        e.counted_there = Some(CountedThere {
+            machine: machine.clone(),
+            block: *block,
+            value,
+        });
+    }
+    handed_over
 }
 
 /// The value each in-flight op contributed to a live NAV, as stored with its
 /// snapshot (`guardrails_json.in_flight_valuation`). An op whose valuation is
-/// incomplete is left out, so a cached read of it stays unverifiable.
-pub(crate) fn in_flight_valuation_json(entries: &[InFlightBridge]) -> serde_json::Value {
+/// incomplete is left out, so a cached read of it stays unverifiable. So is one `held` in
+/// the balances ([`in_flight_credit`]); those are stored beside it
+/// (`guardrails_json.in_flight_in_balances`). A cached read gives them no credit while they
+/// are in flight. Once one settles its funds may be here and at the destination, so with no
+/// stored value NAV is unverifiable ([`settled_since_without_stored_value`]).
+pub(crate) fn in_flight_valuation_json(
+    entries: &[InFlightBridge],
+    held: &std::collections::BTreeSet<String>,
+) -> serde_json::Value {
     serde_json::json!(
         entries
             .iter()
-            .filter(|b| b.valuation_complete == Some(true))
+            .filter(|b| b.valuation_complete == Some(true) && !held.contains(&b.op_id))
             .filter_map(|b| b
                 .value_raw
                 .map(|v| serde_json::json!({"op_id": b.op_id, "value_raw": v})))
             .collect::<Vec<_>>()
     )
+}
+
+/// The value of each transfer this reading left to the receiving Safe, stored beside
+/// `in_flight_valuation` (`guardrails_json.in_flight_handed_over`). A cached read puts it back
+/// while the receiver's latest reading doesn't hold the money.
+fn handed_over_json(entries: &[InFlightBridge]) -> serde_json::Value {
+    serde_json::json!(
+        entries
+            .iter()
+            .filter_map(|b| b.counted_there.as_ref().map(
+                |c| serde_json::json!({"op_id": b.op_id, "value_raw": c.value, "block": c.block})
+            ))
+            .collect::<Vec<_>>()
+    )
+}
+
+/// The receiver's block noted with each transfer this reading handed over.
+pub(crate) fn handed_over_blocks(guardrails_json: &str) -> BTreeMap<String, u64> {
+    let v: serde_json::Value = serde_json::from_str(guardrails_json).unwrap_or_default();
+    v.get("in_flight_handed_over")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some((e.get("op_id")?.as_str()?.into(), e.get("block")?.as_u64()?)))
+        .collect()
 }
 
 /// The ops the live read listed but could not value, stored beside
@@ -233,10 +363,14 @@ pub(crate) fn in_flight_unvalued_json(entries: &[InFlightBridge]) -> serde_json:
 
 /// The op ids a live refresh listed as in flight but could not value.
 pub(crate) fn stored_unvalued_ops(guardrails_json: &str) -> std::collections::BTreeSet<String> {
+    stored_op_ids(guardrails_json, "in_flight_unvalued")
+}
+
+fn stored_op_ids(guardrails_json: &str, key: &str) -> std::collections::BTreeSet<String> {
     serde_json::from_str::<serde_json::Value>(guardrails_json)
         .ok()
         .and_then(|v| {
-            v.get("in_flight_unvalued")?.as_array().map(|a| {
+            v.get(key)?.as_array().map(|a| {
                 a.iter()
                     .filter_map(|id| id.as_str().map(str::to_string))
                     .collect()
@@ -261,33 +395,41 @@ pub(crate) fn stored_in_flight_unreadable(guardrails_json: &str) -> bool {
     valuation_bad || unvalued_bad
 }
 
-/// A bridge op of `machine` left flight (any closed status) after the snapshot,
+/// A transfer `machine`'s wallet sent (`own_transfer`) left flight (any closed status) after the snapshot,
 /// and the snapshot stored no value for it, so it cannot be counted exactly once.
-/// An unreadable ledger answers `true`.
+/// An unreadable ledger or sender answers `true`.
 fn settled_since_without_stored_value(
     store: &Mutex<IndexerStore>,
     machine: &str,
     since_unix: i64,
     stored: Option<&BTreeMap<String, Signed>>,
 ) -> bool {
-    let ops = match store.lock().unwrap().operations_of_kind("bridge") {
+    let store = store.lock().unwrap();
+    let ops = match store.operations_of_kind("bridge") {
         Ok(ops) => ops,
         Err(_) => return true,
     };
     ops.iter().any(|op| {
-        op.machine == machine
-            && op.updated_unix > since_unix
+        op.updated_unix > since_unix
             && !crate::reliability::is_resolvable(&op.status)
             && !stored.is_some_and(|m| m.contains_key(&op.id))
+            && store.own_transfer(op, machine).unwrap_or(true)
     })
 }
 
 /// The per-op in-flight values a live refresh stored with its snapshot; `None`
 /// for older snapshots or an unreadable entry.
 pub(crate) fn stored_in_flight_values(guardrails_json: &str) -> Option<BTreeMap<String, Signed>> {
+    stored_op_values(guardrails_json, "in_flight_valuation")
+}
+
+pub(crate) fn stored_op_values(
+    guardrails_json: &str,
+    key: &str,
+) -> Option<BTreeMap<String, Signed>> {
     let v: serde_json::Value = serde_json::from_str(guardrails_json).ok()?;
     let mut out = BTreeMap::new();
-    for e in v.get("in_flight_valuation")?.as_array()? {
+    for e in v.get(key)?.as_array()? {
         out.insert(
             e.get("op_id")?.as_str()?.to_string(),
             serde_json::from_value(e.get("value_raw")?.clone()).ok()?,
@@ -328,7 +470,8 @@ pub(crate) fn apply_stored_in_flight(
 
 /// Whether a transfer has landed for `machine` since `since_unix`, credited into
 /// its network or refunded to it as the sender; the snapshot then misses those
-/// funds, so the next read must be live. Ops-table only; an unreadable row counts as nothing.
+/// funds, so the next read must be live. Times are whole seconds, and the same second counts:
+/// one reading too many at most. Ops-table only; an unreadable row counts as nothing.
 pub(crate) fn transfer_landed_since(
     store: &Mutex<IndexerStore>,
     machine: &str,
@@ -337,24 +480,70 @@ pub(crate) fn transfer_landed_since(
 ) -> bool {
     use crate::bridges::BridgeState;
     let chain_id = crate::chain::chain_id_for(chain);
-    let ops = match store.lock().unwrap().operations_of_kind("bridge") {
+    let store = store.lock().unwrap();
+    let ops = match store.operations_of_kind("bridge") {
         Ok(ops) => ops,
         // An unreadable ledger or row could be hiding a landing: re-read.
         Err(_) => return true,
     };
+    // A sender that can't be looked up is treated as a row that can't be read.
+    let own = |op: &crate::indexer::store::OperationRow| {
+        store
+            .own_transfer(op, machine)
+            .unwrap_or(!crate::reliability::is_resolvable(&op.status))
+    };
     ops.iter()
-        .filter(|op| op.updated_unix > since_unix)
+        .filter(|op| op.updated_unix >= since_unix)
         .any(
             |op| match serde_json::from_str::<crate::bridges::PendingBridge>(&op.detail_json) {
                 Ok(p) => match p.state {
-                    BridgeState::Credited => chain_id.is_some_and(|id| id == p.dest_chain_id),
-                    BridgeState::Refunded => op.machine == machine,
+                    // Landed here, or this Safe's own send left after the reading and has settled.
+                    BridgeState::Credited => {
+                        chain_id.is_some_and(|id| id == p.dest_chain_id)
+                            || (p.sent_unix >= since_unix && own(op))
+                    }
+                    BridgeState::Refunded => own(op),
                     // This Safe's own send recorded after the reading: the saved balances may still hold what left.
-                    _ => op.machine == machine && p.sent_unix > since_unix,
+                    _ => p.sent_unix >= since_unix && own(op),
                 },
                 Err(_) => !crate::reliability::is_resolvable(&op.status),
             },
         )
+}
+
+/// Whether `row` carries the time its reading began. Earlier versions stamped the end, and
+/// saved no list of sends still in the balances.
+#[cfg(feature = "write")]
+pub(crate) fn dated_at_start(row: &SnapshotRow) -> bool {
+    serde_json::from_str::<serde_json::Value>(&row.guardrails_json)
+        .is_ok_and(|g| g.get("in_flight_in_balances").is_some_and(|v| v.is_array()))
+}
+
+/// Whether a new reading of `row`'s Safe would count a transfer that `row` can't: one that
+/// landed here or left after it ([`transfer_landed_since`]), one that settled without a stored
+/// value, or one `row` left out as still in its balances whose block is known by now: mined
+/// since, or before `row` without a proof at the time. An unmined send asks for nothing.
+pub(crate) fn reading_misses_a_transfer(
+    store: &Mutex<IndexerStore>,
+    row: &SnapshotRow,
+    chain: &str,
+) -> bool {
+    if transfer_landed_since(store, &row.machine, chain, row.ts_unix)
+        || settled_since_without_stored_value(
+            store,
+            &row.machine,
+            row.ts_unix,
+            stored_in_flight_values(&row.guardrails_json).as_ref(),
+        )
+    {
+        return true;
+    }
+    let held = stored_op_ids(&row.guardrails_json, "in_flight_in_balances");
+    !held.is_empty()
+        && parsed_pending_bridges(store, &row.machine)
+            .0
+            .iter()
+            .any(|(id, p)| held.contains(id) && p.sent_block.is_some())
 }
 
 /// Rebuild the `bridges_in_flight` doc entries from the ops table only (no chain
@@ -380,13 +569,25 @@ pub fn in_flight_entries(
 /// refusing an unknown scale). An unpriceable in-flight token is NEVER silently
 /// dropped: it still appears in the returned entries list, and a warning
 /// names the token + amount so the operator sees what NAV is missing.
+///
+/// `at` is the block the balances were read at. A send mined after it is still in
+/// those balances, so it gets no credit; prices and decimals are read there too.
+/// The last value names the sends that got none for that reason, or because nothing proves
+/// yet that they left: the balances may still hold them.
 pub async fn in_flight_credit(
     store: &Mutex<IndexerStore>,
     machine: &str,
     provider: &RootProvider,
     module: Address,
     acct_ccy: Address,
-) -> (U256, Vec<InFlightBridge>, Vec<String>, bool) {
+    at: u64,
+) -> (
+    U256,
+    Vec<InFlightBridge>,
+    Vec<String>,
+    bool,
+    std::collections::BTreeSet<String>,
+) {
     let (mut parsed, mut warnings, complete) = parsed_pending_bridges(store, machine);
     // A send with its hash but no block yet (just broadcast) is confirmed from its
     // own receipt on this chain: mined and successful means the money has left the Safe.
@@ -427,7 +628,8 @@ pub async fn in_flight_credit(
                 ));
                 false
             } else {
-                true
+                // Mined after the reading's block: the balances still hold the amount.
+                p.sent_block.is_none_or(|sent| sent <= at)
             }
         })
         .cloned()
@@ -458,18 +660,34 @@ pub async fn in_flight_credit(
         }
         // A guessed scale is a 10^12 error on a 6-dp token. An unreadable scale means
         // the token is unpriced, never priced at 18.
-        let decimals = match IERC20::new(token, provider).decimals().call().await {
+        let decimals = match IERC20::new(token, provider)
+            .decimals()
+            .block(at.into())
+            .call()
+            .await
+        {
             Ok(d) => d,
             Err(e) => {
                 factor.insert(token, None);
                 tracing::warn!(?token, error = %e, "decimals() unreadable — token left unpriced");
+                warnings.push(format!(
+                    "in-flight bridge token {token:?} (amount raw {amt}) excluded from NAV: its decimals could not be read"
+                ));
                 continue;
             }
         };
         let priced = if acct_ccy == Address::ZERO {
-            oracle.getReferencePrice(token).call().await
+            oracle
+                .getReferencePrice(token)
+                .block(at.into())
+                .call()
+                .await
         } else {
-            oracle.getPrice(token, acct_ccy).call().await
+            oracle
+                .getPrice(token, acct_ccy)
+                .block(at.into())
+                .call()
+                .await
         };
         match priced {
             Ok(price) => {
@@ -495,7 +713,12 @@ pub async fn in_flight_credit(
     // on the cache path always does.
     let credited_ids: std::collections::BTreeSet<&str> =
         credited.iter().map(|(id, _)| id.as_str()).collect();
-    let entries: Vec<InFlightBridge> = parsed
+    let held = parsed
+        .iter()
+        .filter(|(id, p)| !p.state.is_terminal() && !credited_ids.contains(id.as_str()))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut entries: Vec<InFlightBridge> = parsed
         .iter()
         .filter(|(_, p)| !p.state.is_terminal())
         .map(|(id, p)| {
@@ -532,7 +755,13 @@ pub async fn in_flight_credit(
         })
         .collect();
 
-    (credit, entries, warnings, complete)
+    // Only what is credited here can be handed over; a held one is still in the balances.
+    let mut counted = counted_at_destination(store, &parsed);
+    counted.retain(|id, _| credited_ids.contains(id.as_str()));
+    let handed_over = hand_over_counted(&mut entries, &counted);
+    let credit = credit.saturating_sub(handed_over.abs());
+
+    (credit, entries, warnings, complete, held)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -880,7 +1109,9 @@ pub fn last_refresh_failure(machine: &str) -> Option<String> {
 /// relay these sentences.
 pub fn refresh_failure_words(e: &crate::Error) -> String {
     let text = e.to_string();
-    if text.contains(INVENTORY_SYNC_FAILED) {
+    if own_store_failed(e) {
+        "its balances couldn't be read".into()
+    } else if text.contains(INVENTORY_SYNC_FAILED) {
         "its network connection couldn't read the Safe's past activity".into()
     } else if text.contains("took longer than") {
         "reading it took too long".into()
@@ -929,6 +1160,11 @@ pub fn catch_up_progress_this_run(
     (at >= start).then_some((at, head))
 }
 
+/// Whether the event sync failed on Orbit's own store, which says nothing about the network.
+fn own_store_failed(e: &crate::Error) -> bool {
+    matches!(e, Error::Internal(_)) && e.to_string().contains(INVENTORY_SYNC_FAILED)
+}
+
 /// What a fresh portfolio read that failed says. `progress` is
 /// [`catch_up_progress_this_run`], used only when the failure was the catch-up
 /// itself or the time limit. `saved_unix` is the saved reading, when there is one.
@@ -948,6 +1184,20 @@ pub fn fresh_read_failure(
     saved_unix: Option<i64>,
 ) -> FreshReadFailure {
     let text = error.to_string();
+    if own_store_failed(error) {
+        return match saved_unix {
+            Some(ts) => FreshReadFailure::Warn(
+                format!(
+                    "{} They couldn't be refreshed just now. Refresh to try again.",
+                    saved_balances_from(ts)
+                ),
+                Some(format!("{TECHNICAL_NOTE}{}", crate::redact::no_urls(&text))),
+            ),
+            None => FreshReadFailure::Fail(format!(
+                "The balances of `{machine}` couldn't be read, and none are saved yet. Refresh to try again."
+            )),
+        };
+    }
     let past_activity = text.contains(INVENTORY_SYNC_FAILED);
     let progress = progress.filter(|_| past_activity || text.contains("took longer than"));
     match (saved_unix, progress) {
@@ -1618,8 +1868,7 @@ async fn refresh_snapshot_unrecorded(
     // An endpoint set's chain id is read once per process (a match is remembered;
     // a mismatch or no answer never is).
     if !batched_reads::chain_known(endpoints, expected_chain) {
-        if provider
-            .get_chain_id()
+        if crate::chain::read_cache::chain_id(provider)
             .await
             .map_err(|e| Error::Rpc(format!("Portfolio chain identity unavailable: {e}")))?
             != expected_chain
@@ -1647,7 +1896,15 @@ async fn refresh_snapshot_unrecorded(
             .flatten()
         {
             Some(rec) => Some(rec),
-            None => return Err(Error::Rpc(format!("{INVENTORY_SYNC_FAILED}: {e}"))),
+            None => {
+                let text = format!("{INVENTORY_SYNC_FAILED}: {e}");
+                // Only a failed connection stays one: the poller may pause the network for it, and
+                // an error of Orbit's own store says nothing about the network.
+                return Err(match e {
+                    Error::Rpc(_) => Error::Rpc(text),
+                    _ => Error::Internal(eyre::eyre!("{text}")),
+                });
+            }
         },
     };
     let _ = poll_interval_s;
@@ -1660,6 +1917,9 @@ async fn refresh_snapshot_unrecorded(
     }
     let module = IMakinaXModule::new(cfg.module, provider);
 
+    // The reading's time is taken before its block, not when it ends: a transfer that
+    // lands while the rest is read is newer than the reading (`transfer_landed_since`).
+    let read_at = Utc::now();
     let block = provider
         .get_block_number()
         .await
@@ -2352,8 +2612,8 @@ async fn refresh_snapshot_unrecorded(
     }
 
     // ── In-flight bridge sends: virtual balance until credited/refunded ─
-    let (in_flight, bridges_in_flight, in_flight_warnings, bridges_readable) =
-        in_flight_credit(store, machine, provider, cfg.module, acct_ccy).await;
+    let (in_flight, bridges_in_flight, in_flight_warnings, bridges_readable, held_in_balances) =
+        in_flight_credit(store, machine, provider, cfg.module, acct_ccy, block).await;
     credit += in_flight;
     warnings.extend(in_flight_warnings);
 
@@ -2395,7 +2655,7 @@ async fn refresh_snapshot_unrecorded(
     let doc = PortfolioDoc {
         machine: machine.to_string(),
         chain: cfg.chain.clone(),
-        as_of: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        as_of: read_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         block,
         data_age_seconds: 0,
         nav: Nav {
@@ -2436,12 +2696,15 @@ async fn refresh_snapshot_unrecorded(
     .map_err(|e| Error::Rpc(format!("Cannot encode snapshot identity: {e}")))?;
     // The value each in-flight op contributed to THIS NAV, so a cached read can
     // value transit and subtract an op that has since landed.
-    stored_guardrails["in_flight_valuation"] = in_flight_valuation_json(&doc.bridges_in_flight);
+    stored_guardrails["in_flight_valuation"] =
+        in_flight_valuation_json(&doc.bridges_in_flight, &held_in_balances);
+    stored_guardrails["in_flight_handed_over"] = handed_over_json(&doc.bridges_in_flight);
     stored_guardrails["in_flight_unvalued"] = in_flight_unvalued_json(&doc.bridges_in_flight);
+    stored_guardrails["in_flight_in_balances"] = serde_json::json!(held_in_balances);
     let row = SnapshotRow {
         machine: machine.to_string(),
         block,
-        ts_unix: now.timestamp(),
+        ts_unix: read_at.timestamp(),
         nav: doc.nav.amount.clone(),
         nav_currency: ccy_symbol,
         nav_decimals: Some(ccy_decimals),
@@ -2453,6 +2716,7 @@ async fn refresh_snapshot_unrecorded(
     // Short lock; never held across an await.
     {
         let guard = store.lock().unwrap();
+        guard.still_history_of(machine, cfg)?;
         guard.insert_snapshot(&row)?;
         // Persist which selectors resolved, so interface-version drift is diagnosable from health_check.
         guard.upsert_interface(&crate::indexer::InterfaceRow {
@@ -2578,11 +2842,9 @@ pub fn doc_from_snapshot(
     let (mut bridges_in_flight, bridge_warnings, bridges_readable) =
         in_flight_entries(store, &row.machine);
     warnings.extend(bridge_warnings);
-    let landed_credit = apply_stored_in_flight(
-        &mut bridges_in_flight,
-        stored_in_flight_values(&row.guardrails_json).as_ref(),
-        row.ts_unix,
-    );
+    let stored_values = stored_in_flight_values(&row.guardrails_json);
+    let mut landed_credit =
+        apply_stored_in_flight(&mut bridges_in_flight, stored_values.as_ref(), row.ts_unix);
     let stored_unreadable = stored_in_flight_unreadable(&row.guardrails_json);
     let settled_unstored = settled_since_without_stored_value(
         store,
@@ -2590,12 +2852,49 @@ pub fn doc_from_snapshot(
         row.ts_unix,
         stored_in_flight_values(&row.guardrails_json).as_ref(),
     );
+    let in_balances = stored_op_ids(&row.guardrails_json, "in_flight_in_balances");
+    for e in bridges_in_flight
+        .iter_mut()
+        .filter(|e| in_balances.contains(&e.op_id))
+    {
+        e.value_raw = Some(Signed::ZERO);
+        e.valuation_complete = Some(true);
+    }
     let unvalued = stored_unvalued_ops(&row.guardrails_json);
     for e in bridges_in_flight
         .iter_mut()
         .filter(|e| unvalued.contains(&e.op_id))
     {
         e.valuation_complete = Some(false);
+    }
+    // An arrived transfer this reading credits is taken out once the receiving Safe's latest
+    // reading holds it. One this reading had already handed over is put back while it doesn't: a
+    // slow connection can answer later from an older block. Either way it counts exactly once.
+    if bridges_in_flight.iter().any(|e| e.arrived) {
+        let mut counted =
+            counted_at_destination(store, &parsed_pending_bridges(store, &row.machine).0);
+        let credited_here = |id: &str| {
+            !in_balances.contains(id) && stored_values.as_ref().is_some_and(|s| s.contains_key(id))
+        };
+        counted.retain(|id, _| credited_here(id));
+        landed_credit = landed_credit + hand_over_counted(&mut bridges_in_flight, &counted);
+        let handed_over =
+            stored_op_values(&row.guardrails_json, "in_flight_handed_over").unwrap_or_default();
+        for e in bridges_in_flight
+            .iter_mut()
+            .filter(|e| credited_here(&e.op_id))
+        {
+            let Some(value) = handed_over.get(&e.op_id) else {
+                continue;
+            };
+            match e.counted_there.as_mut() {
+                Some(there) => there.value = *value,
+                None => {
+                    e.value_raw = Some(*value);
+                    landed_credit = landed_credit - *value;
+                }
+            }
+        }
     }
 
     // Exposure netting needs the accounting scale, a chain constant this path does
@@ -2917,11 +3216,13 @@ mod tests {
                 );
             }
         }
-        let sent = sample_pending_bridge(
+        let mut sent = sample_pending_bridge(
             &format!("{token:?}"),
             "10000000000000000",
             crate::bridges::BridgeState::Sent,
         );
+        // Mined before the readings below, so their balances no longer hold it.
+        sent.sent_block = Some(5);
         insert_bridge_op(
             &store,
             "unpriced-bridge",
@@ -3369,8 +3670,8 @@ mod tests {
         let provider = alloy::providers::ProviderBuilder::new()
             .connect_mocked_client(rpc)
             .erased();
-        let (credit, bridges, warnings, complete) =
-            in_flight_credit(&store, "m1", &provider, Address::ZERO, Address::ZERO).await;
+        let (credit, bridges, warnings, complete, _) =
+            in_flight_credit(&store, "m1", &provider, Address::ZERO, Address::ZERO, 100).await;
         assert!(
             !complete,
             "fresh reads also preserve the missing-ledger boundary"
@@ -3470,8 +3771,8 @@ mod tests {
             );
             p.settled_by = noted.map(str::to_string);
             insert_bridge_op(&store, id, "m1", &serde_json::to_string(&p).unwrap());
-            let (credit, entries, _, readable) =
-                in_flight_credit(&store, "m1", &provider, Address::ZERO, acct_ccy).await;
+            let (credit, entries, _, readable, _) =
+                in_flight_credit(&store, "m1", &provider, Address::ZERO, acct_ccy, 100).await;
             assert_eq!(credit, U256::from(expected), "{id} {noted:?}");
             assert_eq!(entries.len(), 1, "still listed");
             assert_eq!(entries[0].valuation_complete, Some(true));
@@ -3524,8 +3825,8 @@ mod tests {
             .parse()
             .unwrap();
 
-        let (credit, entries, warnings, _) =
-            in_flight_credit(&store, "m1", &provider, module, acct_ccy).await;
+        let (credit, entries, warnings, _, _) =
+            in_flight_credit(&store, "m1", &provider, module, acct_ccy, 100).await;
         assert_eq!(credit, U256::from(1000u64));
         assert_eq!(
             entries.len(),
@@ -3583,12 +3884,13 @@ mod tests {
                 mock.push_failure_msg("upstream unavailable");
             }
             let provider = ProviderBuilder::new().connect_mocked_client(mock).erased();
-            let (credit, entries, warnings, _) = in_flight_credit(
+            let (credit, entries, warnings, _, _) = in_flight_credit(
                 &store,
                 "m1",
                 &provider,
                 Address::repeat_byte(3),
                 Address::ZERO,
+                100,
             )
             .await;
             assert_eq!(credit, U256::ZERO);
@@ -3637,8 +3939,8 @@ mod tests {
             .parse()
             .unwrap();
 
-        let (credit, entries, warnings, _) =
-            in_flight_credit(&store, "m1", &provider, module, acct_ccy).await;
+        let (credit, entries, warnings, _, _) =
+            in_flight_credit(&store, "m1", &provider, module, acct_ccy, 100).await;
         assert_eq!(
             credit,
             U256::ZERO,
@@ -3673,8 +3975,8 @@ mod tests {
             .parse()
             .unwrap();
 
-        let (credit, entries, warnings, _) =
-            in_flight_credit(&store, "m1", &provider, module, acct_ccy).await;
+        let (credit, entries, warnings, _, _) =
+            in_flight_credit(&store, "m1", &provider, module, acct_ccy, 100).await;
         assert_eq!(credit, U256::ZERO);
         assert!(entries.is_empty());
         assert_eq!(warnings.len(), 1);
@@ -3832,8 +4134,13 @@ mod tests {
             value_raw: Some(Signed::credit(U256::from(v))),
             valuation_complete: Some(complete),
             tracking_gap: None,
+            arrived: false,
+            counted_there: None,
         };
-        let json = in_flight_valuation_json(&[entry("op-a", 7, true), entry("op-b", 0, false)]);
+        let json = in_flight_valuation_json(
+            &[entry("op-a", 7, true), entry("op-b", 0, false)],
+            &Default::default(),
+        );
         let g = serde_json::json!({ "in_flight_valuation": json }).to_string();
         let stored = stored_in_flight_values(&g).unwrap();
         assert_eq!(stored.len(), 1);

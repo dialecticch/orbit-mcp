@@ -499,7 +499,7 @@ fn an_approved_or_waiting_review_reads_the_safe_again_before_its_recheck() {
         .find("let mut sim = simulate(")
         .expect("its re-simulation");
     let recheck = approved
-        .find("let policy = policy_for(")
+        .find("let mut policy = policy_for(")
         .expect("its recheck");
     assert!(
         refresh < resimulation && resimulation < recheck,
@@ -518,7 +518,7 @@ fn an_approved_move_is_checked_and_confirmed_like_a_direct_one() {
             .unwrap_or_else(|| panic!("the approved path has no {what}"))
     };
     let order = [
-        at("let policy = policy_for("),
+        at("let mut policy = policy_for("),
         at("core_transfer::gather("),
         at(".renew_claim("),
         at("run_execute("),

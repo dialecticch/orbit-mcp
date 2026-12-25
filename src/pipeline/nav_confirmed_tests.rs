@@ -11,11 +11,12 @@ use crate::onboard::{
 use crate::portfolio::{Signed, confirmed_nav::NavInputs};
 use alloy::sol_types::{SolCall as _, SolValue as _};
 
-const SAFE: Address = Address::repeat_byte(0x5a);
+pub(super) const SAFE: Address = Address::repeat_byte(0x5a);
 const MODULE: Address = Address::repeat_byte(0x6b);
-const USDC: Address = alloy::primitives::address!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
-const BLOCK: u64 = 100;
-const MACHINE: &str = "north";
+pub(super) const USDC: Address =
+    alloy::primitives::address!("833589fcd6edb6e08f4c7c32d4f71b54bda02913");
+pub(super) const BLOCK: u64 = 100;
+pub(super) const MACHINE: &str = "north";
 const ACTION: &str = "morpho.deposit_vault.Gauntlet WETH Balanced";
 
 fn usd(units: u64) -> U256 {
@@ -79,15 +80,15 @@ fn answer_nav(s: &Stub, inputs: &NavInputs) {
         .insert((MODULE, batch.data.clone()), values.abi_encode());
 }
 
-struct World {
-    ctx: PipelineCtx,
-    cfg: MachineConfig,
-    configured: Stub,
-    reference: Stub,
+pub(super) struct World {
+    pub(super) ctx: PipelineCtx,
+    pub(super) cfg: MachineConfig,
+    pub(super) configured: Stub,
+    pub(super) reference: Stub,
     inputs: NavInputs,
 }
 
-async fn world() -> World {
+pub(super) async fn world() -> World {
     let configured = rpc::state(BLOCK, 0x11);
     let reference = rpc::state(BLOCK, 0x11);
     base(&configured);
@@ -168,7 +169,7 @@ fn call() -> CallSpec {
     }
 }
 
-fn built() -> BuiltCall {
+pub(super) fn built() -> BuiltCall {
     BuiltCall {
         to: MODULE,
         data: Default::default(),
@@ -181,7 +182,7 @@ fn built() -> BuiltCall {
     }
 }
 
-fn sim() -> SimulationResult {
+pub(super) fn sim() -> SimulationResult {
     SimulationResult {
         core_writer: None,
         gas_budget: None,
@@ -532,13 +533,13 @@ fn the_hypercore_value_is_added_to_the_confirmed_nav_at_the_facts_block() {
     );
 }
 
-/// The one NAV policy_for has (the gathered, confirmed one) is what both the
+/// The one NAV policy_with (the body of policy_for) has (the gathered, confirmed one) is what both the
 /// concentration cap and the breaker read.
 #[test]
 fn policy_reads_only_the_gathered_nav() {
     const SRC: &str = include_str!("mod.rs");
     let prod = SRC.split("\n#[cfg(test)]\nmod ").next().unwrap_or(SRC);
-    let start = prod.find("pub async fn policy_for(").unwrap();
+    let start = prod.find("\nasync fn policy_with(").unwrap();
     let body = &prod[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
     let flat: String = body.split_whitespace().collect();

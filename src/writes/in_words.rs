@@ -1102,7 +1102,7 @@ pub fn lead_fields(
         ),
     ];
     if let Some(obj) = value.as_object_mut() {
-        for key in ["ready_to_execute", "next"] {
+        for key in ["ready_to_execute", "next", "earlier_send_open"] {
             if let Some(v) = obj.remove(key) {
                 lead.push((key, v));
             }
@@ -1194,7 +1194,7 @@ fn stated_line(s: &Stated, symbol: Option<&str>, decimals: u8, worth: Worth) -> 
     let name = safe_label(&s.param).unwrap_or_else(|| "the amount".into());
     format!(
         "Orbit read {name} as {raw} in the token's smallest units, which is {mv}. Amounts are \
-         given in those units ({decimals} decimals for this token): check it is the amount you meant.",
+         given in those units ({decimals} decimals for this token).",
         raw = s.raw,
     )
 }
@@ -2644,6 +2644,8 @@ mod tests {
         );
         assert!(line.contains("0.00002 USDC (less than $0.01)"), "{line}");
         assert!(line.contains("6 decimals"), "{line}");
+        // The run may have failed for another reason: the amount is stated, not blamed.
+        assert!(!line.contains("you meant"), "{line}");
         let ok = stated_line(
             &Stated {
                 raw: U256::from(20_000_000u64),

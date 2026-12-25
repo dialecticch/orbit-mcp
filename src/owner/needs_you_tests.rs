@@ -513,3 +513,45 @@ fn a_market_order_is_never_titled_a_limit_order_and_its_stop_is_shown() {
         "{lines:?}"
     );
 }
+
+/// The line saved with a send after its review: amounts in units, and what isn't known said so.
+#[cfg(feature = "write")]
+#[test]
+fn a_reviews_words_carry_its_amounts() {
+    let words = |spec: Value| {
+        let mut c = review("pc_w", spec.clone(), "", "confirm", "mainnet", 100);
+        c.call_spec_json = spec.to_string();
+        review_words(&c, "base", &Fixed)
+    };
+    assert_eq!(words(swap()), "Swap 300 USDC for NVDAc");
+    let order = words(
+        json!({"kind": "harvest", "action": "hyperliquid.place_limit_order.BTC",
+        "params": {"is_buy": true, "sz": "10000000", "limit_px": "300000000000", "tif": "3"}}),
+    );
+    for part in ["size 0.1", "price limit 3000"] {
+        assert!(order.contains(part), "{part}: {order}");
+    }
+    let bridge = words(json!({"kind": "bridge", "order": {"input_token": USDC,
+        "input_amount": "5000000", "recipient": "0xaa", "dest_chain": "mainnet"}}));
+    assert_eq!(
+        bridge,
+        "Move money to another network, 5 USDC, to 0xaa on mainnet"
+    );
+    let deposit = words(
+        json!({"kind": "manage_position", "mgmt_action": "morpho.deposit.usdc",
+        "mgmt_params": {"amount": "7", "min_shares": "1"}}),
+    );
+    assert!(deposit.contains(", 7 (raw value"), "{deposit}");
+    assert!(!deposit.contains("shares"), "{deposit}");
+    // A minimum next to the amount is not a second amount being moved.
+    let withdraw = words(
+        json!({"kind": "manage_position", "mgmt_action": "morpho.deposit.usdc",
+        "mgmt_params": {"amount": "7", "min_amount_out": "6"}}),
+    );
+    assert!(withdraw.contains(", 7 (raw value"), "{withdraw}");
+    assert!(
+        withdraw.contains("min amount out: 6 (raw value"),
+        "{withdraw}"
+    );
+    assert!(!withdraw.contains(", 6 "), "{withdraw}");
+}

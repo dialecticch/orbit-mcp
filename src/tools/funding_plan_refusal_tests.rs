@@ -99,7 +99,7 @@ async fn a_low_agent_wallet_refuses_the_plan_with_source_gas_short() {
     };
     let e = f
         .service
-        .plan_gas_route_capped(&f.routes, args, |_, _, _| async { None }, None, None)
+        .plan_gas_route_capped(&f.routes, args, |_, _, _| async { None }, None, None, None)
         .await
         .unwrap_err();
     let refused = route_refused("HyperEVM", e).to_mcp();
@@ -136,5 +136,28 @@ fn a_gas_move_short_on_its_source_names_the_owners_funding_step() {
     assert_eq!(
         f["amount"],
         crate::gas_route::native_units("base", short.need)
+    );
+}
+
+/// "Above the plan you approved" never stands alone: that nothing was sent follows, and either the
+/// time of the next check or that the agent has to check again.
+#[test]
+fn a_step_above_the_plan_says_that_nothing_was_sent() {
+    let why = "Network fees on HyperEVM are unusually high right now, above the plan you approved.";
+    let at = 1_800_000_000;
+    let step = above_plan_step("gas_route:hyperevm", why, Some(at));
+    assert_eq!(
+        step["why"],
+        format!(
+            "{why} Nothing was sent. Next check at {}.",
+            crate::tools::plan_fee_wait::time(at)
+        )
+    );
+    let step = above_plan_step("gas_route:hyperevm", why, None);
+    assert_eq!(
+        step["why"],
+        format!(
+            "{why} Nothing was sent. Check again later with the same plan; it goes on once costs are lower."
+        )
     );
 }

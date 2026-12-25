@@ -256,6 +256,33 @@ fn market_context_keeps_stale_and_refused_feeds_and_names_positions() {
     );
 }
 
+/// The short answer says how a position is left in one sentence, without the figures behind it, and
+/// nothing where there is nothing to say.
+#[test]
+fn market_context_keeps_how_a_position_is_left() {
+    let mut full = market_fixture();
+    let p = &mut full["package_feeds"][0]["positions"];
+    p[0]["exit_queue"] = json!({"usual_hours": 39, "as_of": "2026-12-23T15:00:00Z"});
+    p[0]["exit_mix"] = Value::Null;
+    p[0]["exit_words"] = "Leaving goes through a queue.".into();
+    p[0]["exit_minimum_note"] = "The minimum is checked only when you ask.".into();
+    for key in ["exit_queue", "exit_mix", "exit_words", "exit_minimum_note"] {
+        p[1][key] = Value::Null;
+    }
+    let short = short_of("get_market_context", json!({}), &full);
+    let p = &short["package_feeds"][0]["positions"];
+    assert_eq!(p[0]["exit_words"], "Leaving goes through a queue.");
+    assert_eq!(
+        p[0]["exit_minimum_note"],
+        "The minimum is checked only when you ask."
+    );
+    assert!(p[0].get("exit_queue").is_none() && p[0].get("exit_mix").is_none());
+    let said = p[1].as_object().unwrap();
+    assert!(!said.keys().any(|k| k.starts_with("exit_")), "{said:?}");
+    let detail = short_of("get_market_context", json!({"detail": true}), &full);
+    assert_eq!(detail, full);
+}
+
 #[test]
 fn list_actions_counts_accounting_and_keeps_names_and_units() {
     let full = json!({
@@ -513,4 +540,50 @@ fn a_refusal_or_another_answer_shape_is_never_shortened() {
     assert!(shorten("health_check", None, &json!({"ok": true})).is_none());
     assert!(shorten("get_market_context", None, &json!({"configured": false})).is_none());
     assert!(shorten("get_history", None, &portfolio_doc_fixture()).is_none());
+}
+
+/// The short package answer keeps every finding and what couldn't be checked; notes and optional
+/// checks are counted. An issue code nobody knows is a finding.
+#[test]
+fn a_short_package_answer_keeps_every_finding() {
+    let issue = |severity: &str, code: &str| json!({"severity": severity, "code": code});
+    let full = json!({"note": "n", "packages": [{
+        "package_id": "p", "healthy": false, "diagnostics": {"feed_state": "partial"},
+        "report": {"summary": "s", "layers": {"l3_feed": {
+            "issues": [
+                issue("hard", "a"), issue("warn", "served_undeclared"),
+                issue("info", "coverage_missing"), issue("info", "new_code"),
+                issue("info", "served_undeclared"),
+            ],
+            "unverified": ["could not read x"],
+            "not_run": ["deep check", "deep check 2"],
+            "not_checked_here": ["x"],
+            "no_identity_check": ["position 1"],
+            "a_new_list": ["y"],
+        }}},
+    }]});
+    let short = shorten("package_health", None, &full).unwrap();
+    let layer = &short["packages"][0]["report"]["layers"]["l3_feed"];
+    let codes: Vec<_> = layer["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        ["a", "served_undeclared", "coverage_missing", "new_code"]
+    );
+    assert_eq!(layer["notes_left_out"], json!(["served_undeclared"]));
+    // Only the named lists are counted; one added later stays.
+    assert_eq!(layer["not_checked_here"], json!({"count": 1}));
+    assert_eq!(layer["no_identity_check"], json!(["position 1"]));
+    assert_eq!(layer["a_new_list"], json!(["y"]));
+    assert_eq!(layer["unverified"], json!(["could not read x"]));
+    assert_eq!(layer["not_run"], json!({"count": 2}));
+    assert_eq!(
+        short["packages"][0]["diagnostics"],
+        full["packages"][0]["diagnostics"]
+    );
+    assert!(short["left_out"].as_str().unwrap().contains("detail=true"));
 }

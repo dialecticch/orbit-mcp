@@ -137,7 +137,13 @@ async fn every_send_that_holds_a_nonce_settles_through_the_named_call() {
             let err = guardian_send(&f).await.unwrap_err();
             let data = nonce_slot::refusal_data(&err).unwrap_or_else(|| panic!("{case}: {err}"));
             assert_eq!(data["code"], "send_unresolved", "{case}");
-            assert_eq!(data["owner_words"], nonce_slot::HELD, "{case}");
+            // The payment to the protection wallet has its own place where a person settles it.
+            let words = if row.kind == "guardian_funding" {
+                nonce_slot::HELD_BY_PROTECTION
+            } else {
+                nonce_slot::HELD
+            };
+            assert_eq!(data["owner_words"], words, "{case}");
             assert_eq!(data["operation"]["id"], row.id, "{case}");
             assert_eq!(data["operation"]["kind"], row.kind, "{case}");
             let next = data["next"].as_str().unwrap();
@@ -148,6 +154,8 @@ async fn every_send_that_holds_a_nonce_settles_through_the_named_call() {
             assert!(next.contains("resolve_operation"), "{case}: {next}");
             if kind == "guardian_funding" {
                 assert!(next.contains("execute_operator_guardian_funding"), "{next}");
+            } else if kind != "execute" {
+                assert!(next.contains("get_gas_send_status"), "{next}");
             } else {
                 assert!(next.contains("list_incomplete_operations"), "{next}");
             }
@@ -177,8 +185,12 @@ async fn every_send_that_holds_a_nonce_settles_through_the_named_call() {
                         .unwrap();
                 }
                 Outcome::Dropped => {
-                    // While its nonce reads as used, "dropped" is not taken on a person's word.
-                    f.rpc.lock().unwrap().nonce = 8;
+                    // While its nonce reads as used, and not for good yet, "dropped" is not taken
+                    // on a person's word: this send may be what used it.
+                    {
+                        let mut rpc = f.rpc.lock().unwrap();
+                        (rpc.nonce, rpc.final_nonce) = (8, Some(7));
+                    }
                     let refused = resolve(&f, &row.id, "not_executed", "nonce 7 unused")
                         .await
                         .unwrap_err();

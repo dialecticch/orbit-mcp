@@ -2995,6 +2995,32 @@ pub(crate) fn leftover_ours(
     })
 }
 
+/// Whether `book`, read in full, shows that no order an entry of `entry_unix` can be about is open.
+///
+/// Any open stop-loss or take-profit counts, unless Orbit's own record shows it was placed after
+/// the entry. One that isn't in the record counts too: the record can have gaps, and an order the
+/// person placed looks the same.
+///
+/// An empty record shows nothing: then only the main market was read, and the record may be empty
+/// because it couldn't be written.
+///
+/// Known limit: only the venues in the record are read (`open_orders_across`).
+pub(crate) fn nothing_older_open(
+    placed: &std::collections::BTreeMap<u32, Placed>,
+    entry_unix: i64,
+    book: &[OpenRow],
+) -> bool {
+    let placed_at = |oid: u64| placed.values().find_map(|oids| oids.get(&oid).copied());
+    if placed.values().all(|oids| oids.is_empty()) {
+        return false;
+    }
+    let entry_s = u64::try_from(entry_unix).unwrap_or(u64::MAX);
+    !book.iter().any(|row| match placed_at(row.oid) {
+        Some(at_ms) => at_ms / 1_000 <= entry_s,
+        None => row.is_trigger,
+    })
+}
+
 /// The words for a cleanup that cancelled leftover orders.
 fn cleanup_words(rows: &[OpenRow], coin: &str) -> String {
     format!(
@@ -3058,6 +3084,41 @@ impl Service {
         // The moment the action is known to have executed. Only orders placed before it are ever cancelled.
         executed_now(outcome)
             && self.spawn_protection_sweep(machine, crate::reads::hypercore::now())
+    }
+
+    /// Settles the entries that said an order of Orbit's might still be open, once a read of the
+    /// open orders shows that none from then is ([`nothing_older_open`]). Nothing is read while there is no such entry.
+    pub(crate) async fn settle_checked_leftovers(&self) {
+        let settings = self.settings();
+        for (machine, cfg) in &settings.machines {
+            if crate::chain::chain_id_for(&cfg.chain) != Some(999) {
+                continue;
+            }
+            // The entries first, then the book: one written meanwhile waits for the next pass.
+            let rows = crate::reliability::unchecked_sweeps(
+                &self.inner.indexer.lock().unwrap_or_else(|p| p.into_inner()),
+                machine,
+            );
+            if rows.is_empty() {
+                continue;
+            }
+            let Ok(placed) = registry_read(&self.placed_registry(cfg.safe)) else {
+                continue;
+            };
+            let venue = HttpVenue { safe: cfg.safe };
+            let Ok(book) = open_orders_across(&venue, placed.keys().copied()).await else {
+                continue;
+            };
+            let over = rows
+                .into_iter()
+                .filter(|op| nothing_older_open(&placed, op.created_unix, &book))
+                .collect();
+            crate::reliability::settle_sweeps(
+                &self.inner.indexer.lock().unwrap_or_else(|p| p.into_inner()),
+                over,
+                "The stop-loss and take-profit orders open at the time are gone.",
+            );
+        }
     }
 
     /// The same clean-up for the actions reviews executed: an approval runs without this service,

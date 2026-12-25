@@ -745,7 +745,9 @@ mod tests {
         assert!(saved.saved);
         let notice = saved.notice.as_deref().unwrap();
         assert!(
-            notice.starts_with("Connection 2 doesn't read Hyperliquid account data"),
+            notice.starts_with(
+                "Connection 2 can't answer right now. Orbit uses your other connection"
+            ),
             "{notice}"
         );
         assert!(!notice.contains("127.0.0.1"));

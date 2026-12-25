@@ -22,6 +22,8 @@ pub mod connected_safe;
 pub mod context;
 pub mod copied_owners;
 pub mod corridor;
+#[cfg(feature = "write")]
+pub mod creation_sent;
 pub mod deploy;
 pub mod discover;
 pub mod driver;
@@ -72,6 +74,8 @@ pub mod setup_approval;
 pub mod setup_batch;
 pub mod setup_plan;
 pub mod setup_scope;
+#[cfg(feature = "write")]
+pub(crate) mod setup_send;
 pub mod subscribe;
 pub mod subscription_consent;
 #[cfg(feature = "write")]

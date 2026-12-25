@@ -266,6 +266,47 @@ async fn a_first_record_needs_the_references_to_agree() {
     assert_eq!(recorded(&f.ctx), None);
 }
 
+/// Only a wallet Orbit can't confirm as the user's gets the way out: for the user's own, that step
+/// would refuse.
+#[tokio::test]
+async fn only_an_unconfirmed_wallet_is_told_how_to_leave_orbit() {
+    let f = fixture(vec![attacker().address()], vec![], 0).await;
+    let way_out = "take it out of Orbit on this device";
+    let v = activate(&f.ctx, &attacker(), None).await.unwrap_err();
+    assert_eq!(v["error"], "owners_not_confirmed", "{v}");
+    assert!(!v["explanation"].as_str().unwrap().contains(way_out), "{v}");
+
+    let cfg = f.ctx.settings.machines.values().next().unwrap();
+    crate::onboard::connected_safe::mark(
+        &f.ctx.settings.state_dir(),
+        crate::chain::chain_id_for(&cfg.chain).unwrap(),
+        cfg.safe,
+        &[attacker().address()],
+    )
+    .unwrap();
+    let v = activate(&f.ctx, &attacker(), None).await.unwrap_err();
+    assert_eq!(v["error"], "owners_not_confirmed", "{v}");
+    assert_eq!(v["retryable"], true, "{v}");
+    let words = v["explanation"].as_str().unwrap();
+    assert!(words.contains("If this wallet isn't yours"), "{words}");
+    assert!(words.contains(way_out), "{words}");
+
+    // Limits existed: that step would refuse, so nothing points to it.
+    let global = f.ctx.mandates.global_mandate_path();
+    let marker = crate::policy::ever_governed::marker_beside(global);
+    std::fs::write(marker, "first_recorded_unix = 1\n").unwrap();
+    let refused = crate::owner::owner_pin_gate::pinned_owners(
+        &f.ctx,
+        "north",
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err();
+    let v = refused.fields("north");
+    assert_eq!(v["error"], "owners_not_confirmed", "{v}");
+    assert!(!v["explanation"].as_str().unwrap().contains(way_out), "{v}");
+}
+
 /// The configured connection is never the source of a record: even when it
 /// is the only thing that answers, nothing is recorded from it.
 #[tokio::test]

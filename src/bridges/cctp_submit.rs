@@ -291,6 +291,7 @@ impl<'a> Claimer<'a> {
             &configured,
             crate::onboard::reference_reads::Tuning::from_fork(&self.settings.fork),
             true,
+            false,
         )
         .await
         {

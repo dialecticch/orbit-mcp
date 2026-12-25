@@ -14,6 +14,7 @@ import {safeQueueUrl,chainKeyForId} from '../wizard/safeApp';
 import {CheckoutHost,checkoutScope,removePackagesNow,stageCheckoutIntent,type CheckoutProgress} from './checkoutHost';
 import {checkoutArgs,checkoutComplete,checkoutDraftMatches,type CheckoutDraft,type CheckoutReview,type CheckoutReviewState} from './PendingChangesPanel';
 import {chainName} from './ChainIcon';
+import {walletLabels} from './OwnerShell';
 import {confirmedIntent,dropHeld,heldRemovals,holdRemoval,type HeldRemoval} from './changesHold';
 import {LOCAL_REASONS,OPENABLE_BLOCKS,PAID_UNAVAILABLE_REASON,PLAN_ACTIVATING_REASON,REMOVE_NOW_REASON,confirmedIds,currentStep,draftItemLabel,flowStarted,OUTCOME_WORDS,packageRefusal,pendingFromDrafts,positionValue,proposalOutcome,refusalSentence,safeTimeline,signatureSettledWords,startBlocked,stepTag,stepWhat,trayPlan,traySummary,type ItemOutcome,type PlanGate,type TimelineLine,type TrayItem,type TrayPlan,type TrayStep,confirmFlag} from './changesModel';
 import type {OwnerRoute,SafeScope} from './ownerNavigation';
@@ -38,7 +39,7 @@ export function doneRows<T extends {label:string;outcome:string;after?:string|nu
  const seen=new Set<string>();
  return rows.filter(r=>{const k=`${r.label}\u0000${r.outcome}\u0000${r.after??''}`;if(seen.has(k))return false;seen.add(k);return true;});
 }
-interface SafeRow {name:string;chain:string;safe:string;module:string}
+interface SafeRow {name:string;display_name?:string|null;chain:string;safe:string;module:string}
 const net=(n:string|null|undefined)=>n?chainName(n):'';
 const FAILED='That didn’t go through. Nothing changed. Check again in a moment.';
 /** A plan payment that already started on chain (approved in the wallet, or a payment being confirmed) can't be
@@ -231,11 +232,11 @@ function ChangedWarning({changed,checked,onToggle}:{changed:readonly ChangedPosi
   <label className="v-ack"><input type="checkbox" checked={checked} onChange={e=>onToggle(e.target.checked)}/> I’ve read what changes</label>
  </div>;
 }
-function StepCard({step,n,state,children,showItems=true,onRemove,busy=false,warn}:{step:TrayStep;n:number;state:'todo'|'now'|'done';children?:ReactNode;showItems?:boolean;onRemove?:(i:TrayItem)=>void;busy?:boolean;warn?:ReactNode}) {
+function StepCard({step,walletName,n,state,children,showItems=true,onRemove,busy=false,warn}:{step:TrayStep;/** Named when two wallets share a network: which one this step changes. */walletName?:string|null;n:number;state:'todo'|'now'|'done';children?:ReactNode;showItems?:boolean;onRemove?:(i:TrayItem)=>void;busy?:boolean;warn?:ReactNode}) {
  return <section className={`v-card v-step ${state}`} data-step={step.kind} data-step-id={step.id} aria-labelledby={`step-${step.id}`} aria-current={state==='now'?'step':undefined}>
   <div className="v-step-head">
    <span className="v-step-n" aria-hidden="true">{state==='done'?<Icon name="check"/>:n}</span>
-   <div className="v-step-what"><h2 id={`step-${step.id}`}>{step.title}</h2><p className="v-muted v-small">{stepWhat(step)}</p></div>
+   <div className="v-step-what"><h2 id={`step-${step.id}`}>{step.title}</h2>{walletName&&<p className="v-small" data-step-wallet><strong>{walletName}</strong></p>}<p className="v-muted v-small">{stepWhat(step)}</p></div>
    <span className="v-tag">{state==='done'?'Done':stepTag(step.kind,step.reason)}</span>
   </div>
   {state!=='done'&&showItems&&<ItemRows items={step.items} onRemove={onRemove} busy={busy}/>}
@@ -379,8 +380,11 @@ export function ChangesPage({scopes,safes,proposals,navigate,wcConfigured=false,
  const planRefused=steps.some(s=>s.kind==='wait'&&s.reason===PAID_UNAVAILABLE_REASON);
  useEffect(()=>{if(!started&&!planRefused)return;const t=setInterval(reload,TRAY_RECHECK_MS);return()=>clearInterval(t);},[started,planRefused,reload]);
  const scopeOf=(safe:string|null)=>scopes.find(s=>s.safe===safe)??null;
+ // Which wallet, where the network alone wouldn't say: two wallets on one network.
+ const labels=useMemo(()=>walletLabels(safes,scopes),[safes,scopes]);
+ const walletOf=(safe:string|null)=>{const s=scopeOf(safe),l=s&&labels.get(s.safe);return l&&l!==chainName(s.chain)?l:null;};
  const moduleOf=(safe:string|null)=>safes.find(r=>r.name===safe)?.module??null;
- const allItems=steps.flatMap(s=>s.items.map(i=>({...i,label:s.network?`${i.label} · ${net(s.network)}`:i.label})));
+ const allItems=steps.flatMap(s=>s.items.map(i=>({...i,label:s.network?`${i.label} · ${walletOf(s.safe)??net(s.network)}`:i.label})));
  // While the tray waits for a plan payment (the current step, or one the plan already calls done), billing
  // is read again by itself on the tray's own cadence, started or not. Success only on a confirmed active paid plan.
  const [planOk,setPlanOk]=useState<PlanConfirmation|null>(null);
@@ -581,7 +585,7 @@ export function ChangesPage({scopes,safes,proposals,navigate,wcConfigured=false,
   {steps.map((step,i)=>{
    const state=step.state==='done'?'done':now?.id===step.id?'now':'todo';
    const open=state==='now';
-   return <StepCard key={step.id} step={step} n={i+1} state={state} onRemove={started?undefined:removeItem} busy={busy} warn={holdWarn(step)}>
+   return <StepCard key={step.id} step={step} walletName={walletOf(step.safe)} n={i+1} state={state} onRemove={started?undefined:removeItem} busy={busy} warn={holdWarn(step)}>
     {open&&body(step)}
     {started&&state==='todo'&&step.state==='unknown'&&<p className="v-step-note v-muted v-small">Orbit can’t check this step yet. It keeps trying.</p>}
     {step.state==='blocked'&&state!=='done'&&(started||BLOCKED_WORDS[step.reason])&&<p className="v-step-note v-muted v-small">{BLOCKED_WORDS[step.reason]??'This step can’t go ahead yet.'}</p>}
@@ -589,7 +593,7 @@ export function ChangesPage({scopes,safes,proposals,navigate,wcConfigured=false,
     {started&&state==='todo'&&(step.state==='active'&&(step.kind!=='wait'||step.reason===REMOVE_NOW_REASON)||step.state==='blocked'&&OPENABLE_BLOCKS.has(step.reason))&&<div className="v-step-actions"><button type="button" className="v-btn" onClick={()=>setChosen(step.id)}>Go to this step</button></div>}
    </StepCard>;
   })}
-  {!started&&heldOnly.map(h=><section key={h.key} className="v-card v-step todo" data-step="held"><div className="v-step-head"><span className="v-step-n" aria-hidden="true">·</span><div className="v-step-what"><h2>Stop your agent using a package on {net(h.scope.chain)}</h2><p className="v-muted v-small">One transaction on your {net(h.scope.chain)} wallet, a Safe smart wallet that you control.</p></div><span className="v-tag">Transaction</span></div>
+  {!started&&heldOnly.map(h=><section key={h.key} className="v-card v-step todo" data-step="held"><div className="v-step-head"><span className="v-step-n" aria-hidden="true">·</span><div className="v-step-what"><h2>Stop your agent using a package on {walletOf(h.scope.safe)??net(h.scope.chain)}</h2><p className="v-muted v-small">One transaction on your {net(h.scope.chain)} wallet, a Safe smart wallet that you control.</p></div><span className="v-tag">Transaction</span></div>
    <HoldWarning label="This package" positions={h.positions} checked={acked.has(h.key)} onToggle={on=>setAcked(a=>{const x=new Set(a);if(on)x.add(h.key);else x.delete(h.key);return x;})}/></section>)}
   {!started&&<div className="v-tray-actions">
    {discarding?<><span className="v-small">{startedPayment.size?'Discard the other changes here? Your plan payment has already started, so it stays.':'Discard every change here? Nothing has changed yet, so nothing is undone.'}</span><button type="button" className="v-btn" disabled={busy} onClick={()=>void discardAll()}>Discard all</button><button type="button" className="v-btn ghost" disabled={busy} onClick={()=>setDiscarding(false)}>Keep them</button></>

@@ -29,6 +29,11 @@ async fn readable_rpc() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 async fn past_activity_row(checkpoint: u64, head: u64) -> serde_json::Value {
+    past_activity_row_with(checkpoint, head, 0).await
+}
+
+/// `refused`: how often in a row the older USDC transfers' blocks were refused.
+async fn past_activity_row_with(checkpoint: u64, head: u64, refused: u64) -> serde_json::Value {
     let dir = tempfile::tempdir().unwrap();
     let (url, server) = readable_rpc().await;
     let svc = super::tests::offline_service_with(dir.path(), move |s| {
@@ -48,6 +53,7 @@ async fn past_activity_row(checkpoint: u64, head: u64) -> serde_json::Value {
             &head.to_string(),
         )
         .unwrap();
+        crate::bridges::cctp_discover::set_older_refused(&g, "demo", refused, 1_800_000_000);
     }
     let res = svc
         .health_check(Parameters(crate::tools::HealthCheckArgs::default()))
@@ -260,4 +266,20 @@ async fn a_configured_start_above_the_checked_creation_block_is_named() {
         "{check}"
     );
     server.abort();
+}
+
+/// A connection that keeps refusing older blocks: one line that isn't blocking, in the full and the
+/// short answer, and nothing after only two refusals.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_older_transfers_are_said_without_blocking() {
+    let row = past_activity_row_with(5_000, 5_000, 2).await;
+    assert!(row.get("older_transfers").is_none(), "{row}");
+    let row = past_activity_row_with(5_000, 5_000, 3).await;
+    let d = &row["older_transfers"];
+    assert_eq!(d["blocking"], false, "{row}");
+    assert_eq!(
+        d["note"],
+        "Orbit can't look for older USDC transfers on Ethereum with this connection. New ones are \
+         found. A network connection that keeps older activity fixes this."
+    );
 }

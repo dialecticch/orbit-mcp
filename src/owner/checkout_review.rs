@@ -227,6 +227,18 @@ pub fn freeze(
     let preimage = preimage(&draft.scope, capture.nonce, batch)?;
     let safe_tx_hash = crate::onboard::batch_show::digest(&preimage)?;
     let now = chrono::Utc::now().timestamp();
+    let (mut calls, mut typed_calls) = (calls, typed_calls);
+    if root.is_none()
+        && let Some(index) = crate::setup::cooldowns::keep_copied_line(
+            &ctx.settings.state_dir(),
+            draft.scope.expected_chain_id,
+            draft.scope.module,
+            &mut typed_calls,
+        )
+        && let Some(shown) = calls.get_mut(index)
+    {
+        *shown = crate::owner_tx::call_summary(index + 1, &typed_calls[index]);
+    }
     let mut frozen = Frozen {
         schema_version: 1,
         id: B256::ZERO,
@@ -595,6 +607,12 @@ mod tests {
         let (_dir, service, draft, capture, _, calls, assertions, _) = fixture().await;
         let ctx = service.pipeline_snapshot();
         let module = draft.scope.module;
+        let (state, chain_id) = (ctx.settings.state_dir(), draft.scope.expected_chain_id);
+        let from = crate::setup::cooldowns::CopiedFrom {
+            safe: "other".into(),
+            chain: "base".into(),
+        };
+        crate::setup::cooldowns::save_unless_chosen(&state, chain_id, 120, Some(from)).unwrap();
         let mut with_wait = calls.clone();
         with_wait.push(crate::owner_tx::OwnerCall {
             to: module,
@@ -642,6 +660,22 @@ mod tests {
             section["rows"][0]["text"],
             "At most one swap every 2 minutes. Steps inside one action aren't slowed."
         );
+        // Copied, and the choice changes afterwards: the approval still names where it came from.
+        crate::setup::cooldowns::save(&state, chain_id, 600).unwrap();
+        let stored = load(&ctx, &f.scope, f.id).unwrap();
+        let section =
+            |f: &Frozen| public(f).unwrap()["settings_review"]["owner_text"]["sections"][0].clone();
+        assert_eq!(
+            section(&stored)["note"],
+            "Wait between actions of the same kind: 2 minutes, copied from your wallet on Base.\nYour signature turns this on."
+        );
+        // Kept inside the call's own summary, so the record has no field an earlier build refuses.
+        let call = stored.typed_calls.last().unwrap();
+        assert!(call.summary.ends_with("copied from your wallet on Base."));
+        // Without the line, as in a review saved before: nothing is claimed.
+        let mut older = f.clone();
+        older.typed_calls.last_mut().unwrap().summary = String::new();
+        assert_eq!(section(&older)["note"], "Your signature turns this on.");
         let none = Frozen {
             typed_calls: calls,
             ..f

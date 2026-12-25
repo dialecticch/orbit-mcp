@@ -206,12 +206,11 @@ fn core_outcome_never_reads_withdrawn_from_the_evm_receipt() {
             .contains("no HYPE left for the next withdraw")
     );
     let stuck = core_outcome(&sent, Some(&spot("6.0", "0.0134")), 1_000, 1_000 + 601);
-    assert_eq!(stuck["execution"], "core_not_reflected");
-    assert!(
-        stuck["status_line"]
-            .as_str()
-            .unwrap()
-            .contains("did not move")
+    // A balance alone never says "send again".
+    assert_eq!(stuck["execution"], "evm_confirmed_core_pending");
+    assert_eq!(
+        stuck["status_line"],
+        super::core_transfer::NOT_CONFIRMED_YET_LINE
     );
     // A partial move (less than the amount) is not "executed".
     let partial = core_outcome(&sent, Some(&spot("5.5", "0.0134")), 1_000, 1_100);

@@ -64,11 +64,14 @@ pub struct Discovery {
     pub config_snippet: Option<String>,
 }
 
+/// How many modules [`enabled_modules`] asks for. That many answered: there may be more.
+pub(crate) const MODULE_PAGE: usize = 50;
+
 /// Every module enabled on `safe`, in list order.
 pub async fn enabled_modules(provider: &DynProvider, safe: Address) -> crate::Result<Vec<Address>> {
     let s = ISafe::new(safe, provider);
     let page = s
-        .getModulesPaginated(SENTINEL, U256::from(50u64))
+        .getModulesPaginated(SENTINEL, U256::from(MODULE_PAGE))
         .call()
         .await
         .map_err(|e| {

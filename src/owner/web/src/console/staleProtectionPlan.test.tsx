@@ -10,8 +10,8 @@ let view:ReactTestRenderer;
 afterEach(()=>{act(()=>view?.unmount());vi.useRealTimers();vi.clearAllMocks();});
 const identity={safe:'base-safe',expected_safe:'0x'+'1'.repeat(40),expected_chain_id:8453};
 const now=()=>Math.floor(Date.now()/1000);
-const funded=()=>({revision:'r1',available:true,route:'already_funded',already_approved_by:'nothing_to_send',lastEnable:'none',expires_at:now()+300,plain:{amount:'0 ETH',estimatedFee:'0 ETH'}});
-const short=()=>({revision:'r2',available:false,route:'operator_recovery',lastEnable:'none',expires_at:now()+300,operatorFunding:{},plain:{amount:'0.00713 ETH',estimatedFee:'0.00001 ETH'}});
+const funded=()=>({scope:{chain:'base',safe:identity.safe,chainId:identity.expected_chain_id,address:identity.expected_safe},revision:'r1',available:true,route:'already_funded',already_approved_by:'nothing_to_send',lastEnable:'none',expires_at:now()+300,plain:{amount:'0 ETH',estimatedFee:'0 ETH'}});
+const short=()=>({scope:{chain:'base',safe:identity.safe,chainId:identity.expected_chain_id,address:identity.expected_safe},revision:'r2',available:false,route:'operator_recovery',lastEnable:'none',expires_at:now()+300,operatorFunding:{},plain:{amount:'0.00713 ETH',estimatedFee:'0.00001 ETH'}});
 const text=()=>JSON.stringify(view.toJSON());
 const button=(l:string)=>view.root.findAllByType('button').find(b=>[b.props.children].flat().join('')===l);
 const flush=async()=>{await act(async()=>{await Promise.resolve();await Promise.resolve();});};
@@ -65,7 +65,7 @@ it('keeps the button while it reads again, and never reads twice at once',async(
  await after(PROTECTION_PLAN_FAILED_MS*10);expect(names()).toHaveLength(2);
 });
 it('an approval in progress after such a read isn’t disturbed: nothing is read again and nothing is sent twice',async()=>{
- vi.useFakeTimers();const plan={revision:'r3',available:true,route:'operator_native',lastEnable:'none',expires_at:now()+300,plain:{amount:'0.001 ETH',estimatedFee:'0.00001 ETH'}};
+ vi.useFakeTimers();const plan={scope:funded().scope,revision:'r3',available:true,route:'operator_native',lastEnable:'none',expires_at:now()+300,plain:{amount:'0.001 ETH',estimatedFee:'0.00001 ETH'}};
  let plans=0;vi.mocked(consoleCall).mockImplementation(((name:string)=>name==='get_protection_plan'?(plans++?Promise.resolve(plan):Promise.reject(new Error('x'))):new Promise(()=>{})) as never);
  await card();await after(PROTECTION_PLAN_FAILED_MS);const approve=button('Approve and turn on protection')!;expect(approve).toBeTruthy();
  await act(async()=>{approve.props.onClick();});await flush();const before=names();await after(60_000);

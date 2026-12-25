@@ -36,6 +36,38 @@ impl CallDeadline {
     }
 }
 
+/// Kept free at the end of a call that sent something: the receipt is looked for once more, the
+/// network is asked about the transaction, and the answer still has to get out.
+#[cfg(feature = "write")]
+const ANSWER_RESERVE: Duration = Duration::from_secs(30);
+/// A send is always waited for this long, however little of the call is left.
+#[cfg(feature = "write")]
+const SHORTEST_WAIT: Duration = Duration::from_secs(5);
+
+#[cfg(feature = "write")]
+tokio::task_local! {
+    static CALL: CallDeadline;
+}
+
+/// Runs `work` as part of the call that ends at `deadline`, so a wait inside it can stop in time.
+#[cfg(feature = "write")]
+pub(crate) async fn within<F: std::future::Future>(deadline: CallDeadline, work: F) -> F::Output {
+    CALL.scope(deadline, work).await
+}
+
+/// How long a receipt may be waited for: `longest`, or less when the call around it ends sooner.
+/// Outside a call (the owner page, the review loop) it is `longest`.
+#[cfg(feature = "write")]
+pub(crate) fn receipt_wait(longest: Duration) -> Duration {
+    CALL.try_with(|d| {
+        d.remaining()
+            .saturating_sub(ANSWER_RESERVE)
+            .max(SHORTEST_WAIT)
+            .min(longest)
+    })
+    .unwrap_or(longest)
+}
+
 #[cfg(test)]
 #[path = "call_deadline_tests.rs"]
 mod tests;

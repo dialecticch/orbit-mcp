@@ -546,3 +546,6 @@ hyperliquid_foreign_orders
 left_out
 # ── 0.1.19: the routine_check answer field the orbit-operations guide names (not a tool) ──
 tell_the_person
+# ── 0.1.20: a portfolio answer field the orbit-capital-efficiency guide names and a routine_check answer field the orbit-operations guide names (not tools) ──
+exit_words
+new_version

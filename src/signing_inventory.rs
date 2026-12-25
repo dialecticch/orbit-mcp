@@ -3,8 +3,9 @@
 //! The scan is keyed on capabilities rather than call syntax: attaching a
 //! wallet (`.wallet(`), raw or typed-data signing (`sign_hash`,
 //! `sign_typed_data`, `sign_dynamic_typed_data`, `sign_message`, including
-//! `_sync` variants) and EIP-191 `personal_sign`. Comments are stripped per
-//! line before matching.
+//! `_sync` variants), EIP-191 `personal_sign`, and a type that signs in a
+//! wallet's place (an `impl` of `TxSigner`). Comments are stripped per line
+//! before matching.
 //!
 //! A new entry is a decision, not necessarily a defect: it must say which key
 //! signs and why it is allowed to.
@@ -47,6 +48,8 @@ fn only_the_sanctioned_paths_can_sign() {
                                 // Constructing makinax's hooked Executor is a way to broadcast, so
                                 // its caller is a signing path.
                                 || code.contains("Executor::new(")
+                                // A type that stands in for the wallet handles every signature.
+                                || code.contains("TxSigner<")
                         })
                 {
                     found.push(format!(
@@ -124,6 +127,11 @@ fn only_the_sanctioned_paths_can_sign() {
             // allows; it has no hook-less constructor. Its only caller here
             // is `writes/execute.rs` (below), with the product's OrbitHook.
             "makinax/exec.rs".to_string(),
+            // The operator key while a setup runs, from `cli.rs` or the setup tool: wraps the wallet and
+            // signs with that same key. A call to the Safe factory is signed only once the run has
+            // named the wallet it creates, and handed on only once hash and number are saved.
+            // Any other transaction of the run is signed as before.
+            "onboard/creation_sent.rs".to_string(),
             // Headless paste boundary: it parses and recovers pasted signatures and
             // never signs. The scan matches its test module's `sign_message`, which
             // generates vectors with the canonical Anvil #0 key.
@@ -133,6 +141,10 @@ fn only_the_sanctioned_paths_can_sign() {
             // setup-approval text to prove it never verifies as the plan, limits or
             // owner-approval text (and the reverse). All `#[cfg(test)]`.
             "onboard/setup_approval.rs".to_string(),
+            // The operator key, `submit_batch_signature`: the outer transaction that carries a setup
+            // the owners signed. It pays gas only: value 0, to the Safe, the approved calldata. Every
+            // retry and replacement stays at the same number until that number is proven used.
+            "onboard/setup_send.rs".to_string(),
             // Fixture-signing only (continued): owner activation signatures, the
             // owner page's served-text guard, package manifest signing, and the G1
             // interview's activate/deactivate vectors. All `#[cfg(test)]`.
@@ -246,6 +258,11 @@ fn only_the_sanctioned_paths_can_sign() {
             // to verify the exact protection fee cap and encoded size bound.
             // No broadcast or user key; production budget code cannot sign.
             "writes/protection_budget.rs".to_string(),
+            // The operator key, for `writes/execute.rs` only: it stands in for the wallet of one
+            // module call, passes that call to the wallet once, saves the hash on the operation
+            // row and only then hands the signature on. No key of its own, no change to what is
+            // signed, no send.
+            "writes/signed_hash.rs".to_string(),
         ],
         "a signing capability appeared or vanished (`.wallet(`, `sign_hash(`, \
          `sign_typed_data(` or EIP-191 `personal_sign`, comments excluded). \

@@ -21,15 +21,31 @@ pub fn interpret_for_pending(
     })
 }
 
+/// Circle's address. In library tests a closed port on this machine, so that none of them can ask
+/// Circle; a test that needs an answer brings its own stand-in.
+pub(crate) const fn base_url() -> &'static str {
+    if cfg!(test) {
+        "http://127.0.0.1:9"
+    } else {
+        IRIS_BASE_URL
+    }
+}
+
 /// Ask Iris about one recorded burn, once.
 pub async fn fetch_for_pending(
     base_url: &str,
     source_domain: u32,
     tx_hash: B256,
     pending: &super::PendingBridge,
+    // The source burn names its only claimer: watched all the same, never claimed.
+    named_claimer: bool,
 ) -> Attestation {
     fetch_attestation_matching(base_url, source_domain, tx_hash, |message| {
-        super::metadata::verify_pending_message(pending, message).is_ok()
+        if named_claimer {
+            super::metadata::matches_pending_message(pending, message).is_ok()
+        } else {
+            super::metadata::verify_pending_message(pending, message).is_ok()
+        }
     })
     .await
 }

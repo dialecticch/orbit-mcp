@@ -1382,6 +1382,21 @@ pub fn shell_refusal(tool: &str, attended: bool) -> Option<String> {
     (!attended && needs_terminal(tool)).then(|| terminal_refusal(tool, tool))
 }
 
+/// Why `orbit-mcp portal_link` from a shell refuses, at a person's terminal too: only the process
+/// that made a link can answer it, and a one-shot ends right after its answer.
+#[cfg(feature = "write")]
+const LINK_NEEDS_A_RUNNING_ORBIT: &str = "A link made this way can't work, because this command ends right away. Call `portal_link` as a tool of the Orbit your app keeps running. If your app doesn't show that tool, ask the person to restart Orbit in the app, then try again.";
+
+/// A tool that only works in an Orbit that keeps running, refused from a shell.
+fn one_shot_refusal(tool: &str) -> Option<&'static str> {
+    #[cfg(feature = "write")]
+    if tool == "portal_link" {
+        return Some(LINK_NEEDS_A_RUNNING_ORBIT);
+    }
+    let _ = tool;
+    None
+}
+
 /// M6: `orbit-mcp self-update` going back to an older Orbit from a shell runs only at a person's
 /// terminal, as the gated subcommands do.
 pub const SELF_UPDATE_BACK_REFUSAL: &str = "Going back to an earlier Orbit version from a shell runs only at a person's terminal. Nothing was done. Ask the owner to run `orbit-mcp self-update` with the same options in their own terminal, or to go back from the owner page.";
@@ -1734,6 +1749,7 @@ pub async fn run_quick_setup_cli(argv: &[String]) -> i32 {
     let reader = alloy::providers::ProviderBuilder::new()
         .connect_client(crate::chain::pacing::client(url.clone()))
         .erased();
+    let wallet = crate::onboard::creation_sent::wallet(&wallet, operator, store.state_dir());
     let signed = alloy::providers::ProviderBuilder::new()
         .with_simple_nonce_management()
         .wallet(wallet)
@@ -1904,6 +1920,11 @@ pub async fn try_run(argv: &[String]) -> Option<i32> {
         return None;
     };
 
+    // Before anything is read or written: no link is made, and an open one stays.
+    if let Some(why) = one_shot_refusal(tool) {
+        eprintln!("orbit-mcp: {why}");
+        return Some(2);
+    }
     // DIA-3420: before anything is read or written, a tool that signs, sends
     // or makes keys needs a person at the terminal.
     if let Some(why) = shell_refusal(tool, this_process_at_terminal()) {

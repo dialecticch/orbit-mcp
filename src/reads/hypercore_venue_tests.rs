@@ -13,6 +13,8 @@ struct Mock {
     venue_value: &'static str,
     venue_refused: bool,
     venue_position: bool,
+    /// What `frontendOpenOrders` answers for the venue; `None`: it is refused (429).
+    venue_orders: Option<Value>,
 }
 
 impl Default for Mock {
@@ -23,6 +25,7 @@ impl Default for Mock {
             venue_value: "12.0",
             venue_refused: false,
             venue_position: true,
+            venue_orders: Some(json!([])),
         }
     }
 }
@@ -79,6 +82,13 @@ async fn info(
                 }
                 "userNonFundingLedgerUpdates" => ok(json!([])),
                 "subAccounts" => ok(Value::Null),
+                "frontendOpenOrders" if request["dex"] == json!("xyz") => match mock.venue_orders {
+                    Some(orders) => ok(orders),
+                    None => (
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        axum::Json(json!(null)),
+                    ),
+                },
                 "frontendOpenOrders" => ok(json!([])),
                 other => panic!("unexpected method {other}"),
             }
@@ -152,6 +162,107 @@ async fn venue_money_and_position_are_in_the_total() {
     assert_eq!(count(&seen, "clearinghouseState", Some("xyz")), 1);
     assert_eq!(count(&seen, "clearinghouseState", None), 1);
     assert_eq!(count(&seen, "perpDexs", None), 1);
+}
+
+/// A stop on the venue's long NVDA (0.05), as Hyperliquid lists it.
+fn nvda_stop(size: &str, whole: bool) -> Value {
+    json!({"coin": "xyz:NVDA", "side": "A", "limitPx": "150", "sz": size, "oid": 7,
+        "isTrigger": true, "triggerPx": "160", "triggerCondition": "Price below 160",
+        "orderType": "Stop Market", "isPositionTpsl": whole, "reduceOnly": true, "children": []})
+}
+
+/// A position on a venue is judged by the orders on that venue: covered, partly, not at all, and
+/// "can't tell" when they can't be read. A stop on another market never counts.
+#[tokio::test]
+async fn a_venue_position_has_the_stop_its_own_orders_show() {
+    let mut other = nvda_stop("0.0", true);
+    other["coin"] = json!("xyz:AAPL");
+    let mut main_dex = nvda_stop("0.0", true);
+    main_dex["coin"] = json!("NVDA");
+    let mut take_profit = nvda_stop("0.05", false);
+    take_profit["triggerCondition"] = json!("Price above 200");
+    take_profit["triggerPx"] = json!("200");
+    take_profit["orderType"] = json!("Take Profit Market");
+    for (orders, state) in [
+        (Some(json!([nvda_stop("0.0", true)])), "protected"),
+        (
+            Some(json!([take_profit.clone(), nvda_stop("0.05", false)])),
+            "protected",
+        ),
+        (Some(json!([nvda_stop("0.02", false)])), "partly_protected"),
+        (Some(json!([])), "no_stop"),
+        (Some(json!([take_profit])), "no_stop"),
+        (Some(json!([other])), "no_stop"),
+        (Some(json!([main_dex])), "cant_tell"),
+        (Some(json!({"error": "busy"})), "cant_tell"),
+        (None, "cant_tell"),
+    ] {
+        let mock = Mock {
+            venue_orders: orders.clone(),
+            ..Mock::default()
+        };
+        let (endpoint, seen, server) = info(Arc::new(Mutex::new(mock))).await;
+        let result = read_at_in("hyper", SAFE, &endpoint, None, Ok(vec![1])).await;
+        server.abort();
+        let stops = perp_stops(std::slice::from_ref(&result));
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0]["coin"], "xyz:NVDA");
+        assert_eq!(stops[0]["stop"], state, "{orders:?}");
+        assert_eq!(count(&seen, "frontendOpenOrders", Some("xyz")), 1);
+        // The money is read before the orders and doesn't depend on them.
+        assert!(!core_sleeves(std::slice::from_ref(&result), now()).partial);
+    }
+}
+
+/// Its orders are listed with the others, in words without a currency; a venue without a position
+/// costs no request.
+#[tokio::test]
+async fn a_venues_orders_are_listed_and_read_only_while_it_is_used() {
+    let mock = Arc::new(Mutex::new(Mock {
+        venue_orders: Some(json!([nvda_stop("0.05", false)])),
+        ..Mock::default()
+    }));
+    let (endpoint, seen, server) = info(mock.clone()).await;
+    let result = read_at_in("hyper", SAFE, &endpoint, None, Ok(vec![1])).await;
+    let scopes = std::slice::from_ref(&result);
+    assert_eq!(
+        result.accounts[0].venues[0].open_orders.rows[0].words,
+        "Sell 0.05 xyz:NVDA at 150, only reduces, triggers when the price falls to 160"
+    );
+    assert_eq!(
+        open_orders_line(scopes).as_deref(),
+        Some("1 open order on Hyperliquid (1 stop).")
+    );
+    let list = open_orders_list(scopes, &|_, _| "yes");
+    assert_eq!(
+        (&list[0]["coin"], &list[0]["oid"]),
+        (&json!("xyz:NVDA"), &json!(7))
+    );
+    mock.lock().unwrap().venue_position = false;
+    read_at_in("hyper", SAFE, &endpoint, None, Ok(vec![1])).await;
+    server.abort();
+    assert_eq!(count(&seen, "frontendOpenOrders", Some("xyz")), 1);
+}
+
+/// A used venue whose orders weren't read is named, beside the count and without one.
+#[tokio::test]
+async fn unread_orders_of_a_venue_are_said() {
+    let mock = Mock {
+        venue_orders: None,
+        ..Mock::default()
+    };
+    let (endpoint, _seen, server) = info(Arc::new(Mutex::new(mock))).await;
+    let result = read_at_in("hyper", SAFE, &endpoint, None, Ok(vec![1])).await;
+    server.abort();
+    let scopes = std::slice::from_ref(&result);
+    let venue = venue_label(&result.accounts[0].venues[0]);
+    assert_eq!(orders_unread(scopes), std::slice::from_ref(&venue));
+    assert_eq!(
+        open_orders_line(scopes),
+        Some(format!(
+            "Orbit couldn't read the open orders on {venue} just now."
+        ))
+    );
 }
 
 #[tokio::test]

@@ -280,6 +280,90 @@ async fn endpoint_proves_absence(
     }
 }
 
+/// Whether every configured endpoint of `chain` answered, and none has any of `hashes`. A read error
+/// or a wrong chain is "no". It says nothing about what may still be sent.
+#[cfg(feature = "write")]
+pub(crate) async fn nowhere(settings: &Settings, chain: &str, hashes: &[String]) -> bool {
+    let (Some(want), Some(endpoints)) = (
+        crate::chain::chain_id_for(chain),
+        settings.rpc_urls.get(chain),
+    ) else {
+        return false;
+    };
+    let urls = endpoints.list();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    else {
+        return false;
+    };
+    for url in &urls {
+        let chain_id = rpc(&client, url, "eth_chainId", serde_json::json!([])).await;
+        if chain_id.ok().as_ref().and_then(hex_u64) != Some(want) {
+            return false;
+        }
+        for hash in hashes {
+            if lookups_find(&client, url, hash).await != Some(false) {
+                return false;
+            }
+        }
+    }
+    !urls.is_empty()
+}
+/// The configured connections of `chain` that don't answer what [`observe`] and [`nowhere`] ask, each
+/// by its place in the list, with its host only where that names nothing private.
+#[cfg(feature = "write")]
+pub(crate) async fn silent(
+    settings: &Settings,
+    chain: &str,
+    from: Address,
+    tx_hash: &str,
+) -> Vec<String> {
+    let (Some(want), Some(endpoints)) = (
+        crate::chain::chain_id_for(chain),
+        settings.rpc_urls.get(chain),
+    ) else {
+        return vec![];
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    else {
+        return vec![];
+    };
+    let urls = endpoints.list();
+    let network = crate::kit_chain::display_name(chain);
+    let mut found = vec![];
+    for (i, url) in urls.iter().enumerate() {
+        let chain_id = rpc(&client, url, "eth_chainId", serde_json::json!([])).await;
+        let answers = chain_id.ok().as_ref().and_then(hex_u64) == Some(want)
+            && lookups_find(&client, url, tx_hash).await.is_some()
+            && rpc(
+                &client,
+                url,
+                "eth_getBlockByNumber",
+                serde_json::json!(["finalized", false]),
+            )
+            .await
+            .is_ok_and(|b| hex_u64(&b["number"]).is_some())
+            && slot_state(&client, url, from, 0, "finalized")
+                .await
+                .is_some();
+        if answers {
+            continue;
+        }
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .filter(|h| crate::redact::host_shown_alone(h));
+        let mut name = format!("{network} connection {} of {}", i + 1, urls.len());
+        if let Some(host) = host {
+            name.push_str(&format!(" ({host})"));
+        }
+        found.push(name);
+    }
+    found
+}
 /// The canary rule's verdict ([`canary_check`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanaryProof {
@@ -1546,6 +1630,31 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             observe(&s, "base", TX, &Evidence::Mined { block: 100 }).await,
             SourceTx::Unobservable
         );
+    }
+
+    /// The earlier transaction has to be found on every connection, not only on the first.
+    #[tokio::test]
+    async fn the_canary_is_asked_of_every_connection() {
+        let knows = Node {
+            known: Some(OTHER_TX),
+            ..Node::default()
+        };
+        let (a, a_calls) = serve(knows.clone()).await;
+        let (b, b_calls) = serve(knows).await;
+        let both = settings(&[a.clone(), b]);
+        assert!(matches!(
+            canary_check(&both, "base", TX, OTHER_TX, true).await,
+            CanaryProof::Absent
+        ));
+        assert_eq!(
+            a_calls.load(Ordering::SeqCst),
+            b_calls.load(Ordering::SeqCst)
+        );
+        let one_without = settings(&[a, node(Node::default()).await]);
+        assert!(matches!(
+            canary_check(&one_without, "base", TX, OTHER_TX, true).await,
+            CanaryProof::Unknown
+        ));
     }
 
     /// Only the typed invalid-params refusal means "no finality"; a

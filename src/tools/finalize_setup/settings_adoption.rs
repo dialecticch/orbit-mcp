@@ -114,6 +114,75 @@ impl Service {
         .map_or(serde_json::Value::Null, |saved| saved_owner_text(&saved))
     }
 
+    /// What is active after an earlier approval (`ran`) went through instead of the one just signed,
+    /// compared by Orbit itself from the two saved reviews: the exact calls, the setting lines and
+    /// the settings themselves. `same` is `null` when one of them can't be read, or carries settings
+    /// without their text, never a guess.
+    pub(crate) fn setups_compared(
+        &self,
+        machine: Option<&str>,
+        ran: B256,
+        signed: B256,
+    ) -> serde_json::Value {
+        let state = self.settings().state_dir();
+        let read = |digest: B256| -> Option<(super::Binding, Option<Vec<String>>)> {
+            let machine = machine?;
+            // A discarded review keeps its file in the discarded folder.
+            let aside =
+                super::discard::discarded_dir(&state, machine).join(format!("{digest:x}.json"));
+            let bytes = std::fs::read(super::artifact_path(&state, machine, digest))
+                .or_else(|_| std::fs::read(aside))
+                .ok()?;
+            let saved: super::SavedArtifact = serde_json::from_slice(&bytes).ok()?;
+            if crate::onboard::batch_show::digest(&saved.binding.preimage).ok() != Some(digest) {
+                return None;
+            }
+            let lines = match saved_owner_text(&saved) {
+                serde_json::Value::Null if saved.binding.settings.is_some() => None,
+                serde_json::Value::Null => Some(vec![]),
+                text => serde_json::from_value(text)
+                    .ok()
+                    .map(|text| consent::owner_text_lines(&text)),
+            };
+            Some((saved.binding, lines))
+        };
+        let (active, new) = (read(ran), read(signed));
+        let identity = active.as_ref().map(|(b, _)| {
+            serde_json::json!({"safe": b.machine, "expected_safe": b.safe,
+                "expected_chain_id": b.chain_id, "safe_tx_hash": ran})
+        });
+        let (Some((active, Some(active_lines))), Some((new, Some(new_lines)))) = (active, new)
+        else {
+            return serde_json::json!({"same": null, "active_review": identity,
+                "owner_words": "Orbit couldn't compare the setup that is active now with the one you just signed."});
+        };
+        let only = |a: &[String], b: &[String]| -> Vec<String> {
+            a.iter().filter(|l| !b.contains(l)).cloned().collect()
+        };
+        let same_calls = active.preimage.calls == new.preimage.calls;
+        let bound = |b: &super::Binding| -> Vec<(consent::Kind, serde_json::Value)> {
+            let entries = b.settings.iter().flat_map(|s| &s.entries);
+            entries.map(|e| (e.kind, e.values.clone())).collect()
+        };
+        let same_settings = bound(&active) == bound(&new);
+        let same = same_calls && same_settings && active_lines == new_lines;
+        serde_json::json!({
+            "same": same,
+            "active_review": identity,
+            "active_now": active_lines,
+            "only_in_active": only(&active_lines, &new_lines),
+            "only_in_just_signed": only(&new_lines, &active_lines),
+            "permissions_differ": active.root != new.root,
+            "calls_differ": !same_calls,
+            "settings_differ": !same_settings,
+            "owner_words": if same {
+                "The setup that is active now is the same as the one you just signed."
+            } else {
+                "The setup that is active now differs from the one you just signed."
+            },
+        })
+    }
+
     /// Adopt a finalized binding's settings into the drafts. Runs on every
     /// finalize of a live root (repairing an interrupted one) and audits each
     /// entry the live library could not prove.

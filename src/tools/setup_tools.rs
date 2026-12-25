@@ -800,6 +800,12 @@ impl Service {
                         let g = self.inner.indexer.lock().unwrap();
                         crate::indexer::event_sync::deploy_block_mismatch(&g, name, m)
                     };
+                    let older_transfers = {
+                        let g = self.inner.indexer.lock().unwrap();
+                        crate::bridges::cctp_discover::older_refused_since(&g, name).map(|_| {
+                            crate::portfolio::history_stale::older_transfers_health_detail(&m.chain)
+                        })
+                    };
                     let never_set_up = {
                         let g = self.inner.indexer.lock().unwrap();
                         crate::portfolio::poller::never_set_up(&g, &settings.state_dir(), name, m)
@@ -824,6 +830,7 @@ impl Service {
                     past_activity_stuck,
                     past_activity_stuck_entry,
                     past_activity_catch_up,
+                    older_transfers,
                     past_balances: None,
                     history_start: crate::indexer::event_sync::history_start_unchecked(
                         &self.inner.indexer.lock().unwrap(),
@@ -905,11 +912,10 @@ impl Service {
                 .unwrap()
                 .operation_status_counts()
                 .unwrap_or_default();
-            let incomplete: u64 = op_counts
-                .iter()
-                .filter(|(k, _)| !crate::reliability::is_closed(k))
-                .map(|(_, v)| v)
-                .sum();
+            // As `list_incomplete_operations` counts them; `null` when it can't be read.
+            let incomplete =
+                crate::reliability::not_sent::open_operations(&self.inner.indexer.lock().unwrap())
+                    .ok();
             // Ledger-only age warnings retain the same operation identity and
             // disposition as list_incomplete_operations. Age is not chain evidence.
             let stuck_burns = local_bridge_warnings(
@@ -981,6 +987,14 @@ impl Service {
                         && let Some(note) = &watchdog_pending_note
                     {
                         v["restart_pending_note"] = serde_json::json!(note);
+                    }
+                    // A read-only build restarts nothing.
+                    #[cfg(feature = "write")]
+                    if v["service"] == "watchdog"
+                        && let Some(note) =
+                            crate::watchdog_restart::progress::open_point(&self.state_dir())
+                    {
+                        v["restart_not_finished_note"] = serde_json::json!(note);
                     }
                     v
                 })

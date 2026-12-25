@@ -361,6 +361,68 @@ default_context = true
     assert_eq!(svc.pipeline_snapshot().operator, Some(provisioned.address));
 }
 
+/// A wallet that couldn't be built is tried again at the next reload, although the file reads the
+/// same, and the reason is reported each time. Once it is built, a reload leaves it alone.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn a_wallet_that_could_not_be_built_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = offline_service(dir.path()).await;
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"
+[mcp]
+position_index_db = "{db}"
+audit_log = "{audit}"
+
+[rpc_urls]
+mainnet = "http://127.0.0.1:1"
+
+[safes.demo]
+chain = "mainnet"
+safe = "0x0000000000000000000000000000000000000001"
+module = "0x0000000000000000000000000000000000000002"
+rootfile = "local:{rootfile}"
+default_context = true
+"#,
+            db = dir.path().join("t.db").display(),
+            audit = dir.path().join("audit.jsonl").display(),
+            rootfile = ROOTFILE_FIXTURE,
+        ),
+    )
+    .unwrap();
+    let (keys, away) = (dir.path().join("keys"), dir.path().join("away"));
+    let provisioned = crate::keystore_wizard::provision(
+        &keys,
+        crate::keystore_wizard::parse_role(Some("operator")).unwrap(),
+        Some("a-test-passphrase"),
+        &cfg,
+        1_756_000_000,
+    )
+    .unwrap();
+    std::fs::rename(&keys, &away).unwrap();
+
+    for again in [false, true] {
+        let v = svc.apply_refresh().await;
+        assert_eq!(v["signer"]["reloaded"], false, "{v}");
+        assert_eq!(v["signer"]["tried_again"], again, "{v}");
+        assert_eq!(v["signer"]["kept"], "no signer is in place", "{v}");
+        assert!(v["signer"]["error"].is_string(), "{v}");
+        assert!(svc.pipeline_snapshot().wallet.is_none());
+    }
+
+    std::fs::rename(&away, &keys).unwrap();
+    let v = svc.apply_refresh().await;
+    assert_eq!(v["config"], "unchanged", "{v}");
+    assert_eq!(v["signer"]["reloaded"], true, "{v}");
+    let pipeline = svc.pipeline_snapshot();
+    assert_eq!(pipeline.operator, Some(provisioned.address));
+    assert!(pipeline.wallet.is_some());
+    assert!(svc.apply_refresh().await["signer"].is_null());
+}
+
 /// A config reload that fails to deserialize never leaks the offending value (RPC key included): the log keeps the host (`redact::url`), the JSON `"error"` field keeps no URLs (`redact::no_urls`).
 #[tokio::test]
 async fn refresh_state_names_no_endpoint_in_an_invalid_configs_error() {
@@ -1545,6 +1607,7 @@ fn tool_surface_matches_build() {
         "open_owner_wizard",
         "execute_action",
         "get_swap_quote",
+        "check_move",
         "propose_onboarding_batch",
         "propose_reviewed_batch",
         "present_proposer_registration",
@@ -2858,7 +2921,8 @@ rootfile = "local:{rootfile}"
         walk!(
             "package_health",
             svc.package_health(Parameters(PackageHealthArgs {
-                machine: Some("demo".into())
+                machine: Some("demo".into()),
+                detail: None,
             }))
         );
         walk!(
@@ -2940,7 +3004,7 @@ rootfile = "local:{rootfile}"
                 svc.get_operator_guardian_funding_status(Parameters(
                     crate::tools::gas_tools::OperatorGuardianFundingArgs {
                         identity: identity.clone(),
-                        plan_id: alloy::primitives::B256::ZERO,
+                        plan_id: Some(alloy::primitives::B256::ZERO),
                     }
                 ))
             );
@@ -2949,7 +3013,7 @@ rootfile = "local:{rootfile}"
                 svc.execute_operator_guardian_funding(Parameters(
                     crate::tools::gas_tools::OperatorGuardianFundingArgs {
                         identity: identity.clone(),
-                        plan_id: alloy::primitives::B256::ZERO,
+                        plan_id: Some(alloy::primitives::B256::ZERO),
                     }
                 ))
             );
@@ -2959,6 +3023,8 @@ rootfile = "local:{rootfile}"
                     crate::tools::protection_tools::EnableArgs {
                         identity: identity.clone(),
                         revision: alloy::primitives::B256::ZERO,
+                        replaces: None,
+                        close_fee_max: None,
                     }
                 ))
             );
@@ -5931,6 +5997,41 @@ rootfile = "local:{rootfile}"
     const POS_B: &str = "124950897666043067778490963210168271104";
 
     /// "This process has no poller" and "the feed is not responding" are different facts: a one-shot `orbit-mcp <tool>` call (`Service::new_cli`) spawns no feed pollers, so a null age is the normal CLI answer and must not read as a curator fault.
+    /// `*` answers for every Safe, each as its own short answer; a wrong action name gets the close
+    /// ones of its own Safe to choose from, and none is used.
+    #[tokio::test]
+    async fn market_context_of_every_safe_and_names_like_a_wrong_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = base_packages_service(dir.path()).await;
+        let v = text_of(
+            &svc.get_market_context(Parameters(GetMarketContextArgs {
+                machine: Some("*".into()),
+                refresh: Some(false),
+                detail: None,
+                cursor: None,
+            }))
+            .await
+            .unwrap(),
+        );
+        let configured = svc.settings().machines.len();
+        let safes = v["safes"].as_array().unwrap();
+        assert_eq!(safes.len(), configured);
+        assert!(safes.iter().any(|s| s["safe"] == "demo"), "{v}");
+        assert!(safes.iter().all(|s| s["error"].is_null()), "{v}");
+
+        let wrong = "morpho.deposit_vaults.Gauntlet WETH Balanced";
+        let e = svc.unknown_action_error("demo", wrong);
+        let data = e.data.unwrap();
+        assert_eq!(data["code"], "unknown_action");
+        for name in data["similar_actions"].as_array().unwrap() {
+            let name = name.as_str().unwrap();
+            assert!(svc.libraries()["demo"].get(name).is_ok(), "{name}");
+            assert!(e.message.contains(name));
+        }
+        let e = svc.unknown_action_error("demo", "nothing.like.it");
+        assert_eq!(e.data.unwrap()["similar_actions"], serde_json::json!([]));
+    }
+
     #[tokio::test]
     async fn no_poller_and_stale_feed_are_distinguishable_in_the_payload() {
         let dir = tempfile::tempdir().unwrap();
@@ -5955,6 +6056,7 @@ rootfile = "local:{rootfile}"
                 machine: Some("demo".into()),
                 refresh: Some(false),
                 detail: None,
+                cursor: None,
             }))
             .await
             .unwrap(),
@@ -5990,6 +6092,7 @@ rootfile = "local:{rootfile}"
                 machine: Some("demo".into()),
                 refresh: Some(false),
                 detail: None,
+                cursor: None,
             }))
             .await
             .unwrap(),
@@ -6049,6 +6152,7 @@ rootfile = "local:{rootfile}"
                 machine: Some("demo".into()),
                 refresh: Some(false),
                 detail: None,
+                cursor: None,
             }))
             .await
             .unwrap(),
@@ -6146,6 +6250,7 @@ rootfile = "local:{rootfile}"
                         machine: Some("demo".into()),
                         refresh,
                         detail: None,
+                        cursor: None,
                     }))
                     .await
                     .unwrap(),
@@ -6218,6 +6323,7 @@ rootfile = "local:{rootfile}"
                 machine: Some("demo".into()),
                 refresh: Some(false),
                 detail: None,
+                cursor: None,
             }))
             .await
             .unwrap(),
@@ -7203,6 +7309,7 @@ default_context = true
                 machine: Some("demo".into()),
                 refresh: None,
                 detail: None,
+                cursor: None,
             }))
             .await
             .unwrap();
@@ -7278,6 +7385,7 @@ default_context = true
                 machine: Some("demo".into()),
                 refresh: None,
                 detail: None,
+                cursor: None,
             }))
             .await
             .unwrap(),
@@ -9127,6 +9235,12 @@ default_context = true
         let mut settings = svc.settings();
         settings.machines.get_mut("demo").unwrap().rootfile =
             Some(crate::settings::RootfileSource::Local(rootfile.clone()));
+        // The package source is a local copy: nothing is downloaded.
+        settings.compose = Some(crate::settings::ComposeSection {
+            integrations_dir: stage_integrations(dir.path()).display().to_string(),
+            integrations_ref: crate::compose::REVIEWED_INTEGRATIONS_REF.to_string(),
+            integrations_repo: None,
+        });
         let svc = Service::new(settings).await.unwrap();
         assert_eq!(
             crate::setup::cooldowns::chosen_seconds(&state, "mainnet"),
@@ -11895,6 +12009,7 @@ mod configure_and_inputs {
                 safe: SAFE.to_lowercase(),
                 chains: None,
                 apply_config: Some(false),
+                disconnect: None,
             }))
             .await,
         )
@@ -11911,6 +12026,7 @@ mod configure_and_inputs {
                     module: None,
                 }]),
                 apply_config: Some(false),
+                disconnect: None,
             }))
             .await,
         )
@@ -11928,6 +12044,7 @@ mod configure_and_inputs {
                     module: None,
                 }]),
                 apply_config: Some(false),
+                disconnect: None,
             }))
             .await,
         )
@@ -11954,6 +12071,7 @@ mod configure_and_inputs {
                     module: None,
                 }]),
                 apply_config: Some(apply),
+                disconnect: None,
             }))
         };
         for remote in ["http://203.0.113.7:8545", "http://rpc.example.org/v1/key"] {
@@ -12020,6 +12138,7 @@ mod configure_and_inputs {
                     module: None,
                 }]),
                 apply_config: Some(false),
+                disconnect: None,
             }))
         };
         let tail = SAFE[SAFE.len() - 4..].to_lowercase();
@@ -12058,6 +12177,7 @@ mod configure_and_inputs {
                         .collect(),
                 ),
                 apply_config: Some(false),
+                disconnect: None,
             }))
             .await,
         )
@@ -12111,6 +12231,7 @@ mod configure_and_inputs {
                     module: None,
                 }]),
                 apply_config: Some(false),
+                disconnect: None,
             }))
             .await,
         )
@@ -12168,6 +12289,7 @@ mod configure_and_inputs {
                     module: None,
                 }]),
                 apply_config: None,
+                disconnect: None,
             }))
             .await,
         )
@@ -12283,6 +12405,7 @@ mod configure_and_inputs {
                     module: None,
                 }]),
                 apply_config: None,
+                disconnect: None,
             }))
             .await,
         )
@@ -12693,8 +12816,8 @@ default_context = true
             urls.push(rpc::serve(stub).await);
         }
         crate::onboard::reference_rpc::set_test_references(urls);
-        let revision = || async {
-            let ctx = call(
+        let context = || async {
+            call(
                 svc.get_add_chain_context(Parameters(crate::onboard::add_chain_context::Args {
                     source_safe: "demo".into(),
                     expected_source_safe: source_safe,
@@ -12707,9 +12830,9 @@ default_context = true
                 .await,
             )
             .await
-            .unwrap();
-            ctx["revision"].as_str().unwrap().to_string()
+            .unwrap()
         };
+        let revision = || async { context().await["revision"].as_str().unwrap().to_string() };
         let record = |signer: &str, rev: String| RecordQuickSetupInputsArgs {
             setup_scope: Some(crate::onboard::setup_scope::Scope {
                 expected_destination_chain_id: 8453,
@@ -12754,6 +12877,20 @@ default_context = true
             next.contains("side by side") && next.contains("ask"),
             "{next}"
         );
+        // The recorded signer comes back in the form this call takes, and goes in unchanged.
+        let ctx = context().await;
+        let signer = ctx["destination"]["recorded_inputs"]["signers"][0]
+            .as_str()
+            .unwrap();
+        assert_eq!(signer, other);
+        let held = ctx["revision"].as_str().unwrap().to_string();
+        let again = call(
+            svc.record_quick_setup_inputs(Parameters(record(signer, held)))
+                .await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again["recorded"]["signers"][0], other, "{again}");
     }
 
     #[tokio::test]
@@ -13355,6 +13492,7 @@ default_context = true
                     module: None,
                 }]),
                 apply_config: None,
+                disconnect: None,
             }))
             .await,
         )
@@ -17826,6 +17964,7 @@ async fn optimism_new_setup_refuses_without_hiding_existing_safes() {
                 module: None,
             }]),
             apply_config: Some(true),
+            disconnect: None,
         }))
         .await
         .unwrap_err();
@@ -18031,6 +18170,7 @@ mod package_health_registry_availability {
     async fn health(svc: &Service) -> Result<CallToolResult, McpError> {
         svc.package_health(Parameters(PackageHealthArgs {
             machine: Some("demo".into()),
+            detail: None,
         }))
         .await
     }
@@ -18231,8 +18371,9 @@ async fn the_incomplete_ledger_filters_by_safe_and_pages_like_the_full_one() {
     );
 }
 
-/// An action attempt that never reached the chain leaves the open list; one that may have, or that
-/// other work recorded, stays. `detail: true` lists them all.
+/// An action attempt shown to have sent nothing leaves the open list; one that may have, or that
+/// other work recorded, stays and says why. `detail: true` lists them all, and `health_check`
+/// counts what the list shows.
 #[tokio::test]
 async fn attempts_that_never_reached_the_chain_leave_the_open_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -18243,8 +18384,10 @@ async fn attempts_that_never_reached_the_chain_leave_the_open_list() {
         ("pre", "swap", "precondition_missing", None),
         ("deny", "execute", "policy_denied", None),
         ("expired", "execute", "review_expired", None),
-        ("nonce", "bridge", "never_broadcast", None),
+        ("noconn", "execute", "rpc_unavailable", None),
         // May have gone out, or did: stays.
+        ("nonce", "bridge", "never_broadcast", None),
+        ("rpc", "execute", "send_unconfirmed", None),
         ("rpc", "execute", "rpc_unavailable", None),
         ("rev", "execute", "reverted", Some("0x01")),
         ("wait", "bridge", "pending", Some("0x02")),
@@ -18303,11 +18446,26 @@ async fn attempts_that_never_reached_the_chain_leave_the_open_list() {
         ids
     };
     let short = call(None).await;
-    assert_eq!(ids(&short), vec!["rev", "rpc", "sweep", "wait"]);
+    assert_eq!(ids(&short), vec!["nonce", "rev", "rpc", "sweep", "wait"]);
     assert_eq!(short["never_sent_left_out"], 5);
-    assert_eq!(short["count"], 4);
+    assert_eq!(short["count"], 5);
+    for op in short["operations"].as_array().unwrap() {
+        let says = matches!(op["id"].as_str().unwrap(), "nonce" | "rpc");
+        assert_eq!(op["why_open"].is_string(), says, "{op}");
+    }
+    let health = svc
+        .health_check(Parameters(crate::tools::HealthCheckArgs {
+            detail: Some(true),
+        }))
+        .await
+        .unwrap();
+    let rmcp::model::RawContent::Text(health) = &health.content[0].raw else {
+        panic!("text")
+    };
+    let health: serde_json::Value = serde_json::from_str(&health.text).unwrap();
+    assert_eq!(health["reliability"]["incomplete_operations"], 5);
     let full = call(Some(true)).await;
-    assert_eq!(ids(&full).len(), 9);
+    assert_eq!(ids(&full).len(), 10);
     assert_eq!(full["never_sent_left_out"], 0);
     // The rows themselves are unchanged.
     let row = svc
@@ -18431,6 +18589,8 @@ async fn a_read_while_the_poll_is_failing_never_probes() {
             last_success_unix: None,
             next_poll_unix: 0,
             rpc_unreachable: true,
+            no_module: None,
+            left_out_look: None,
         },
     );
     let doc = svc

@@ -262,7 +262,7 @@ fn the_module_send_is_the_hooked_executor_inside_the_guard_owning_task() {
         .map(|i| i + cross)
         .expect("the authoritative in-flight re-check under the locks");
     let nonce = at(".get_transaction_count(operator)\n        .pending()");
-    let presend = at("record_operation(&presend_row)");
+    let presend = at("match write_presend_row(store, &presend_row)");
     assert!(
         consumed < approved
             && approved < local

@@ -56,7 +56,7 @@ export function ActivityDetails({entry,names,onReview,onClear}:{entry:TimelineEn
    <div><dt>Wallet</dt><dd>{safeLabel(entry,names)}</dd></div>
    {by&&<div><dt>Done by</dt><dd>{by}</dd></div>}
   </dl>
-  {canClear&&<p className="v-muted">This didn’t go through and can’t run again. Clear it so it no longer counts as unfinished; it stays in your history.</p>}
+  {canClear&&<p className="v-muted">This didn’t go through. Clear it so it no longer counts as unfinished; it stays in your history.</p>}
   {(reviewable(entry)&&onReview||link||canClear)&&<div className="v-do">
    {reviewable(entry)&&onReview&&<button type="button" className="v-btn primary" onClick={onReview}>Review</button>}
    {canClear&&<button type="button" className="v-btn" disabled={busy} onClick={()=>{setBusy(true);setFailed(false);onClear!(clearIds).then(()=>setCleared(true),()=>setFailed(true)).finally(()=>setBusy(false));}}>{busy?'Clearing…':clearIds.length>1?`Clear these ${clearIds.length}`:'Clear'}</button>}
@@ -69,7 +69,7 @@ export function ActivityDetails({entry,names,onReview,onClear}:{entry:TimelineEn
 export function ActivityDrawer({entry,names,onClose,onReview,onClear}:{entry:TimelineEntry&Partial<Pick<TimelineLine,'count'|'clearIds'>>;names?:SafeNames;onClose:()=>void;
  /** A review waiting for the owner opens where it is decided. */
  onReview?:()=>void;
- /** A failed attempt that can't run again can be cleared; it stays in the history. */
+ /** A failed attempt can be cleared; it stays in the history. */
  onClear?:(ids:string[])=>Promise<void>}) {
  const link=transactionLink(entry.technical),by=doneBy(entry),reason=why(entry);
  const [busy,setBusy]=useState(false),[failed,setFailed]=useState(false),[cleared,setCleared]=useState(false);
@@ -89,7 +89,7 @@ export function ActivityDrawer({entry,names,onClose,onReview,onClear}:{entry:Tim
    {link&&<div className="v-row"><dt>Transaction</dt><dd><a className="v-link" href={link} target="_blank" rel="noreferrer noopener">View on block explorer<span className="v-sr"> (opens in a new tab)</span></a></dd></div>}
   </dl>
   {onClear&&clearIds.length>0&&!cleared&&<div className="v-drawer-note">
-   <p>This didn’t go through and can’t run again. Clear it so it no longer counts as unfinished; it stays in your history.</p>
+   <p>This didn’t go through. Clear it so it no longer counts as unfinished; it stays in your history.</p>
    <button type="button" className="v-btn" disabled={busy} onClick={()=>{setBusy(true);setFailed(false);onClear(clearIds).then(()=>setCleared(true),()=>setFailed(true)).finally(()=>setBusy(false));}}>{busy?'Clearing…':clearIds.length>1?`Clear these ${clearIds.length}`:'Clear'}</button>
    {failed&&<p role="alert" className="v-need-error">Nothing changed. Try again.</p>}
   </div>}

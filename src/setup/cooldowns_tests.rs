@@ -90,7 +90,7 @@ fn the_planned_values_are_read_from_the_batch_itself() {
             instruction: None
         }
     );
-    let section = settings_section(&planned);
+    let section = settings_section(&planned, Origin::UNKNOWN);
     assert_eq!(section.kind, crate::settings_consent::Kind::ModuleCooldowns);
     assert_eq!(section.title, TITLE);
     // One setter alone is described alone .

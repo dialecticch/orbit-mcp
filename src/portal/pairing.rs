@@ -381,22 +381,21 @@ pub enum Outcome {
     RelayLost,
 }
 
-/// Wait for the page's message in p2o slot `seq` until the mailbox expires.
+/// Wait for the page's message in p2o slot `seq` until the mailbox expires. A later slot is given
+/// back with its own number: the page has moved on.
 async fn wait_for<T: Transport>(
     client: &Client<T>,
     mb: &PortalMailbox,
     seq: u32,
     clock: &(impl Fn() -> u64 + Sync),
-) -> Result<Option<Vec<u8>>, RelayError> {
+) -> Result<Option<(u32, Vec<u8>)>, RelayError> {
     loop {
         let now = clock();
         if mb.is_expired(now) {
             return Ok(None);
         }
         match client.read_p2o(mb, seq - 1, 25, now).await? {
-            Read::Message { seq: got, sealed } if got == seq => return Ok(Some(sealed)),
-            // A later slot means the page moved on (another tab): this attempt is over.
-            Read::Message { .. } => return Ok(None),
+            Read::Message { seq: got, sealed } => return Ok(Some((got, sealed))),
             Read::Nothing => continue,
             Read::Gone => {
                 return Err(RelayError::Refused {
@@ -429,15 +428,25 @@ where
     let sid = PageTokens::code(&l).m;
     let mut last = None;
     let mut outcome = None;
+    // The hello of a later attempt, read while this one waited for its login.
+    let mut ahead: Option<(u32, Vec<u8>)> = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let (s1, s2) = (2 * attempt - 1, 2 * attempt);
-        let hello = match wait_for(client, mb, s1, &clock).await {
-            Ok(Some(b)) => b,
-            Ok(None) => break,
-            Err(_) => {
-                outcome = Some(Outcome::RelayLost);
-                break;
+        let hello = match ahead.take() {
+            Some((seq, b)) if seq == s1 => b,
+            // Skipped by the page: it counts as used.
+            Some(later) => {
+                ahead = Some(later);
+                continue;
             }
+            None => match wait_for(client, mb, s1, &clock).await {
+                Ok(Some((seq, b))) if seq == s1 => b,
+                Ok(_) => break,
+                Err(_) => {
+                    outcome = Some(Outcome::RelayLost);
+                    break;
+                }
+            },
         };
         let ex = match answer_hello(&l, &hello) {
             Ok((share, ex)) => {
@@ -457,8 +466,14 @@ where
             }
         };
         let login = match wait_for(client, mb, s2, &clock).await {
-            Ok(Some(b)) => b,
-            Ok(None) => break,
+            Ok(Some((seq, b))) if seq == s2 => b,
+            // The page started over (a reload, another tab, a declined signature): this exchange is
+            // dropped for good, and the attempt counts as used. Hellos are in the odd slots.
+            Ok(Some((seq, b))) if seq % 2 == 1 => {
+                ahead = Some((seq, b));
+                continue;
+            }
+            Ok(_) => break,
             Err(_) => {
                 outcome = Some(Outcome::RelayLost);
                 break;

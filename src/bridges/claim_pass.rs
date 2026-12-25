@@ -192,6 +192,37 @@ pub const NO_GAS_CLAIM: &str = "no gas for the claim on the receiving network";
 
 /// The claim reverted too often and Orbit signs no more; the alert carries the way out.
 pub const NO_MORE_CLAIMS: &str = "Orbit signs no more claims for this transfer";
+/// The same, while Orbit can't read whether it has arrived.
+pub const NAMED_CLAIMER_UNREAD: &str = "Orbit could not read whether this transfer has arrived; it names the only address that may claim it";
+/// The attestation in hand is past its last block.
+pub const EXPIRED_ATTESTATION: &str =
+    "Circle's confirmation for this transfer has expired, so it can't be claimed with it";
+/// Only the address this transfer names may claim it: Orbit never tries.
+pub const NAMED_CLAIMER: &str = "This transfer names the only address that may claim it on the other network, so Orbit does not claim it";
+
+/// Seconds between two looks at a transfer Orbit can only watch. Others are looked at every few
+/// seconds, and each look asks both networks.
+pub(crate) const WATCH_ONLY_EVERY_S: i64 = 300;
+
+/// When each watched-only transfer is due again, by state folder and operation. In memory: after a
+/// restart it is looked at once more.
+static WATCH_ONLY: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, String), i64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn watch_only(state_dir: &std::path::Path, op: &str, now: i64) {
+    if let Ok(mut due) = WATCH_ONLY.lock() {
+        due.insert((state_dir.into(), op.into()), now + WATCH_ONLY_EVERY_S);
+    }
+}
+
+/// Not due yet. A clock that was set back never makes the pause longer.
+pub(crate) fn watched_recently(state_dir: &std::path::Path, op: &str, now: i64) -> bool {
+    WATCH_ONLY.lock().is_ok_and(|due| {
+        due.get(&(state_dir.into(), op.into()))
+            .is_some_and(|at| (1..=WATCH_ONLY_EVERY_S).contains(&(at - now)))
+    })
+}
 
 /// What holds a claim, read from the row's last recorded reason.
 fn hold_from(reason: Option<&str>) -> Option<Hold> {
@@ -264,7 +295,31 @@ pub fn plain_state(
         return state(
             "late",
             "Needs a manual claim.",
-            "The network turned the claim down three times, so Orbit stopped sending it. The alert about this transfer says how to claim it. The money is safe.",
+            "The network turned the claim down three times, so Orbit stopped sending it. The money hasn't arrived yet. Please don't send it again; ask your agent what the alert about this transfer says.",
+            None,
+        );
+    }
+    if reason.is_some_and(|r| r.contains(NAMED_CLAIMER)) {
+        return state(
+            "late",
+            "Not arrived yet.",
+            "Only the app this transfer was started with can complete it. Orbit keeps checking whether it has arrived.",
+            None,
+        );
+    }
+    if reason.is_some_and(|r| r.contains(NAMED_CLAIMER_UNREAD)) {
+        return state(
+            "on_its_way",
+            "On its way.",
+            "Orbit couldn't check just now whether it has arrived, and keeps checking.",
+            None,
+        );
+    }
+    if reason.is_some_and(|r| r.contains(EXPIRED_ATTESTATION)) {
+        return state(
+            "late",
+            "Not arrived yet.",
+            "Circle's confirmation for this transfer has expired, so Orbit can't collect it for now. Please don't send it again. Orbit keeps checking.",
             None,
         );
     }
@@ -301,16 +356,16 @@ pub fn plain_state(
         let hold = hold_from(reason);
         let why = match hold {
             Some(Hold::Network) => {
-                "Orbit is double-checking its connection to the receiving network, so the claim waits for that check to clear. The money is safe."
+                "Orbit is double-checking its connection to the receiving network, so the claim waits for that check to clear. It hasn't arrived yet; please don't send it again."
             }
             Some(Hold::Retrying) => {
-                "Orbit could not send the claim yet. It tries again on each check. The money is safe."
+                "Orbit could not send the claim yet. It tries again on each check. It hasn't arrived yet; please don't send it again."
             }
             Some(Hold::NeedsGas) => {
-                "Your agent's wallet has no gas on the receiving network, so the claim was not sent. Orbit sends it once there is gas. The money is safe."
+                "Your agent's wallet has no gas on the receiving network, so the claim was not sent. Orbit sends it once there is gas. It hasn't arrived yet; please don't send it again."
             }
             Some(Hold::NeedsCheck) => {
-                "Orbit could not confirm this transfer's details yet and keeps checking. If this lasts, ask your assistant to send support what happened. The money is safe."
+                "Orbit could not confirm this transfer's details yet and keeps checking. If this lasts, ask your assistant to send support what happened. Please don't send it again."
             }
             None => "Circle has confirmed it; Orbit claims it on the next check.",
         };
@@ -603,8 +658,7 @@ pub(crate) mod tests {
         let s = plain_state(&p, Some(&held), now);
         assert_eq!(s.hold, Some(Hold::Network));
         assert!(s.why.unwrap().contains("check to clear"));
-        let failed =
-            "CCTP claim submission failed (insufficient funds) — the burn is still claimable";
+        let failed = "CCTP claim submission failed (insufficient funds) — not claimed yet; Orbit tries again";
         assert_eq!(
             plain_state(&p, Some(failed), now).hold,
             Some(Hold::Retrying)

@@ -12,9 +12,11 @@
 //!   receipts, the first-sitting questions) are left out by default; every
 //!   other field, including all that can still change, is kept.
 //!   `detail: true` returns the full picture, unchanged.
-//! - **Short answers for the four largest reads** (`get_portfolio`,
-//!   `get_market_context`, `list_actions`, `health_check`), see
-//!   [`super::short_answer`]; `detail: true` returns the full answer.
+//! - **Short answers for the largest reads** (`get_portfolio`,
+//!   `get_market_context`, `list_actions`, `health_check`, `package_health`),
+//!   see [`super::short_answer`]; `detail: true` returns the full answer.
+//! - **Pages** for the two that can still be far too long, see
+//!   [`super::paged_answer`].
 use rmcp::model::{CallToolResult, RawContent};
 use serde_json::{Map, Value, json};
 
@@ -124,7 +126,7 @@ pub(crate) fn on_wire(
             }
         }
     }
-    // The four largest reads answer short unless `detail` (see `short_answer`).
+    // The largest reads answer short unless `detail` (see `short_answer`).
     if super::short_answer::SHORT_TOOLS.contains(&tool) && !detail && result.is_error != Some(true)
     {
         for content in result.content.iter_mut() {
@@ -133,6 +135,17 @@ pub(crate) fn on_wire(
                 && let Some(short) = super::short_answer::shorten(tool, args, &full)
             {
                 t.text = short.to_string();
+            }
+        }
+    }
+    // What is still far too long to read comes in pages.
+    if result.is_error != Some(true) && matches!(tool, "get_history" | "get_market_context") {
+        for content in result.content.iter_mut() {
+            if let RawContent::Text(t) = &mut content.raw
+                && let Ok(full) = serde_json::from_str::<Value>(&t.text)
+                && let Some(page) = super::paged_answer::page(tool, args, &full)?
+            {
+                t.text = page.to_string();
             }
         }
     }

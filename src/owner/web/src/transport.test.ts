@@ -3,7 +3,7 @@ import {readdirSync, readFileSync, statSync} from 'node:fs';
 import {dirname, join, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import {askOrbit, callOrbit, OrbitSilent, readLimitMs, setTransport} from './transport';
+import {askOrbit, callOrbit, OrbitSilent, PATIENT_CUT_MS, PATIENT_WAIT_MS, patientKey, patientRead, readLimitMs, setTransport} from './transport';
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {setTransport(null);vi.useRealTimers();vi.unstubAllGlobals();});
@@ -49,6 +49,49 @@ describe('the one way to Orbit', () => {
   for (const tool of ['get_setup_funding_balances', 'get_reviewed_batch_status']) expect(readLimitMs(`/api/console/${tool}`, 'POST')).toBe(45_000);
   expect(readLimitMs('/api/console/run_quick_setup', 'POST')).toBeUndefined();
   expect(readLimitMs('/api/proposals/1/approve', 'POST')).toBeUndefined();
+ });
+});
+
+describe('reads that may save something on the way', () => {
+ const plan = '/api/console/get_protection_plan', funds = '/api/console/get_funding_plan';
+ it('are the two plan reads, never one that asks for a new plan or hands the fees back, nor anything that sends', () => {
+  expect(patientKey(plan, '{"safe":"a","expected_chain_id":1}')).toBe(patientKey(plan, {expected_chain_id: 1, safe: 'a'}));
+  expect(patientKey(plan, '{"safe":"a"}')).not.toBe(patientKey(plan, '{"safe":"b"}'));
+  expect(patientKey(funds, '{}')).toBeDefined();expect(patientKey(funds, '{"existing_only":true}')).toBeDefined();
+  for (const body of ['{"refresh":true}', '{"chains":["base"],"refresh":true}', '{"hand_back":"base"}', '{"replace_waiting":"0xaa"}']) {
+   expect(patientKey(funds, body)).toBeUndefined();expect(readLimitMs(funds, 'POST')).toBeUndefined();
+  }
+  for (const tool of ['run_funding_plan', 'enable_guardian_protection', 'prepare_watchdog', 'end_plan_gas_transfer', 'restart_watchdog', 'generate_onboarding_batch']) {
+   expect(patientKey(`/api/console/${tool}`, '{}')).toBeUndefined();expect(readLimitMs(`/api/console/${tool}`, 'POST')).toBeUndefined();
+  }
+  expect(readLimitMs('/api/console/get_add_chain_context', 'POST')).toBe(60_000);
+ });
+ it('stop being waited for after a minute and are cut after three', async () => {
+  let signal: AbortSignal | undefined;
+  const answer = patientRead('one', s => {signal = s;return new Promise((_ok, no) => s.addEventListener('abort', () => no(s.reason)));}), said = expect(answer).rejects.toBeInstanceOf(OrbitSilent);
+  let waiting = true;answer.catch(() => {waiting = false;});
+  await vi.advanceTimersByTimeAsync(PATIENT_WAIT_MS - 1);expect(waiting).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);await said;expect(signal!.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(PATIENT_CUT_MS - PATIENT_WAIT_MS - 1);expect(signal!.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);expect(signal!.aborted).toBe(true);
+ });
+ it('run at most one more beside one that hangs; the next waits its turn', async () => {
+  const asked: ((v: string) => void)[] = [], ask = () => new Promise<string>(ok => asked.push(ok)), shown: string[] = [];
+  const read = () => {const p = patientRead('two', ask);p.then(v => shown.push(v), () => {});return p;};
+  void read();await vi.advanceTimersByTimeAsync(PATIENT_WAIT_MS);
+  void read();void read();await vi.advanceTimersByTimeAsync(1_000);expect(asked).toHaveLength(2);
+  // Another wallet's read isn't held up.
+  let other = false;void patientRead('three', async () => {other = true;});await vi.advanceTimersByTimeAsync(0);expect(other).toBe(true);
+  // The second answers, then the first one, which nobody waits for any more: its late answer reaches nobody.
+  asked[1]('newer');await vi.advanceTimersByTimeAsync(0);expect(asked).toHaveLength(3);
+  asked[0]('late');await vi.advanceTimersByTimeAsync(0);expect(shown).toEqual(['newer']);
+  asked[2]('newest');await vi.advanceTimersByTimeAsync(0);expect(shown).toEqual(['newer', 'newest']);
+ });
+ it('never ask later for someone who has stopped waiting', async () => {
+  const asked: ((v: string) => void)[] = [], read = () => patientRead('four', () => new Promise<string>(ok => asked.push(ok)));
+  read().catch(() => {});await vi.advanceTimersByTimeAsync(PATIENT_WAIT_MS);
+  read().catch(() => {});read().catch(() => {});await vi.advanceTimersByTimeAsync(PATIENT_WAIT_MS);
+  asked[0]('x');await vi.advanceTimersByTimeAsync(0);expect(asked).toHaveLength(2);
  });
 });
 

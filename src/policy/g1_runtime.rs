@@ -469,6 +469,10 @@ pub struct GlobalProvenance {
     /// reference confirmed (the action is marked unconfirmed).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub other_safes_unconfirmed: bool,
+    /// The largest value this action's position may have
+    /// ([`crate::policy::global_eval::position_limit`]). For the refusal's own words.
+    #[serde(skip)]
+    pub position_limit: Option<U256>,
 }
 
 /// A snapshot older than this many multiples of the poll interval is stale
@@ -615,6 +619,7 @@ pub fn gather_denominator(
         safes,
         recomputed: true,
         other_safes_unconfirmed: false,
+        position_limit: None,
     };
     (nav, basis, prov)
 }
@@ -776,6 +781,8 @@ mod gather_tests {
                 state: "sent".into(),
                 sent_unix: 1,
                 tracking_gap: None,
+                arrived: false,
+                counted_there: None,
                 value_raw: Some(crate::portfolio::Signed::credit(
                     alloy::primitives::U256::from(3_000_000u64),
                 )),
@@ -819,6 +826,8 @@ mod gather_tests {
                 state: "sent".into(),
                 sent_unix: 1,
                 tracking_gap: None,
+                arrived: false,
+                counted_there: None,
                 value_raw: Some(crate::portfolio::Signed::ZERO),
             });
         let g = roll_up(&docs);
@@ -852,6 +861,8 @@ mod gather_tests {
                 state: "sent".into(),
                 sent_unix: 1,
                 tracking_gap: None,
+                arrived: false,
+                counted_there: None,
                 value_raw: None,
             });
         let g = roll_up(&docs);

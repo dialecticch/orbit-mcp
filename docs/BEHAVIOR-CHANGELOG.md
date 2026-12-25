@@ -10,6 +10,143 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.20 (unreleased)
+
+### Check these before you update
+
+- `simulate_action` and `execute_action` refuse a field that this kind of `call` doesn't take, and say where it belongs. Before, Orbit ignored it: a `safe` written inside `call` left the action on the default Safe. `safe` goes next to `call`; if it stands in both places, take the inner one out. Names inside `mgmt_params`, `acct_params` and `params` are checked as before.
+- `cancel_unresolved_send` has a new required field `question`. A call without it is refused; see "Sending and trying again".
+- An order Orbit doesn't place because two connections disagree answers with the code `core_order_refused` instead of `invalid_params`; see "Hyperliquid".
+- `get_history` with `view="events"` and `get_market_context` with `detail=true` answer in pages; see "Actions and refusals".
+- An `execute_action` repeated with the same key can be refused with `queued_action_open`, `queued_action_closed`, `queued_action_running` or `queued_action_unresolved`; see "Sending and trying again".
+- `orbit-mcp portal_link` from a shell now refuses with exit code 2; see "The browser view".
+- `resolve_operation` with `not_executed` on a send whose answer was lost now needs Orbit's own check first. If that can't be done, nothing is recorded. The amount stays counted until another transaction has used the send's number.
+- Expected after updating, not a fault:
+  - A stop on Orbit's Hyperliquid key that an alert made before the update stays after "I placed these" until the owner lets Orbit use the key again. An alert already open at the update therefore needs two steps, once.
+  - A HYPE purchase sent with 0.1.18 can raise the orders alert once more.
+  - A stop-loss that an earlier version already closed isn't reported afterwards.
+  - Sends given up before the update have no saved amount or hash, so Orbit can't watch them like new ones.
+  - A top-up plan for the protection wallet that is paid out of the Safe and was approved before the update has to be made again.
+
+### Sending and trying again
+
+- A retry with the same `idempotency_key` goes out at the first send's number, so only one of the two can go through. It uses the next number only when Orbit can show that another transaction of its own took the first one. If Orbit can't tell, nothing is sent and the operation stays open. While the first can still arrive, a transfer between networks goes out again only at the first one's number.
+- Orbit saves an action's transaction hash before sending it. A send whose answer was lost is settled by its own receipt when it arrives later, and its amount then counts towards your limits.
+- An `evaluation_timeout` answer carries `may_have_been_sent`. `false`: nothing was sent, and you can try again; after `execute_action`, with the same `idempotency_key`. `true` (only from `execute_action`): Orbit doesn't know yet whether the action went out. Don't send it again under a new key; the answer names the `idempotency_key` and, where known, the `tx_hash`. Look in `list_incomplete_operations` and check the position or balance.
+- `simulate_action` adds `earlier_send_open` when an action like the one you are checking was sent earlier and can still go through. It goes by the kind of action and its tokens, not by the amounts. If it is the same action, don't send it again.
+- An `execute_action` repeated with the key of an action that is waiting for approval or in its waiting period gives the review that exists; it isn't queued twice. Once that review has ended or runs, the answer is a refusal with a code: `queued_action_closed` (prepare the action again with a new key if the user still wants it), `queued_action_running`, or `queued_action_unresolved` (it may have been sent: don't use a new key). A request that differs from the queued one, such as the same swap with a new quote, is refused as `queued_action_open` while the queued one can still run: use a new key only if the user wants a second, different action. The order keeps the stop-loss it was queued with; one prepared since isn't used.
+- A review whose send has no known outcome yet is `unresolved`, also when the network refused the signed send. Orbit keeps watching it, and `get_confirmation` changes to the real result once it is known. A review that reads `failed` or `dropped` changes to `executed` if its send went through after all.
+- Orbit keeps watching a signed transaction that the network turned down, because it can still arrive. It keeps its amount counted or notes it as given back, and tells the agent to repeat the same action with the same `idempotency_key`.
+- `cancel_unresolved_send` also ends a send whose hash is known and that no block has taken. Such a row in `list_incomplete_operations` says `cancel_available: true`, with a `cancel_question` and, where a hash is known, a `cancel_tx_hash`. **The call has a new required field `question`** and a new `tx_hash`: ask the user `cancel_question` word for word, then pass the question as asked, their reply and that hash. An approval covers that one send only.
+- A cancel counts only once it is final. Until then the outcome is `not_final`, the original stays open and its amount stays counted; Orbit keeps checking by itself. The network can still take the original first (`original_went_through`); that outcome does not say whether the original succeeded, so read its result.
+- The idempotency key of a cancelled action is finished. If the user wants the action after all, read the position and prepare it again with a fresh key.
+- When Orbit can't save the result of a send, the answer still gives the real result, with `notes.not_saved`. Don't repeat the action, and tell the user what the note says.
+- When a gas transfer or a payment for protection is stuck, closing, withdrawing or cancelling an order can take its place in the queue once it was last sent at least two minutes ago. If the earlier transfer goes through first, the action was not carried out; Orbit says so and shows it under Needs you.
+- `health_check`, `list_incomplete_operations` and the weekly clean-up follow one rule for open entries. An attempt shown to have sent nothing leaves the list at once. One that may still arrive stays, and says so.
+
+### Protection (loss check, watchdog)
+
+- After you approved protection, Orbit goes on to start it when the payment for its network fees arrives after the page was closed. It looks for the payment up to four times by itself, and then says what to do.
+- When fees rose too far for the approved payment, Orbit offers a new review. When the protection wallet got enough another way, protection starts, and an open payment that is no longer needed can be closed for a network fee.
+- Orbit finishes a restart of protection by itself.
+- Before it sends a top-up of the protection wallet, Orbit looks for an earlier one that may still arrive and reads the wallet's balance again. If money arrived in the meantime, or the balance can't be read, nothing is sent and Orbit says so. In rare cases both top-ups can still arrive; the money then stays in your protection wallet.
+- A top-up of the protection wallet waits while another transaction of the agent's wallet on that network isn't confirmed.
+- When protection is running and needs nothing, the plan says "Protection is on".
+- The entry of a payment for protection that can no longer arrive closes after Orbit has proof from a final block. If a read fails, it stays open.
+
+### Gas for another network
+
+- Orbit marks a gas transfer to another network as finished by itself once it arrived or was refunded. Before, that happened only when the agent asked for its status or planned the next one.
+- A transfer made before a newer Gas Top Up package names another Relay address is still followed after the change, and no longer keeps that wallet from getting gas.
+- When Relay reports a gas transfer as failed, Orbit keeps checking it, because Relay can still deliver or refund it. Until then, for up to an hour, Orbit doesn't plan another transfer to the same wallet on that network. This lowers the risk of sending the gas twice. For the protection wallet it is up to 10 minutes.
+- During that wait the user can send the gas themselves and setup goes on, and the other steps of an approved spending plan are carried out. If Relay could neither deliver nor refund a transfer, the status says so, and that it needs Relay's support.
+- On the owner page a person can send the network fees for another network to the agent's wallet themselves instead of letting Orbit move them. Until enough has arrived there, Orbit doesn't send them itself. It still sends the fees for the protection wallet. They can hand it back to Orbit with a new spending plan.
+- Orbit's gas figures count the tip as well as the base fee. When costs rise above an approved plan, the plan waits within its validity instead of ending.
+- When HyperEVM's network fees are unusually high, Orbit says so beside the amount and recommends waiting. The person can also go on with the amount shown.
+
+### USDC transfers between networks
+
+- Orbit's first search for USDC transfers it has no record of goes seven days back, newest blocks first. If a connection refuses older blocks, Orbit says so, and older transfers can still be missing.
+- A transfer that has arrived counts at one end only in your total.
+- Orbit recognises HyperEVM and the other networks it knows for transfers, names and links also when the network was connected later. A transfer that names another address as its only claimer is left alone, and Orbit says so.
+- Messages about a waiting transfer say what is known and not to send it again.
+
+### Hyperliquid
+
+- An order Orbit doesn't place because your two network connections report different positions or market data, or because your position couldn't be read, now says so in plain words, with the next step. What is refused stays the same. For agents and scripts: the answer's code is now `core_order_refused` instead of `invalid_params`, with `reason_code` `core_position_differs`, `core_market_differs` or `core_position_unread`; the technical text is in `technical`.
+- `health_check` and the connection settings no longer say that orders through a HyperEVM connection that can't answer are refused while another one works. They now say that Orbit uses the other connection, and that orders are refused only when none can answer.
+- A different position reading from your network connection and Orbit's reference connection, as can happen right after a fill, no longer stops the closing of a Hyperliquid position by itself. Your limits still apply, and so does the one full check of a new connection. A pause about nothing else doesn't hold a close either. New orders are still refused, and the pause stays until both agree.
+- An order that arrives late keeps its one stop-loss, or Orbit tells you. While the first order can still arrive, the same order under a new key is refused, and the answer names the key to use.
+- A failed read right after one of Orbit's own orders no longer raises the alert for orders Orbit didn't send. The one order that matches waits for up to 30 minutes from the first failed read, then it is judged as before.
+- When an orders alert ends, a stop you made yourself stays.
+- Withdrawals, moves and HYPE purchases are judged by Hyperliquid's own record. An unfilled HYPE purchase reads "Not bought: Hyperliquid didn't fill this HYPE purchase. Nothing was spent."
+- When Orbit can't tell which of several equal sends a record belongs to, it says that it can't tell. It doesn't call one done and doesn't suggest sending again.
+- If Orbit can't read its own records of waiting stop-losses, it refuses a new perp order (`stop_records_unreadable`). Closing, shrinking, cancelling and placing a stop-loss don't depend on that check.
+- Stop-losses on Hyperliquid's newer markets are read from the venue that holds the position. If a venue's orders couldn't be read, Orbit names it.
+- When the highest price for a HYPE purchase is too high, the refusal names the highest one allowed right now.
+- Before a deposit to Hyperliquid, the simulation says when the Safe has no HYPE there, or that Orbit couldn't check. Getting money back out needs a little HYPE, and the note says how to get it.
+- When a Hyperliquid position is gone, `get_portfolio` (`closed_perps`) and `what_changed` (`closed` in `perp_changes`) say how it was closed: by Orbit's stop-loss, by its take-profit, by another order sent through Orbit, by a liquidation, or not through Orbit. If Orbit can't tell, it says so. Closings are shown for up to 14 days.
+
+### Actions and refusals
+
+- New tool `check_move`: it says whether a move of up to four steps (swap, deposit, bridge) fits under the owner's limits, before anything is quoted or simulated. For the move and for each step it answers "yes", "no" or "couldn't check". It is no permission and reserves nothing; every step is still simulated and checked. It doesn't cover Hyperliquid orders, borrowing or withdrawals.
+- When a limit on amounts refuses an action (for example the limit for one action or the daily limit), the refusal also says how much fits now and, where Orbit knows it, when more does. The limits themselves are unchanged.
+- When a limit measured as a share of your total refuses an action, the refusal says when money on Hyperliquid, or money still on its way between your networks, isn't in that total.
+- When a contract refuses a step for one of three common reasons (a token or withdrawal ticket that doesn't exist, a balance too small, a result below the minimum), Orbit says which. If the Safe holds too little of a token, the first sentence says how much it holds and how much is needed.
+- A move of USDC to another network that accepts a larger loss than the module allows is refused before the test run. The refusal gives both figures and the smallest minimum amount the module accepts.
+- An expired simulation is refused with a new simulation of the same call beside it (`fresh_simulation`), and with what changed. Orbit never sends it by itself. An expired swap quote needs a new quote (`new_quote_needed`).
+- A wrong action name is answered with similar names. Orbit never picks one. `get_market_context` takes `"*"` for a short answer about every Safe.
+- Long answers come in pages: `get_history` with `view="events"`, and `get_market_context` with `detail=true`. `more` says that there is more, and `next_cursor` gets the next page. `package_health` gives a short answer; `detail=true` gives the full reports.
+- For a loan, Orbit says that you leave it by repaying, so there is no amount to withdraw (`exit_words`). No limit uses this, and the warning about the missing figure stays.
+- Correction to two earlier 0.1.x entries: the figures they place in `get_gas_health` are in `health_check` with `detail: true`. There is no tool called `get_gas_health`.
+
+### Tools in the list
+
+- `portal_link`, `portal_pairings`, `owner_signed_step`, `open_owner_wizard`, `prepare_hyperliquid_signer_removal`, `finalize_root_update` and `get_onboarding_status` stay in `tools/list` after first setup. Some agent apps only call listed tools: when a tool Orbit or a guide names isn't in your list or isn't found, call `open_tools` with its group, then use it. The guides name the groups they need.
+
+### The hourly check
+
+- `routine_check` now also says when a newer Orbit version is out, once per version. `tell_the_person` then has the version, a link for the person and the question, and `new_version` has what to do. Ask the person. Call `self_update` only after their yes to that question, never in the same routine run, and with exactly the `tag` in `new_version.after_their_yes`. Afterwards check that protection is on. On a Homebrew install the sentence names the Homebrew command instead, and `after_their_yes` is missing.
+- Orbit reads its public release list on GitHub for this, once a day; if that fails, it tries again after an hour at the earliest. That also holds across restarts. It shares that read with the owner page. `version_check = false` under `[mcp]` in the config stops it for both. A stable version hears about stable versions only.
+- `self_update` stays in `tools/list` after first setup.
+
+### The browser view
+
+- A browser can be connected right after a wallet is set up on Base or HyperEVM. Its view and its pause work from the start.
+- On Ethereum it takes about 20 minutes after setup; your agent says when.
+- If Orbit can't confirm the wallet yet, your agent says when to try again instead of giving you a link that wouldn't work.
+- `portal_link` checks who controls the wallet before it makes a link. When Orbit can't confirm that yet, as can happen shortly after setup, it refuses with `wallet_not_confirmed` and `link_created: false`. Tell the person what the message says; where `try_again_minutes` is given, call it again after that time if they still want the link.
+- A link from `portal_link` can be answered only by the Orbit process that made it. Keep that process running until the browser is connected. If your app starts a new Orbit for every call, the link can't work there; tell the person so.
+- `orbit-mcp portal_link` and `orbit-mcp call portal_link` from a shell now refuse, because that command ends right away and nobody could answer its link. An earlier link stays open. Call `portal_link` as a tool of the Orbit your app keeps running. If your app doesn't show that tool, ask the person to restart Orbit in the app, then try again.
+- `portal_pairings` has `last_link`: `open`, `paired`, `ended` with a `reason`, or `other_process` with a `note`, when another Orbit process made the last link. Look there when the page keeps waiting.
+- When the page starts over with its next attempt, Orbit follows it instead of ending the link. A link still allows three attempts in all. If the page says after a reload that it needs a new link, make one.
+- When you pause Orbit from a paired browser, the browser now gets its confirmation even on a day when Orbit has already sent very many updates.
+- An update that was being prepared when you paused can no longer make the browser show Orbit as running again.
+
+### Wallets and history
+
+- `configure_safe` takes `disconnect: true`: a connected wallet that this Orbit never set up and can't act for leaves Orbit's list on this device. Nothing happens on the network. The agent asks the user first and names the wallet. A wallet set up with this Orbit stays, and so does one with Orbit's module that the user confirmed with a signature, one where a key of this Orbit has a role, one with something still open, any wallet once limits were signed, and one Orbit can't check.
+- When a wallet connected earlier holds the name a new one needs, setup and its status name this step instead of the settings file. An entry that an earlier version saved for an address with no Safe at it can be taken out too.
+- After a wallet was taken out, the setup page can save your own network connection again. Orbit first compares it with its reference connections. From chat it stays refused until the new wallet is set up. When Orbit refuses a connection after that comparison, the setup page shows the reason.
+- A new wallet that gets the name of an earlier one starts its own history. The earlier wallet's readings are kept apart and come back if the name stands for it again. Money on its way between networks counts only for the wallet that sent it, not for a new wallet with the same name.
+- A connected wallet that isn't set up with Orbit says so (`not_set_up` in `list_safes`).
+- When the total leaves out a wallet that isn't set up with Orbit, the answer names that wallet. It also says when the total may be off because Orbit doesn't know what became of a transfer between networks.
+- Two wallets on one network are named apart in Settings, Rules and changes to approve.
+
+### Setup and the owner page
+
+- When the network doesn't take your signed setup, Orbit now tries again a few times with the same transaction. The same approval can't take effect twice. If it still isn't through, "Try again" uses the approval you already signed, for up to an hour.
+- Orbit says that your setup wasn't sent only when that is certain. If an earlier approval of yours is the one that went through, Orbit says so, shows how it differs from the one you just signed, and finishes setup with the one that is active.
+- When network fees have risen above what Orbit showed you, it names today's cost and asks before it sends your setup. You don't sign again.
+- When the transaction that creates your wallet was already sent and can still go through, Orbit keeps the approval keys you chose first until that is settled, and says so.
+- First setup asks the network far less, and a slow answer is no longer cut off by the next check. Before your approval creates the module, Orbit no longer sends it questions that can't have an answer yet. The checks and their results are the same.
+- While Orbit works through setup steps, the setup page checks the full setup status every 15 seconds instead of every 5, so more of the connection is left for the setup itself. The step list still updates every 5 seconds, and a finished step or the end of the work is followed by a full check at once.
+- More steps go on by themselves after a failed read. A step that stopped says why, next to Try again.
+- When the connection to a network endpoint drops while the simulator is starting or reading, the simulator asks again a few times instead of giving up at the first drop.
+- Adding a network asks you for network fees only when Orbit's own transfer didn't go out.
+- The page offers the wait between actions only where it can be saved. When the wait between actions was copied from another wallet, Orbit says so. If the connection drops as setup starts, the page says so beside the button that starts it again.
+- `get_add_chain_context` gives every address in checksum form, the recorded signers included, so its answer can go back into `record_quick_setup_inputs` as it is. A `context_revision` read before the update still stands.
+
 ## 0.1.19 (2026-12-24)
 
 - The stable release. It ships what v0.1.19-rc.2 and rc.4 carried (rc.1 and rc.3 were never published); the release notes on those tags and on v0.1.19 describe it for people. The sections below are what rc.4 added. Agent-facing changes since 0.1.18:
@@ -387,9 +524,9 @@ as "nothing changed".
 ### Gas Top Up with a wait between two top-ups
 
 - A new Gas Top Up package version makes the Safe itself refuse a second top-up to the same wallet until a set time has passed (8 hours in the package). Each wallet has its own timer: the agent's wallet, the guardian and every wallet the owner added. The amount per top-up is still fixed and still not a total. Orbit supports both versions: an install whose root carries the earlier top-up (no wait) works exactly as before, until the owner approves a root from the new package.
-- `get_gas_health`: a top-up with a wait has, in `active_top_up_permission.permissions[]`, `min_interval_seconds` and `repeat_rule` ("At most once every 8 hours for this wallet. The Safe refuses an earlier top-up."), plus where the timer lives (`interval_key`, `interval_store`, `interval_helpers`). `repeatable` stays `true`: it can be repeated, after the wait. Its row in `refill_affordability[]` has `min_interval_seconds`, `possible_now` (true, false, or null when it could not be read), `last_top_up_at`, `next_top_up_at`, `next_top_up_unix`, `wait_seconds` and, when a top-up is not possible yet, `wait_note`: "The next gas top-up for this wallet is possible at 14:30 UTC." (with the date when it is more than a day away). Rows of a top-up without a wait have none of these fields.
+- `health_check` with `detail: true`, in a Safe's `gas_status`: a top-up with a wait has, in `active_top_up_permission.permissions[]`, `min_interval_seconds` and `repeat_rule` ("At most once every 8 hours for this wallet. The Safe refuses an earlier top-up."), plus where the timer lives (`interval_key`, `interval_store`, `interval_helpers`). `repeatable` stays `true`: it can be repeated, after the wait. Its row in `refill_affordability[]` has `min_interval_seconds`, `possible_now` (true, false, or null when it could not be read), `last_top_up_at`, `next_top_up_at`, `next_top_up_unix`, `wait_seconds` and, when a top-up is not possible yet, `wait_note`: "The next gas top-up for this wallet is possible at 14:30 UTC." (with the date when it is more than a day away). Rows of a top-up without a wait have none of these fields.
 - `get_gas_top_up`: `min_interval_seconds` is the wait the installed package carries on that network, or null. `next` ends "Each fixed amount is per call and is not a cumulative spending cap. The Safe allows one top-up per wallet every 8 hours." when there is one.
-- A top-up asked for too early is neither simulated nor sent. `simulate_action`, `execute_action` and `fund_guardian` answer "The next gas top-up for this wallet is possible at 14:30 UTC. Nothing was sent." with code `gas_top_up_too_early` (`retry: false`). No gas is spent. Read `next_top_up_at` in `get_gas_health` before asking, and do not retry in a loop: gas that is needed sooner has to be sent to the wallet directly (the owner sends it, or the gas route).
+- A top-up asked for too early is neither simulated nor sent. `simulate_action`, `execute_action` and `fund_guardian` answer "The next gas top-up for this wallet is possible at 14:30 UTC. Nothing was sent." with code `gas_top_up_too_early` (`retry: false`). No gas is spent. Read `next_top_up_at` in `health_check` (`detail: true`) before asking, and do not retry in a loop: gas that is needed sooner has to be sent to the wallet directly (the owner sends it, or the gas route).
 - One top-up at a time. Where Orbit used to send several top-ups in a row, it now plans one when the permission has a wait. The spending plan for adding a network refuses when one top-up does not cover what the agent's wallet needs: the existing sentence about what the wallet needs, then "One top-up of 0.002 ETH can be sent now. The rest needs gas sent to the wallet directly." (`source_gas_short`, option `send_yourself`); once the rest has arrived, the plan carries one top-up. When the wallet was topped up too recently it says "The next gas top-up for this wallet is possible at 14:30 UTC. To continue now, send … to the agent's wallet on Base yourself." `get_add_network_gas_check`: `gas_top_up` has `min_interval_seconds`, `uncovered_wei` and `limit_note` (one of those sentences, or null), `calls_needed` is at most 1, and `can_orbit_wallet_pay` is false while the wait runs. Permissions without a wait still get as many top-ups as cover the need.
 - The owner sees the wait wherever the top-up is shown: under the gas top-up rows of a settings approval ("Each amount is sent per top-up, at most once every 8 hours for each wallet. It is not a total. Receiving gas gives no control over your Safe."), on the Fee top-ups screen, in the setup review ("0.002 ETH each to your agent wallet, at most once every 8 hours") and in the permission review ("0.002 ETH per call, at most once every 8 hours"). A wait added to an unchanged amount is shown as a change.
 - `compose_root` checks the new package's values before a root is made: the store and the three helper contracts must be the ones Orbit knows for that network (Ethereum, Base, HyperEVM) and must carry the expected code on chain, the wait must be between one second and 30 days, and each wallet must have its own timer. Otherwise nothing is composed, for example: "The Gas Top Up helper 0x… on chain 8453 is not deployed, so the wait between top-ups would not be enforced. Nothing was composed."
@@ -9235,8 +9372,8 @@ plus two sign defects that were live.
   is now found by scanning the module's `DepositForBurn` and recorded
   retroactively. **The escalation clock is anchored to the burn block**, so a burn
   that has been stuck for days is loud the first time it is seen.
-  - First scan without a cursor is **bounded to ~7 days** of blocks and logs that
-    it is. An older burn unknown to the ledger is not discovered automatically.
+  - First scan without a cursor is **bounded to 302,400 blocks** (about 17 hours
+    on Base, 3.5 days on HyperEVM, 42 days on Ethereum) and logs that it is. An older burn unknown to the ledger is not discovered automatically.
 - **An unclaimed burn appears in `health_check` as `unclaimed_cctp_burns`** —
   separate from `incomplete_operations`, because funds have LEFT and not arrived.
   When Circle has attested, the entry carries `remedy.to` and `remedy.data`: the

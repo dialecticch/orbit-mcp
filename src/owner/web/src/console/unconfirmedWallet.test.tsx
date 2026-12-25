@@ -12,7 +12,7 @@ const address='0x'+'4'.repeat(40);
 const row={name:'base-safe',chain:'base',safe:address,module:'0x'+'5'.repeat(40),default_context:true};
 const networks=[{chain:'base',chain_id:8453}];
 const mine=scopeForSafe(row,networks)!,other=scopeForSafe({...row,ownership_not_confirmed:true},networks)!;
-const nothing={total:0n,groups:[],missing:[],unpricedNames:[],unreadable:false,approximate:false,own:null,owe:null} as unknown as PortfolioSummary;
+const nothing={total:0n,groups:[],missing:[],unpricedNames:[],noTotal:false,leftOut:[],transfers:[],unreadable:false,approximate:false,own:null,owe:null} as unknown as PortfolioSummary;
 const home=(extra:Partial<HomeViewProps>)=>renderToStaticMarkup(<HomeView portfolio={{value:nothing,failed:false,retry:vi.fn()}} activity={{entries:[],failed:false,retry:vi.fn()}} needs={{server:[],page:[],failed:false}}
  agent={{state:'running',busy:false,error:null,requestPause:vi.fn(),resume:vi.fn()}} protection={null} onNeed={vi.fn()} onOpen={vi.fn()} onChanged={vi.fn()} {...extra}/>);
 

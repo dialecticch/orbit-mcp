@@ -2621,6 +2621,8 @@ mod tests {
         /// serves past blocks), but its state is today's: the sender's
         /// nonce before its transaction already counts it.
         honest_probe_today_state: bool,
+        /// The node really serves past blocks: the position was worth 5000 before.
+        serves_past: bool,
     }
     /// What else the receipt shows leaving the Safe.
     #[derive(Clone, Copy, PartialEq)]
@@ -2630,7 +2632,15 @@ mod tests {
         Undeclared,
         /// An NFT (a Transfer with no amount) the call does not declare.
         Nft,
+        /// A claim ticket of a contract the call calls, burned; `paid`: that contract also pays the
+        /// Safe in the same transaction.
+        Ticket {
+            paid: bool,
+        },
     }
+    /// A contract the Aave supply instruction calls (its pool), so a ticket of its own counts.
+    const ISSUER: alloy::primitives::Address =
+        alloy::primitives::address!("87870bca3f3fd6335c3f4ce8392d69350b4fa4e2");
     const OTHER: alloy::primitives::Address = alloy::primitives::Address::repeat_byte(0x44);
     const CLEAN: NodeShape = NodeShape {
         checks: true,
@@ -2640,9 +2650,10 @@ mod tests {
         extra: Extra::None,
         cap_bps: 100,
         honest_probe_today_state: false,
+        serves_past: false,
     };
 
-    /// A node that ignores block tags (HyperEVM's), serving one Aave USDC
+    /// A node that ignores block tags (HyperEVM's) unless its shape says otherwise, serving one Aave USDC
     /// deposit Orbit sent: the transaction, its receipt with the module's
     /// PositionManaged event, and the module's loss caps.
     async fn onchain_node(
@@ -2749,6 +2760,24 @@ mod tests {
                     "0x".into(),
                     Some(format!("0x{:064x}", 9)),
                 )),
+                Extra::Ticket { paid } => {
+                    logs.push(transfer(
+                        ISSUER,
+                        safe,
+                        alloy::primitives::Address::ZERO,
+                        "0x".into(),
+                        Some(format!("0x{:064x}", 9)),
+                    ));
+                    if paid {
+                        logs.push(transfer(
+                            OTHER,
+                            ISSUER,
+                            safe,
+                            format!("0x{:064x}", 1_009),
+                            None,
+                        ));
+                    }
+                }
             }
             json!(logs)
         };
@@ -2801,7 +2830,7 @@ mod tests {
                             if shape.probe_limited {
                                 return axum::Json(json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32005,"message":"project rate limit"}}));
                             }
-                            if shape.honest_probe_today_state {
+                            if shape.honest_probe_today_state || shape.serves_past {
                                 let asked = u64::from_str_radix(tag.trim_start_matches("0x"), 16).unwrap();
                                 json!(format!("0x{asked:064x}"))
                             } else {
@@ -2810,8 +2839,10 @@ mod tests {
                         }
                         // Today's count: the transaction (nonce 0) is in it.
                         "eth_getTransactionCount" => {
-                            json!("0x1")
+                            json!(if shape.serves_past && tag == "0x1f3" { "0x0" } else { "0x1" })
                         }
+                        "eth_getLogs" if shape.serves_past => json!([]),
+                        "eth_getBalance" if shape.serves_past => json!("0x1"),
                         "eth_getTransactionByHash" => rpc_tx,
                         "eth_getTransactionReceipt" => receipt,
                         "eth_call" => {
@@ -2831,6 +2862,19 @@ mod tests {
                                 json!(format!("0x{:064x}", 1_000_000u64))
                             } else if is("decimals()") {
                                 json!(format!("0x{:064x}", 6))
+                            } else if shape.serves_past && is("balanceOf(address)") {
+                                // The payout of a ticket shows in the balance after the block.
+                                let paid = matches!(shape.extra, Extra::Ticket { paid: true })
+                                    && tag != "0x1f3"
+                                    && req["params"][0]["to"]
+                                        .as_str()
+                                        .is_some_and(|to| to.eq_ignore_ascii_case(&format!("{OTHER:#x}")));
+                                json!(format!("0x{:064x}", 7 + 1_009 * u64::from(paid)))
+                            } else if shape.serves_past
+                                && tag == "0x1f3"
+                                && input[..4] == IMakinaXModule::accountForPositionCall::SELECTOR
+                            {
+                                json!(format!("0x{:064x}", 5_000))
                             } else {
                                 return fail("not served by this node");
                             }
@@ -2986,6 +3030,73 @@ mod tests {
         record_observation(&ctx, "demo", &cfg, &result, &sim).await;
         assert!(recorded(&ctx).is_empty());
         server.abort();
+    }
+
+    /// Collecting a matured withdrawal burns its ticket. A hold on such a position is measured again
+    /// before the next check and goes, with no owner reset and no loss counted: by the module's own
+    /// check, or from past blocks where the connection serves them. A ticket burned without a payout
+    /// stays held.
+    #[tokio::test]
+    async fn a_hold_for_a_collected_withdrawal_lifts_by_itself() {
+        let (cfg0, ctx0) = ctx_with_aave_library().await;
+        for (paid, serves_past) in [(true, false), (true, true), (false, false), (false, true)] {
+            let shape = NodeShape {
+                extra: Extra::Ticket { paid },
+                serves_past,
+                ..CLEAN
+            };
+            let (url, server, result, sim) = onchain_node(&cfg0, &ctx0, shape).await;
+            let (cfg, ctx) = ctx_on(&url).await;
+            // The row of a hold without a measured value.
+            let inputs = ManageInputs {
+                position_id: AAVE_USDC.into(),
+                value_new: "6000".into(),
+                tx_hash: result.tx_hash.clone(),
+                tx_block: result.block,
+                calldata: sim.call.data.clone(),
+                operator: sim.call.from.clone(),
+            };
+            let why = Unmeasurable::uncounted_drop("a token left the Safe without an amount");
+            let row = BleedObsRow {
+                machine: "demo".into(),
+                ts_unix: 100,
+                ref_id: "collected".into(),
+                kind: UNMEASURED.into(),
+                realized_loss_raw: "0".into(),
+                max_allowed_loss_raw: "0".into(),
+                detail_json: unmeasured_detail(&inputs, &why).to_string(),
+            };
+            ctx.indexer
+                .lock()
+                .unwrap()
+                .insert_bleed_observation(&row)
+                .unwrap();
+            let held = || unmeasured_holds(&ctx.indexer, "demo").unwrap();
+            assert!(held().len() == 1 && held()[0].remeasure_only);
+            remeasure_holds_at(&ctx, "demo", &cfg, 1_000).await;
+            let rows = recorded(&ctx);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            if paid {
+                assert!(held().is_empty(), "{rows:?}");
+                assert_eq!(rows[0].kind == CHECKED_ON_CHAIN, !serves_past, "{rows:?}");
+                assert_eq!(
+                    (rows[0].ts_unix, rows[0].realized_loss_raw.as_str()),
+                    (1_000, "0")
+                );
+                let detail: serde_json::Value = serde_json::from_str(&rows[0].detail_json).unwrap();
+                if serves_past {
+                    assert_eq!(detail["value_prev"], "5000");
+                    assert_eq!(detail["flows_source"], "receipt");
+                }
+                assert_eq!(
+                    (&detail["remeasured"], &detail["tx_ts"]),
+                    (&true.into(), &100.into())
+                );
+            } else {
+                assert!(held().len() == 1 && held()[0].remeasure_only, "{rows:?}");
+            }
+            server.abort();
+        }
     }
 
     async fn ctx_with_aave_library() -> (crate::settings::MachineConfig, super::super::PipelineCtx)

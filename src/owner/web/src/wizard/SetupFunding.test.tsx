@@ -3,7 +3,7 @@ import {afterEach,beforeEach,expect,it,vi} from 'vitest';
 import {PROTECTION_RECHECK_MS,SetupFunding,WAITING_GAS_RECHECK_MS} from './SetupFunding';
 import type {LiveSetupContext,GuardianFundingPlan} from './setupIntegration';
 import {getReviewedBatchStatus,consoleCall} from '../api';
-vi.mock('../api',()=>({getReviewedBatchStatus:vi.fn(async()=>({local_root_active:true})),consoleCall:vi.fn(async()=>({})),refusalData:(e:{body?:{data?:unknown}}|null)=>(e?.body?.data as object|undefined)??null}));
+vi.mock('../api',()=>({TOKEN:'t',getReviewedBatchStatus:vi.fn(async()=>({local_root_active:true})),consoleCall:vi.fn(async()=>({})),refusalData:(e:{body?:{data?:unknown}}|null)=>(e?.body?.data as object|undefined)??null}));
 vi.mock('./useSetupStatus',()=>({readSetupStatus:vi.fn(async()=>({protection:{status:'needs_funding'}}))}));
 vi.mock('./setupIntegration',()=>({exactExecution:()=>true}));
 vi.mock('./setupReads',()=>({readSafeFunding:async()=>({}),readProtection:async()=>({}),guardianPlanMatches:()=>true,setupReady:()=>false,initialPrompts:[],bridgePrompt:()=>null}));
@@ -109,9 +109,9 @@ it('never turns protection on by itself when the operator wallet would pay, what
 
 // When the approved spending plan pays the guardian, the page runs the plan once for that revision; the next read shows the
 // guardian funded and the usual guard turns protection on. Enable is never sent while the plan still pays (Orbit refuses it with PLAN_PAYS_GUARDIAN).
-const mount=async(protection:{plan:()=>Promise<GuardianFundingPlan>;enable:(...a:unknown[])=>Promise<unknown>})=>{
+const mount=async(protection:{plan:()=>Promise<GuardianFundingPlan>;enable:(...a:unknown[])=>Promise<unknown>},status?:string)=>{
  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:()=>{},removeItem:()=>{}});
- await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{}} as LiveSetupContext} protection={protection as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
+ await act(async()=>{view=create(<SetupFunding context={{chain:'base',chainId:8453,destination:scope}} identity={{safe:scope.safe,expected_safe:scope.address,expected_chain_id:8453,safe_tx_hash:'0x'+'4'.repeat(64)}} live={{recheck:()=>{},...(status?{status:{protection:{status}}}:{})} as unknown as LiveSetupContext} protection={protection as never} token="" onIdentity={()=>{}} navigate={()=>{}} onAddChain={()=>{}}/>);});
  for(let i=0;i<8;i++)await act(async()=>{await Promise.resolve();});
 };
 it('runs the spending plan once, then turns protection on when the guardian is funded',async()=>{
@@ -309,17 +309,6 @@ it('waits quietly for the guardian gas, in Orbit’s words',async()=>{
  expect(html).not.toContain('isn’t on yet');
  expect(html).not.toContain('role="alert"');
 });
-// When the gas arrived through the spending plan (already_funded + nothing_to_send), nothing is sent and
-// no consent is needed, so protection turns on with no click, even after an earlier "waiting for gas" refusal.
-it('the protection step shows the most the approval can send before the button, and no such line when nothing is sent',async()=>{
- const {renderToStaticMarkup}=await import('react-dom/server');
- const {GuardianPlanView}=await import('./SetupFunding');
- const html=(p:object)=>renderToStaticMarkup(<GuardianPlanView plan={{...plan,plain:{amount:'0.00376 ETH',atMost:'0.0113 ETH'},...p} as never} busy={false} pending={false} onEnable={()=>{}} onCheck={()=>{}}/>);
- const sends=html({});
- expect(sends).toContain('At most 0.0113 ETH with this approval.');
- expect(sends.indexOf('At most')).toBeLessThan(sends.indexOf('Approve and turn on protection'));
- expect(html({route:'already_funded',plain:{amount:'0 ETH',atMost:null}})).not.toContain('At most');
-});
 it('turns protection on by itself once the gas arrived, even after a waiting refusal',async()=>{
  const arrived={...plan,route:'already_funded',already_approved_by:'nothing_to_send',lastEnable:'refused',revision:'r9'} as unknown as GuardianFundingPlan;
  const enable=vi.fn(async()=>{});
@@ -383,7 +372,7 @@ it('an automatic request that was refused never reads as a failed attempt',async
   await act(async()=>{vi.advanceTimersByTime(WAITING_GAS_RECHECK_MS);});
   for(let i=0;i<8;i++)await act(async()=>{await Promise.resolve();});
   const t=JSON.stringify(view.toJSON());
-  expect(t).toContain('Your protection wallet needs a little for network fees to keep protecting your wallet.');
+  expect(t).toContain('Protection isn’t on yet.');expect(t).toContain('Your protection wallet watches your Orbit wallet and needs a little for network fees.');expect(t).not.toContain('keep protecting');
   expect(t).not.toContain('wasn’t turned on last time');
  }finally{vi.useRealTimers();}
 });

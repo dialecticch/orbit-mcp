@@ -11,7 +11,7 @@ import type {BatchPrerequisites,OnboardingStatus} from '../api';
 
 const fixture=vi.hoisted(()=>({rail:null as WizardState|null,status:null as OnboardingStatus|null}));
 vi.mock('./useRail',()=>({useRail:()=>({rail:fixture.rail,env:{outcome:'rail',chain:'base',rail:fixture.rail},checking:false,paused:false,setPaused:vi.fn(),recheck:vi.fn(),lastSeen:0})}));
-vi.mock('./useSetupStatus',()=>({useSetupStatus:()=>({data:fixture.status,error:null})}));
+vi.mock('./useSetupStatus',()=>({useSetupStatus:()=>({data:fixture.status,error:null}),readSetupStatus:async()=>fixture.status}));
 
 const done=(id:string):Stage=>({id,label:id,authority:'auto',status:{kind:'done'}} as Stage);
 // The rail: everything up to the handover done, the module step skipped, the strategy-permissions step next: it needs the
@@ -117,4 +117,21 @@ describe('the owner limits as the blocker',()=>{
   expect(html).not.toContain('"data-stop":"prepare-packages"');
   expect(html).not.toContain('Getting your wallet ready');
  });
+});
+
+// A run that failed while its packages were still missing: once a check finds nothing on its way, the page can go on.
+describe('Check status after a failed run',()=>{
+ const after=async(prereq:BatchPrerequisites,lastRun:object)=>{
+  const review=vi.fn((_live:{run:()=>unknown;checkRequestStatus:()=>unknown;runError:string|null})=> <h2>Setup review</h2>);
+  const integration={key:'qwen',review,credential:vi.fn(),gather:vi.fn(),run:vi.fn(async()=>{throw new Error('Connection lost.');}),
+   readRail:async()=>({outcome:'rail',chain:'base',rail:fixture.rail}),readLastRun:async()=>({chain:'base',...lastRun})} as unknown as WizardIntegration;
+  fixture.rail=rail();fixture.status={recovery_backup:{required:true,saved_by_user:true},batch_prerequisites:prereq} as unknown as OnboardingStatus;
+  let view=create(<div/>);const live=()=>review.mock.calls[review.mock.calls.length-1][0];
+  const settle=async()=>{for(let i=0;i<10;i++)await act(async()=>{await Promise.resolve();});};
+  await act(async()=>{view=create(<LiveWizard chain="base" token="test" presets={{unavailable:'Fixture'}} integration={integration}/>);});await settle();
+  await act(async()=>{void live().run();});await settle();expect(live().runError).toBe('Connection lost.');
+  await act(async()=>{void live().checkRequestStatus();});await settle();
+  const left=live().runError;await act(async()=>{view.unmount();});return left;
+ };
+ it('clears the error while packages still have to be prepared',async()=>{expect(await after(qwen(reviewed),{exists:false})).toBeNull();});
 });

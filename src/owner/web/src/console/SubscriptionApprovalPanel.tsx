@@ -4,6 +4,7 @@ import {useEffect,useRef,useState} from 'react';
 import {consoleCall,refusalData} from '../api';
 import type {CheckoutScope,CheckoutPaymentReference} from './PendingChangesPanel';
 import {checkoutArgs,sameCheckoutScope} from './PendingChangesPanel';
+import {lostAnswer} from '../transport';
 import {samePayment} from './subscriptionPayment';
 import {subscriptionRootFace,operatorNotAuthorizedFace,type KitBehindAction} from './kitBehind';
 interface Plan {payment:CheckoutPaymentReference;tier:string;status:string;digest:string;confirmed_quote:{terms:{amount_human:string;token_symbol:string;spender:string;period_s:number}};
@@ -16,6 +17,8 @@ interface Reply {plan?:Plan;review:Review|null;execution?:Execution;collection_p
 /** Orbit's words for a stale installed subscription package (shown when the refusal carries none). */
 export const PACKAGE_REINSTALL_WORDS='The subscription package on this wallet is older than the version its publisher offers now. Nothing was charged. Reinstalling the package brings in the current version.';
 type ApprovalRefusal={code?:string;cause?:string|null;message?:string;package_id?:string};
+/** The approval was asked for and got no answer: only Orbit's record of it says what happened. */
+export const APPROVAL_LOST='Orbit couldn’t confirm the approval, so it may have gone through. Check again before you approve anything.';
 export function approvalRefusalSentence(refusal:ApprovalRefusal|null):string {
  // Orbit's own sentence for a package that needs reinstalling.
  if(refusal?.code==='package_reinstall_required')return typeof refusal.message==='string'&&refusal.message?refusal.message:PACKAGE_REINSTALL_WORDS;
@@ -40,6 +43,7 @@ export function SubscriptionApprovalPanel({scope,checkoutId,payment,tier,onChang
  activeKey.current=key;
  const [reference,setReference]=useState<string|null>(null),[verified,setVerified]=useState(false),[executing,setExecuting]=useState(false);
  // The typed cause of a refused approval (never read from the message).
+ const [lost,setLost]=useState(false);
  const [refusal,setRefusal]=useState<ApprovalRefusal|null>(null);
  const accept=(reply:Reply,expectedId?:string)=>{
   if(!alive.current||activeKey.current!==key)return;
@@ -55,7 +59,7 @@ export function SubscriptionApprovalPanel({scope,checkoutId,payment,tier,onChang
   if(r){localStorage.setItem(key,r.id);setReference(r.id);setReview(r);}
   setExecution(e??null);setPlan(p);setRecovered(true);setVerified(true);
  };
- const run=async(task:()=>Promise<void>)=>{if(running.current)return;running.current=true;setBusy(true);setError(null);setRefusal(null);try{await task();}catch(e){if(alive.current&&activeKey.current===key){setVerified(false);setError(e instanceof Error?e.message:'Subscription approval unavailable.');setRefusal(refusalData(e) as ApprovalRefusal|null);}}finally{running.current=false;if(alive.current&&activeKey.current===key)setBusy(false);}};
+ const run=async(task:()=>Promise<void>)=>{if(running.current)return;running.current=true;setBusy(true);setError(null);setRefusal(null);try{await task();}catch(e){if(alive.current&&activeKey.current===key){setVerified(false);setLost(ambiguous.current&&lostAnswer(e));setError(e instanceof Error?e.message:'Subscription approval unavailable.');setRefusal(refusalData(e) as ApprovalRefusal|null);}}finally{running.current=false;if(alive.current&&activeKey.current===key)setBusy(false);}};
  const read=async(id:string)=>{const reply=await consoleCall<Reply>('get_subscription_approval',{...checkoutArgs(scope),review_id:id});if(!reply.execution)throw new Error('The approval observation could not be verified.');accept(reply,id);};
  const prepareNow=async()=>{const reply=await consoleCall<Reply>('prepare_subscription_approval',{...checkoutArgs(scope),checkout_id:checkoutId??null,payment,tier});accept(reply,reference??undefined);};
  useEffect(()=>{alive.current=true;setVerified(false);setReview(null);setPlan(null);setExecution(null);setRecovered(false);setExecuting(false);void run(async()=>{const id=localStorage.getItem(key);setReference(id);ambiguous.current=localStorage.getItem(`${key}:requested`)==='true';if(id)await read(id);else if(autoPrepare)await prepareNow();else setRecovered(true);});return()=>{alive.current=false;};},[key]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -95,10 +99,10 @@ export function SubscriptionApprovalPanel({scope,checkoutId,payment,tier,onChang
    :attempted?<p role="status">Nothing can be approved until Orbit can read the plan’s price, and nothing has been sent. Try again; if it keeps failing, the plan’s curator is not answering with terms Orbit can use.</p>
    :<p>You approve exactly one payment, once. Nothing is collected until the plan’s curator pulls it, and it can pull only the amount they approved.</p>}
   {confirmed&&onFreshTerms&&<p className="small muted" role="status">Collecting the payment…</p>}
-  {error&&!blocked&&<Trouble sentence={approvalRefusalSentence(refusal)} primary={refusal?.code==='package_reinstall_required'
+  {error&&!blocked&&<Trouble sentence={lost?APPROVAL_LOST:approvalRefusalSentence(refusal)} primary={refusal?.code==='package_reinstall_required'
    // Trying again can't help; reinstalling the package Orbit names brings in its current version, then the approval is prepared again.
    ?(typeof refusal.package_id==='string'&&refusal.package_id?{label:"Reinstall",onClick:()=>{const id=refusal.package_id!;void run(async()=>{await consoleCall('install_package',{safe:scope.safe,package_id:id});await prepareNow();});}}:undefined)
-   :{label:"Try again",onClick:()=>{if(reference)void run(()=>read(reference));else prepare();}}}/>}
+   :{label:lost?"Check again":"Try again",onClick:()=>{if(reference)void run(()=>read(reference));else prepare();}}}/>}
 
   {terms&&!blocked&&<dl className="readable-details">
    <div><dt>Amount</dt><dd>{amount}, exactly one period</dd></div>

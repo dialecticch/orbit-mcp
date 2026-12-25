@@ -11,6 +11,8 @@ async fn enable_tool(f: &Fixture, revision: B256) -> std::result::Result<Value, 
         .enable_guardian_protection(Parameters(EnableArgs {
             identity: f.identity.clone(),
             revision,
+            replaces: None,
+            close_fee_max: None,
         }))
         .await
         .map(|r| serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap())
@@ -143,10 +145,12 @@ async fn a_transfer_on_its_way_is_pending_with_its_hash_and_replaced_when_priced
         rpc.receipts
             .insert(first, receipt(first, f.ctx.operator.unwrap(), guardian));
     }
+    f.starts(StandIn::Starts);
     assert_eq!(
         f.recover(revision).await.unwrap()["lastEnable"],
         "confirmed"
     );
+    assert_eq!(f.starts_asked(), 1);
     assert_eq!(f.rpc.lock().unwrap().sends.len(), 2);
 }
 
@@ -167,6 +171,7 @@ async fn refused_transfer(refused: usize) -> (Fixture, B256, B256) {
         original: record.review.clone(),
         approved: true,
         approved_by: None,
+        text: None,
     });
     let revision = f.seed(&record);
     (f, revision, hash)
@@ -217,11 +222,12 @@ async fn a_refused_transfer_is_sent_again_as_the_same_bytes_on_request() {
     assert_eq!(plan["amountBaseUnits"], "0", "{plan}");
     assert_eq!(plan["available"], true, "{plan}");
     assert!(plan["transfer_state"].is_null(), "{plan}");
-    // What the page starts it by without another press: nothing to send, not used yet, and the
-    // earlier request settled under the revision that was approved.
+    // Nothing is left to send. The earlier request is settled under the revision that was approved,
+    // and since nothing started protection for it, that is what the plan says.
     assert_eq!(plan["route"], "already_funded", "{plan}");
     assert_eq!(plan["approved"], false, "{plan}");
-    assert_eq!(plan["lastEnable"], "confirmed", "{plan}");
+    assert_eq!(plan["lastEnable"], WATCHDOG_START_FAILED_OUTCOME, "{plan}");
+    assert_eq!(plan["watchdog_start_failed"], true, "{plan}");
     assert_eq!(plan["lastEnableRevision"], json!(revision), "{plan}");
     // Enabling it starts the watchdog (here one that doesn't answer) and sends nothing.
     let _hung = HungWatchdogForTest::new(f.service.state_dir());

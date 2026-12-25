@@ -107,18 +107,38 @@ pub(crate) async fn route_offer(
     operator: Address,
     machine: Option<&str>,
     need: Option<U256>,
+    ceiling: Option<U256>,
 ) -> Value {
     const SOURCE: &str = "base";
     if chain == SOURCE {
         return json!({"available": false, "reason": "no_signed_route"});
+    }
+    // The person sends it themselves, so Orbit offers nothing.
+    let hold = crate::gas_route::by_hand::current(ctx, chain);
+    if hold == crate::gas_route::by_hand::Hold::Damaged {
+        // Who sends it can't be read, and gas may be on its way: nobody is asked to send any.
+        return json!({"available": false, "reason": "by_hand_unread"});
+    }
+    if hold.holds() {
+        let mut offer = json!({"available": false, "reason": "by_hand", "by_hand": true});
+        // They are told that an earlier transfer can still arrive as well.
+        if crate::gas_route::by_hand::earlier_may_still_arrive(ctx, chain) {
+            offer["may_still_arrive"] = json!(true);
+        }
+        return offer;
     }
     // A route already sent to this wallet is checked, never planned again,
     // so a resumed setup is idempotent.
     if let Some(id) = crate::chain::chain_id_for(chain) {
         match crate::gas_route::pending_route_to(ctx, id, operator) {
             Ok(Some(plan_id)) => {
-                return json!({"available": false, "reason": "route_in_flight",
+                let mut offer = json!({"available": false, "reason": "route_in_flight",
                     "plan_id": plan_id, "next_call": "get_gas_send_status"});
+                // Relay couldn't deliver it yet: the user may rather send gas than wait.
+                if crate::gas_route::may_still_arrive(ctx, plan_id) {
+                    offer["may_still_arrive"] = json!(true);
+                }
+                return offer;
             }
             Ok(None) => {}
             Err(_) => return json!({"available": false, "reason": "earlier_route_unreadable"}),
@@ -147,7 +167,7 @@ pub(crate) async fn route_offer(
     }
     match tokio::time::timeout(
         OFFER_BOUND,
-        crate::gas_route::route_would_fit(ctx, routes, SOURCE, chain, need),
+        crate::gas_route::route_would_fit(ctx, routes, SOURCE, chain, need, ceiling),
     )
     .await
     {
@@ -180,7 +200,10 @@ pub(crate) async fn route_offer(
             json!({"available": false, "reason": "route_unpriced"})
         }
         Ok(Err(
-            crate::gas_route::PlanError::Other(_) | crate::gas_route::PlanError::AboveCap(_),
+            crate::gas_route::PlanError::Other(_)
+            | crate::gas_route::PlanError::AboveCap(_)
+            | crate::gas_route::PlanError::NeedAboveCap(_)
+            | crate::gas_route::PlanError::ByHand(_),
         )) => {
             json!({"available": false, "reason": "route_unpriced"})
         }
@@ -229,8 +252,10 @@ pub(crate) async fn later_chains_gas(
             let p = providers
                 .get(&chain)
                 .map_err(|_| format!("{chain} RPC unavailable"))?;
-            let (Ok(price), Ok(have)) = (p.get_gas_price().await, p.get_balance(operator).await)
-            else {
+            let (Ok(price), Ok(have)) = (
+                crate::setup::going_fee_per_gas(p).await,
+                p.get_balance(operator).await,
+            ) else {
                 return Err(format!("{chain} gas price or balance unavailable"));
             };
             let floors =
@@ -291,6 +316,34 @@ pub(crate) async fn later_chains_gas(
 
 #[cfg(feature = "write")]
 impl Service {
+    /// Called for the owner page's own requests only: the page shows this answer's funding list, so
+    /// its setup fee is the most a later replacement of the setup transaction may cost without
+    /// asking. What the agent reads doesn't count: Orbit can't know that a person saw it.
+    pub(crate) fn setup_fee_on_page(
+        &self,
+        answer: Result<rmcp::model::CallToolResult, rmcp::ErrorData>,
+    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+        let block = answer
+            .as_ref()
+            .ok()
+            .and_then(|r| r.content.iter().find_map(|c| c.as_text()))
+            .and_then(|t| serde_json::from_str::<Value>(&t.text).ok())
+            .map(|body| body["operator_funding"].clone())
+            .unwrap_or_default();
+        let fee = block["components"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["name"] == "remaining_setup_fees")
+            .and_then(|c| c["amount_wei"].as_str()?.parse::<U256>().ok())
+            .filter(|fee| !fee.is_zero());
+        let chain = block["chain"].as_str().and_then(crate::chain::chain_id_for);
+        if let (Some(fee), Some(chain)) = (fee, chain) {
+            crate::onboard::setup_send::fee_shown(&self.settings().state_dir(), chain, fee);
+        }
+        answer
+    }
+
     pub(crate) async fn remaining_operator_funding(
         &self,
         chain: &str,
@@ -324,13 +377,14 @@ impl Service {
             .flatten()
     }
 
-    /// The setup need now and at the ceiling, from one estimate.
+    /// The setup need now and at the ceiling, and the price per gas it was worked out at, from one
+    /// estimate.
     pub(crate) async fn setup_need_with_ceiling(
         &self,
         chain: &str,
         operator: Address,
         machine: Option<&str>,
-    ) -> Option<(U256, U256)> {
+    ) -> Option<SetupNeed> {
         let block = self
             .operator_funding_with(chain, operator, machine, None, false)
             .await;
@@ -341,14 +395,15 @@ impl Service {
             .as_str()
             .and_then(|s| s.parse::<U256>().ok())
             .unwrap_or_default();
-        Some((
+        Some(SetupNeed {
             need,
-            if need.is_zero() {
+            ceiling: if need.is_zero() {
                 need
             } else {
                 need.saturating_add(extra)
             },
-        ))
+            price: block["gas_price_wei"].as_str().and_then(|p| p.parse().ok()),
+        })
     }
 
     async fn operator_funding_with(
@@ -454,8 +509,27 @@ impl Service {
             let need = crate::onboard::quick_setup::starting_gas_bound(&value)
                 .ok()
                 .flatten();
-            value["gas_route_offer"] =
-                route_offer(&self.pipeline(), route, chain, operator, machine, need).await;
+            // What the figure on Base counts for this network, so one price from Relay serves both.
+            let ceiling = setup_shortfall_ceiling(&value).ok();
+            // The payment the person sent themselves has arrived.
+            if need.is_some_and(|n| n.is_zero()) {
+                crate::gas_route::by_hand::lift_now(
+                    &self.pipeline(),
+                    chain,
+                    crate::gas_route::by_hand::Lift::Arrived,
+                )
+                .await;
+            }
+            value["gas_route_offer"] = route_offer(
+                &self.pipeline(),
+                route,
+                chain,
+                operator,
+                machine,
+                need,
+                ceiling,
+            )
+            .await;
             self.note_plan_on_offer(chain, &mut value["gas_route_offer"]);
         }
         // The one figure to send, formatted where the agent's ask is.
@@ -472,12 +546,16 @@ impl Service {
         if let Some(known) = crate::onboard::quick_setup::known_shortfall_amount(&value) {
             value["known_shortfall_amount"] = json!(known);
         }
+        advice_only_with_an_amount(&mut value);
         value
     }
 
     /// The spending plan already approved this spend, so nobody is asked again.
     pub(crate) fn note_plan_on_offer(&self, chain: &str, offer: &mut Value) {
-        if !self.funding_plan_covers_route(chain) {
+        if offer["reason"] == "by_hand"
+            || offer["reason"] == "by_hand_unread"
+            || !self.funding_plan_covers_route(chain)
+        {
             return;
         }
         // Without a price for the moment, the plan's next run moves the gas.
@@ -519,9 +597,14 @@ impl Service {
         &self,
         routes: Option<&crate::packages::gas_routes::RelayRoutes>,
     ) -> Vec<String> {
+        let ctx = self.pipeline();
         routes
             .map(|r| self.funding_ask_later_networks(r))
             .unwrap_or_default()
+            .into_iter()
+            // Not asked for on Base as well when the person sends it there themselves.
+            .filter(|chain| !crate::gas_route::by_hand::current(&ctx, chain).holds())
+            .collect()
     }
 
     /// Each later network's own setup shortfall for the operator,
@@ -596,8 +679,7 @@ impl Service {
             .get(chain)
             .map_err(|_| "Connect the selected network RPC before funding")?;
         let chain_id = crate::chain::chain_id_for(chain).ok_or("Unknown funding chain")?;
-        if provider
-            .get_chain_id()
+        if crate::chain::read_cache::chain_id(provider)
             .await
             .map_err(|_| "Funding chain identity unavailable")?
             != chain_id
@@ -605,8 +687,7 @@ impl Service {
             return Err("Funding RPC chain differs from the selected network".into());
         }
         let balance = provider.get_balance(operator).await.ok();
-        let price = provider
-            .get_gas_price()
+        let price = crate::setup::going_fee_per_gas(provider)
             .await
             .map_err(|_| "Current gas price unavailable")?;
         let (operator_reserve, guardian_reserve) =
@@ -906,6 +987,8 @@ impl Service {
             "asset": network.native_symbol,
             "protection_route": route,
             "gas_price_wei": price.to_string(),
+            "fees_unusually_high": crate::setup::fees_unusually_high(chain, price)
+                .then(|| high_fees_advice(chain, setup_complete)),
             "ceiling_extra_wei": ceiling_extra.to_string(),
             "guardian_reserve_wei": guardian_reserve.to_string(),
             "guardian_balance_wei": guardian_balance.map(|b| b.to_string()),
@@ -914,6 +997,42 @@ impl Service {
         });
         Ok((balance, components, fields))
     }
+}
+
+/// [`Service::setup_need_with_ceiling`]'s answer.
+#[cfg(feature = "write")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SetupNeed {
+    pub need: U256,
+    pub ceiling: U256,
+    pub price: Option<u128>,
+}
+
+/// The advice speaks of "this amount": without one in the same answer (nothing is needed, or it
+/// can't be worked out), it is left out.
+#[cfg(feature = "write")]
+fn advice_only_with_an_amount(value: &mut Value) {
+    if value.get("send_amount").is_none()
+        && value.get("known_shortfall_amount").is_none()
+        && let Some(advice) = value.get_mut("fees_unusually_high")
+    {
+        *advice = Value::Null;
+    }
+}
+
+/// Said beside an amount while fees are unusually high. It recommends waiting and holds nothing
+/// back: the amount is there, and the user may go on with it.
+#[cfg(feature = "write")]
+pub(crate) fn high_fees_advice(chain: &str, setup_done: bool) -> String {
+    format!(
+        "Network fees on {} are unusually high right now, so this amount is much larger than usual. That usually passes within about an hour. Orbit recommends waiting; you can also go on with the amount shown. Nothing is lost, and you can go on from here later without starting again.{}",
+        crate::kit_chain::display_name(chain),
+        if setup_done {
+            ""
+        } else {
+            " Protection there isn't on yet."
+        }
+    )
 }
 
 /// The bound on [`Service::send_amount_usd`]'s read: the owner page's read
@@ -1021,8 +1140,7 @@ impl Service {
                 .get(chain)
                 .map_err(|_| "Funding RPC unavailable")?;
             if Some(
-                provider
-                    .get_chain_id()
+                crate::chain::read_cache::chain_id(provider)
                     .await
                     .map_err(|_| "Funding chain identity unavailable")?,
             ) != crate::chain::chain_id_for(chain)
@@ -1030,8 +1148,7 @@ impl Service {
                 return Err("Funding chain mismatch");
             }
             let balance = provider.get_balance(operator).await.ok();
-            let price = provider
-                .get_gas_price()
+            let price = crate::setup::going_fee_per_gas(provider)
                 .await
                 .map_err(|_| "Current gas price unavailable")?;
             let (reserve, _) = reserves(price).ok_or("Invalid gas price")?;

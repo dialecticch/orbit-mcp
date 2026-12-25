@@ -12,12 +12,13 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    broadcast_outcome::BroadcastOutcome,
+    broadcast_outcome::{BroadcastOutcome, exec_status},
     chain::module::IMakinaXModule,
     error::{Error, Result},
     indexer::{ExecutionRow, IndexerStore},
     instructions::InstructionLibrary,
     policy::registry::MandateRegistry,
+    reliability::{first_send, instead_of},
     safety::audit_log::{AuditLog, AuditOutcome},
     settings::{MachineConfig, Settings},
     writes::{
@@ -25,6 +26,7 @@ use crate::{
         fork::ForkManager,
         receipts::SimReceiptStore,
         send_gate::spawn_guarded_send,
+        take_number,
         taxonomy::{DecodedError, decode_revert},
     },
 };
@@ -263,6 +265,7 @@ pub(crate) const REQUEST_DIGEST_KEY: &str = "request_digest";
 /// - a hash-less `SEND_UNCONFIRMED` row: the outcome is unknown (the sender died mid-send or got no usable response), so a retry refuses until reconcile's two-read nonce probe confirms `never_broadcast` and moves the row to a terminal status;
 /// - a hash-less `MANUAL_CHECK_REQUIRED` row: the nonce was consumed by a transaction nobody identified, so a retry stays refused until a person resolves it;
 /// - a hash-less `PENDING` row with its saved slot: reconcile's confirmation window between the first unconsumed read and `never_broadcast`;
+/// - a `CANCELLED` row: the user said no to that very send;
 /// - a hash-less `EXECUTED_ATTESTED` row: a person confirmed it went through, and no `executions` row exists for the step-1 dedupe to find.
 pub(crate) fn already_broadcast(
     store: &Arc<Mutex<IndexerStore>>,
@@ -276,13 +279,63 @@ pub(crate) fn already_broadcast(
         .map(|op| (op.tx_hash, op.status)))
 }
 
+/// [`already_broadcast`], and also a signed send that was given up while the network may still take
+/// it. A retry of the key may run then, but nobody may say that nothing was sent.
+pub(crate) fn may_be_out(
+    store: &Arc<Mutex<IndexerStore>>,
+    key: &str,
+) -> Result<Option<(Option<String>, String)>> {
+    Ok(store
+        .lock()
+        .unwrap()
+        .get_operation(key)?
+        .filter(|op| {
+            crate::reliability::may_have_been_sent(op)
+                || crate::reliability::first_send::of(op).is_some()
+        })
+        .map(|op| (op.tx_hash, op.status)))
+}
+
+/// Writes the row a send leaves before it goes out, unless the key's row says by now that a send
+/// went out or may have: then that row stays as it is and is returned. Looked at and written in one
+/// step, since the watch or a person can write to it while the send is being prepared.
+fn write_presend_row(
+    store: &Arc<Mutex<IndexerStore>>,
+    presend_row: &crate::indexer::store::OperationRow,
+) -> Result<Option<(Option<String>, String)>> {
+    store.lock().unwrap().atomically(|s| {
+        if let Some(op) = s
+            .get_operation(&presend_row.id)?
+            .filter(crate::reliability::may_have_been_sent)
+        {
+            return Ok(Some((op.tx_hash, op.status)));
+        }
+        s.record_operation(presend_row)?;
+        Ok(None)
+    })
+}
+
 /// The refusal a retry gets when a broadcast may be in flight under its key.
 pub(crate) fn in_flight_refusal(key: &str, tx: Option<&str>, status: &str) -> Error {
+    if status == crate::reliability::status::CANCELLED {
+        return Error::Config(format!(
+            "The action under idempotency key `{key}` was cancelled with the user's approval, so \
+             nothing was sent. If they want it after all, read the position first and prepare it \
+             again with a fresh idempotency key."
+        ));
+    }
     if tx.is_none() && status == crate::reliability::status::EXECUTED_ATTESTED {
         return Error::Rpc(format!(
             "a send under idempotency key `{key}` was confirmed by a person as having gone \
              through — NOT re-sending. To send a genuinely new action, use a fresh idempotency \
              key — the server never re-sends under the same one."
+        ));
+    }
+    if let Some(tx) = tx.filter(|_| status == crate::reliability::status::EXECUTED) {
+        return Error::Config(format!(
+            "The action under idempotency key `{key}` is done: it went through (tx {tx}). Nothing \
+             was sent again. If the user wants the same thing once more, prepare it again with a \
+             fresh idempotency key."
         ));
     }
     match tx {
@@ -302,6 +355,20 @@ pub(crate) fn in_flight_refusal(key: &str, tx: Option<&str>, status: &str) -> Er
     }
 }
 
+/// [`in_flight_refusal`], or what the row says when an earlier transfer used the action's number: that one is mined, and only its block isn't final yet.
+fn refused_in_flight(
+    store: &Arc<Mutex<IndexerStore>>,
+    key: &str,
+    tx: Option<String>,
+    status: &str,
+) -> Error {
+    let row = store.lock().unwrap().get_operation(key).ok().flatten();
+    match row.as_ref().and_then(instead_of::too_early) {
+        Some(text) => Error::Config(text),
+        None => in_flight_refusal(key, tx.as_deref(), status),
+    }
+}
+
 /// Re-exported from `makinax::ext::ExecTarget` (same serde shape, `JsonSchema` and `label()`).
 pub use makinax::ext::ExecTarget;
 
@@ -313,8 +380,25 @@ pub struct ExecuteArgsCore {
     pub target: ExecTarget,
 }
 
+impl ExecuteArgsCore {
+    /// The same action under a new receipt of the same call. What it does goes along, so a question
+    /// about cancelling it can still say it.
+    pub(crate) fn with_receipt(&self, receipt: &str) -> Self {
+        super::sent_words::carry(&self.sim_receipt, receipt);
+        Self {
+            sim_receipt: receipt.into(),
+            idempotency_key: self.idempotency_key.clone(),
+            initiator: self.initiator.clone(),
+            target: self.target,
+        }
+    }
+}
+
 /// What an agent does with a send whose outcome isn't known yet. A same-key retry is caught as the original; a new key is a second send on the next nonce, which can run the action twice.
 pub const UNCERTAIN_NEXT: &str = "Don't send this again under a new idempotency_key: if the first send lands, the action runs twice. Retry with the SAME idempotency_key, or check list_incomplete_operations for this operation.";
+
+/// The second send of an action isn't on the chain: the first may have gone through in its place.
+const RESENT_NOT_SEEN: &str = "This action was sent twice at the same nonce, so only one of the two can go through. Orbit doesn't see this one on the network: the first may have gone through instead. Orbit keeps checking. Do NOT run it again under a new idempotency key; list_incomplete_operations says when there is something to check.";
 
 /// A send that failed without a usable answer, typed so the agent is told never to resend it under a new key.
 pub(crate) fn send_outcome_unknown(transport: &str) -> Error {
@@ -435,11 +519,11 @@ async fn confirm_receipt_by_hash(
     None
 }
 
-/// How the guarded sender failed: the error to return, and whether the
-/// executor refused before anything was signed.
+/// How the guarded sender failed: the error to return, and whether it was refused, by Orbit before
+/// signing or by the network at admission. A signed send refused there may still arrive.
 struct SendFailure {
     error: Error,
-    refused_before_signing: bool,
+    refused: bool,
 }
 
 /// The operations-row reason code for an executor error that provably precedes signing, or `None` when the outcome is unknown. The hook runs before anything else (`HookRefused`), and an unusable endpoint fails before any request is built (`Config`). Every other error, a transport failure above all, may follow a node accepting the transaction.
@@ -517,6 +601,7 @@ fn not_sent_error(e: makinax::ext::Error) -> Error {
             format!("{reason}. NOTHING WAS SENT."),
         )),
         makinax::ext::Error::Config(m) => Error::Config(format!("{m}. NOTHING WAS SENT.")),
+        makinax::ext::Error::Rpc(m) => Error::Rpc(format!("{m}. NOTHING WAS SENT.")),
         other => Error::from(other),
     }
 }
@@ -580,6 +665,8 @@ pub async fn execute(
     subscription_provenance: &crate::packages::provenance::MachineProvenance,
     // Identity of the request this key is used for; stored in the same row insert, so no window exists where the row lacks it.
     request_digest: Option<&str>,
+    // The simulated transaction only closes a HyperCore position, so a pause about position reads alone does not hold it.
+    only_closes: bool,
 ) -> Result<ExecutionResult> {
     // 1. Idempotency: duplicate submission returns the original result.
     if let Some(row) = store.lock().unwrap().get_execution(&core.idempotency_key)? {
@@ -595,11 +682,7 @@ pub async fn execute(
     // 1b. The `executions` row above is written only after the receipt wait, so it is absent for a broadcast still in flight. The `operations` ledger carries the hash from the moment of broadcast; check it too, or a deadline-cancelled first call is re-broadcast under the same key.
     // Early-out here for the common sequential retry; the authoritative check is under `send_lock` below, which also closes the concurrent window.
     if let Some((tx, status)) = already_broadcast(store, &core.idempotency_key)? {
-        return Err(in_flight_refusal(
-            &core.idempotency_key,
-            tx.as_deref(),
-            &status,
-        ));
+        return Err(refused_in_flight(store, &core.idempotency_key, tx, &status));
     }
 
     // Existing-send recovery above does not request a new spend and remains available after quote expiry. Actual calldata and signed position provenance select the subscription gate; display summaries and labels are not authority.
@@ -739,6 +822,7 @@ pub async fn execute(
                 &crate::onboard::reference_rpc::configured_safe_addresses(settings, &cfg.chain),
                 crate::onboard::reference_reads::Tuning::from_fork(&settings.fork),
                 true,
+                only_closes,
             )
             .await;
             if let Ok(Some(failed_read)) = &gate {
@@ -966,11 +1050,6 @@ pub async fn execute(
             crate::chain::pacing::FIXTURES_SEND_REFUSED.into(),
         ));
     }
-    let executor = Arc::new(makinax::ext::Executor::new(
-        orbit_hook.clone(),
-        wallet.clone(),
-        url.clone(),
-    ));
     // The nonce is set explicitly rather than filled by alloy at send. Without it the pre-send row records nothing the chain can be queried by, so a crash between node-accept and the row write is undecidable. With it:
     //   nonce still unconsumed  => the tx definitively never landed
     //   nonce consumed          => it did; recover the hash and resolve normally
@@ -986,31 +1065,113 @@ pub async fn execute(
     .await?;
     // Authoritative in-flight check, under the send lock: a concurrent same-key call that passed the step-1 check, serialized behind a prior broadcast whose operations row is written while it holds this lock, sees the hash and refuses rather than taking nonce+1 for a transaction already sent.
     if let Some((tx, status)) = already_broadcast(store, &core.idempotency_key)? {
-        return Err(in_flight_refusal(
-            &core.idempotency_key,
-            tx.as_deref(),
-            &status,
-        ));
+        return Err(refused_in_flight(store, &core.idempotency_key, tx, &status));
     }
     let nonce = plain
         .get_transaction_count(operator)
         .pending()
         .await
         .map_err(|e| Error::Rpc(format!("get_transaction_count({operator:?}): {e}")))?;
+    // An open transfer of this wallet keeps its number: this action may take it over, so only one of the two can go through.
+    let way_out = take_number::is_way_out(policy_classification, &built.summary_json);
+    let taken = if matches!(core.target, ExecTarget::Mainnet) {
+        crate::heap_future::on_heap(|| {
+            take_number::for_action(
+                store,
+                settings,
+                &plain,
+                operator,
+                &cfg.chain,
+                &core.idempotency_key,
+                way_out,
+            )
+        })
+        .await?
+    } else {
+        None
+    };
+    let nonce = taken.as_ref().map_or(nonce, |t| t.nonce);
+    // An earlier send of this key that got no answer may still arrive: this one goes out at its number, or not at all.
+    let (nonce, resent) = if matches!(core.target, ExecTarget::Mainnet) {
+        let sending = instead_of::names(std::slice::from_ref(&url));
+        crate::heap_future::on_heap(|| {
+            crate::writes::same_number::for_send(
+                store,
+                &plain,
+                operator,
+                &cfg.chain,
+                crate::writes::same_number::Asked {
+                    key: &core.idempotency_key,
+                    way_out,
+                    sending: &sending,
+                },
+                nonce,
+            )
+        })
+        .await?
+    } else {
+        (nonce, false)
+    };
+    // An earlier top-up of the protection wallet under another plan's key may still arrive: this one competes with it for its number, or doesn't go out.
+    let rivals = if matches!(core.target, ExecTarget::Mainnet)
+        && crate::writes::protection_budget::restricted(&core.idempotency_key)
+    {
+        let state = settings.state_dir();
+        let payer = crate::writes::earlier_top_up::Payer {
+            state: &state,
+            machine,
+            safe: cfg.safe,
+            chain: &cfg.chain,
+            operator,
+        };
+        crate::heap_future::on_heap(|| {
+            crate::writes::earlier_top_up::competes_with(
+                store,
+                &plain,
+                &payer,
+                crate::writes::earlier_top_up::held_of(&state, &core.idempotency_key),
+                &core.idempotency_key,
+                nonce,
+            )
+        })
+        .await?
+    } else {
+        vec![]
+    };
     // Another unresolved Orbit send (a guardian transfer the network dropped, a gas return)
-    // keeps its nonce until it settles: never sign over it.
+    // keeps its nonce until it settles: never sign over it, unless this action takes it over.
+    let mut own = vec![core.idempotency_key.as_str()];
+    if let Some(taken) = taken.as_ref().filter(|t| t.nonce == nonce) {
+        own.extend(taken.rows.iter().map(String::as_str));
+    }
     if matches!(core.target, ExecTarget::Mainnet)
-        && let Some(holder) = crate::writes::nonce_slot::held_by_another(
+        && let Some(holder) = crate::writes::nonce_slot::held_by_others(
             &store.lock().unwrap(),
             operator,
             &cfg.chain,
             nonce,
-            &core.idempotency_key,
+            &own,
         )
         .map_err(Error::Config)?
     {
         return Err(Error::Config(holder.refusal()));
     }
+    // The call's hash is on the operation row before its signature is handed on; without the save there is no signature. A payment whose number it takes ends in the same moment.
+    let gives_way = taken
+        .as_ref()
+        .map(|t| t.gives_way(settings.state_dir(), &core.idempotency_key));
+    let (signing_wallet, released) = crate::writes::signed_hash::saving_then(
+        wallet,
+        operator,
+        store,
+        &core.idempotency_key,
+        move |hash| gives_way.as_ref().is_none_or(|g| g.note(hash)),
+    );
+    let executor = Arc::new(makinax::ext::Executor::new(
+        orbit_hook.clone(),
+        signing_wallet,
+        url.clone(),
+    ));
     let mut tx = pin_chain_id(
         TransactionRequest::default()
             .with_from(operator)
@@ -1065,6 +1226,16 @@ pub async fn execute(
     if let Some(budget) = &protection_budget {
         budget.apply(&mut tx).map_err(Error::Config)?;
     }
+    let mut gas_json = serde_json::json!({
+        "limit": chosen.limit,
+        "limit_source": chosen.source,
+        "preflight": gas_budget.map(|b| b.json()),
+        "live_estimate": live_budget.as_ref().map(|b| b.json()),
+        "divergence": chosen.divergence,
+    });
+    if let Some(taken) = &taken {
+        crate::heap_future::on_heap(|| taken.price(&plain, &mut tx, &mut gas_json)).await?;
+    }
     // The agent wallet must pay this exact send (its limit at the fee it signs with, plus any value) or nothing is sent. Checked before the pre-send row, so a short wallet leaves no "outcome unknown" behind.
     if let Some((have, need)) =
         crate::heap_future::on_heap(|| operator_gas_short(&plain, operator, &tx, chosen.limit))
@@ -1088,13 +1259,6 @@ pub async fn execute(
         );
         return Err(e);
     }
-    let mut gas_json = serde_json::json!({
-        "limit": chosen.limit,
-        "limit_source": chosen.source,
-        "preflight": gas_budget.map(|b| b.json()),
-        "live_estimate": live_budget.as_ref().map(|b| b.json()),
-        "divergence": chosen.divergence,
-    });
     if let Some(budget) = &protection_budget {
         gas_json["protection_budget"] = serde_json::json!(budget);
     }
@@ -1130,8 +1294,71 @@ pub async fn execute(
     })
     .await
     .map_err(Error::Config)?;
-    let probe_json =
-        broadcast_probe_json(operator, &cfg.chain, nonce, core, built, &gas_json).to_string();
+    let mut probe = broadcast_probe_json(operator, cfg, nonce, core, built, &gas_json);
+    // What it does in words, whom it pays and when it was signed: for the question before a cancel.
+    {
+        use crate::writes::sent_words;
+        let slot = &mut probe["broadcast_probe"];
+        slot["sent_unix"] = serde_json::json!(chrono::Utc::now().timestamp());
+        slot[sent_words::WORDS] = serde_json::json!(sent_words::of(&core.sim_receipt));
+        slot[sent_words::RECIPIENT] = serde_json::json!(
+            crate::onboard::corridor::action_from_summary(&built.summary_json)
+                .and_then(|name| lib.get(&name).ok().and_then(sent_words::recipient))
+        );
+        slot[sent_words::REDUCES] = serde_json::json!(sent_words::reduces(
+            policy_classification,
+            &built.summary_json
+        ));
+    }
+    // What a send refused before signing leaves: a number nothing was signed for, unless an earlier send may still take it.
+    let mut unsent = probe.clone();
+    if resent {
+        probe["broadcast_probe"][first_send::RESENT] = serde_json::json!(true);
+        let earlier = store.lock().unwrap().get_operation(&core.idempotency_key)?;
+        if let Some(first) = earlier.as_ref().and_then(first_send::of) {
+            probe["broadcast_probe"][first_send::HASHES] = serde_json::json!(first.hashes);
+            probe["broadcast_probe"][first_send::RELEASED] = serde_json::json!(first.released);
+            probe["broadcast_probe"][first_send::AMOUNTS] =
+                serde_json::json!(first.amounts_so_far());
+        }
+        unsent = probe.clone();
+        // Its own earlier send competes with what it was sent in place of, also when this one isn't signed.
+        if let Some(first) = earlier.as_ref().and_then(first_send::of)
+            && !first.instead_of.is_empty()
+        {
+            for p in [&mut probe, &mut unsent] {
+                p["broadcast_probe"][instead_of::INSTEAD_OF] = serde_json::json!(first.instead_of);
+                p["broadcast_probe"][first_send::FEE] = serde_json::json!(first.fee);
+                p["broadcast_probe"][instead_of::CLOSES] = serde_json::json!(first.closes);
+                p["broadcast_probe"][instead_of::WAY_OUT] = serde_json::json!(first.way_out);
+            }
+        }
+    } else {
+        unsent["broadcast_probe"][first_send::NOT_SIGNED] = serde_json::json!(true);
+    }
+    if let Some(taken) = &taken {
+        let mut all = instead_of::hashes(&probe["broadcast_probe"]);
+        all.extend(
+            taken
+                .hashes
+                .iter()
+                .filter(|h| !all.contains(h))
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        probe["broadcast_probe"][instead_of::INSTEAD_OF] = serde_json::json!(all);
+        probe["broadcast_probe"][first_send::FEE] = gas_json[first_send::FEE].clone();
+        probe["broadcast_probe"][instead_of::CLOSES] =
+            serde_json::json!(policy_classification == Some("exit"));
+        probe["broadcast_probe"][instead_of::WAY_OUT] = serde_json::json!(way_out);
+    }
+    // Whichever of these top-ups is mined, the others are over (`reliability::instead_of`).
+    if !rivals.is_empty() {
+        let mut all = instead_of::hashes(&probe["broadcast_probe"]);
+        all.extend(rivals);
+        probe["broadcast_probe"][instead_of::INSTEAD_OF] = serde_json::json!(all);
+    }
+    let (probe_json, unsent_json) = (probe.to_string(), unsent.to_string());
     let presend_row = crate::indexer::store::OperationRow {
         id: core.idempotency_key.clone(),
         machine: machine.to_string(),
@@ -1154,12 +1381,18 @@ pub async fn execute(
         created_unix: chrono::Utc::now().timestamp(),
         updated_unix: chrono::Utc::now().timestamp(),
     };
-    if let Err(e) = store.lock().unwrap().record_operation(&presend_row) {
+    match write_presend_row(store, &presend_row) {
+        Ok(None) => {}
+        Ok(Some((tx, status))) => {
+            return Err(refused_in_flight(store, &core.idempotency_key, tx, &status));
+        }
         // Refuse to send: without this row, a death mid-send would leave an invisible possibly-broadcast transaction. Nothing has been sent yet, so refusing is clean.
-        return Err(Error::Rpc(format!(
-            "could not persist the pre-send probe row: {e} — NOT broadcasting (a send the \
-             ledger cannot see is unrecoverable if the sender dies). NOTHING WAS SENT."
-        )));
+        Err(e) => {
+            return Err(Error::Rpc(format!(
+                "could not persist the pre-send probe row: {e} — NOT broadcasting (a send the \
+                 ledger cannot see is unrecoverable if the sender dies). NOTHING WAS SENT."
+            )));
+        }
     }
     let call_key = key;
     let send_task = {
@@ -1173,6 +1406,7 @@ pub async fn execute(
         let probe_json = probe_json.clone();
         let tx = tx.clone();
         let executor = executor.clone();
+        let fee_refusal = taken.as_ref().map(|t| t.refusal());
         spawn_guarded_send(send_guards, async move {
             // Presented before the call: the hook takes this admission.
             approval.presented();
@@ -1181,7 +1415,14 @@ pub async fn execute(
                 request: tx,
                 call_key: Some(call_key),
             };
-            match crate::heap_future::on_heap(|| executor.send_prepared(prepared)).await {
+            let sent = crate::heap_future::on_heap(|| executor.send_prepared(prepared)).await;
+            // The hash saved before the send stays on every row written after it.
+            let probe_json = released
+                .get()
+                .and_then(|hash| first_send::with_hash(&probe_json, *hash))
+                .unwrap_or(probe_json);
+            let unsigned = released.get().is_none();
+            match sent {
                 Ok(sent) => {
                     let tx_hash = sent.tx_hash;
                     // The operations ledger, the only thing reconcile scans, gets the hash the instant it is known: a kill in the receipt wait must leave a resolvable row.
@@ -1205,7 +1446,11 @@ pub async fn execute(
                     Ok(tx_hash)
                 }
                 // Refused before signing (the hook runs first; an unusable endpoint fails before any request is built), so this is definitively not a broadcast: the pre-send probe row becomes `never_broadcast` (a same-key retry is then allowed, and the policy reservation is released). A hook refusal is unreachable for a call this execution approved.
-                Err(e) if not_sent_before_signing(&e).is_some() => {
+                // The same when no signature was handed on: the fees couldn't be read, the key didn't sign, or the hash couldn't be saved.
+                Err(e)
+                    if not_sent_before_signing(&e).is_some()
+                        || (unsigned && node_refused_for_funds(&e.to_string()).is_none()) =>
+                {
                     let code = not_sent_before_signing(&e).unwrap_or("send_not_attempted");
                     let row = crate::indexer::store::OperationRow {
                         id: key.clone(),
@@ -1218,7 +1463,7 @@ pub async fn execute(
                         )),
                         remediation: Some("simulate again, then execute".into()),
                         tx_hash: None,
-                        detail_json: probe_json,
+                        detail_json: unsent_json,
                         created_unix: chrono::Utc::now().timestamp(),
                         updated_unix: chrono::Utc::now().timestamp(),
                     };
@@ -1228,7 +1473,7 @@ pub async fn execute(
                     }
                     Err(SendFailure {
                         error: not_sent_error(e),
-                        refused_before_signing: true,
+                        refused: true,
                     })
                 }
                 Err(e) => {
@@ -1237,8 +1482,13 @@ pub async fn execute(
                         makinax::ext::Error::Rpc(text) => text,
                         other => other.to_string(),
                     };
-                    // The node's own "insufficient funds" answer is a refusal at admission: it never took the transaction, so the slot stays free. Settled `never_broadcast` now, not left for a nonce probe as "outcome unknown".
+                    // The node's own "insufficient funds" answer is a refusal at admission. Settled `never_broadcast` now, not left for a nonce probe as "outcome unknown", so the same action can go out at its number as soon as the wallet can pay. A signed one was handed over and may still arrive then: its number stays watched.
                     if let Some((have, need)) = node_refused_for_funds(&e) {
+                        let detail_json = if unsigned {
+                            unsent_json
+                        } else {
+                            first_send::gas_refused(&probe_json).unwrap_or(probe_json)
+                        };
                         let row = crate::indexer::store::OperationRow {
                             id: key.clone(),
                             machine: machine_owned,
@@ -1249,14 +1499,55 @@ pub async fn execute(
                             ),
                             reason: Some(
                                 "The network refused it because the agent wallet couldn't pay \
-                                 the gas. Nothing was broadcast."
+                                 the gas."
                                     .into(),
                             ),
                             remediation: Some(
-                                "top up the agent wallet's gas, then simulate again".into(),
+                                "top up the agent wallet's gas, then simulate again and execute \
+                                 with the same idempotency_key"
+                                    .into(),
                             ),
                             tx_hash: None,
-                            detail_json: probe_json,
+                            detail_json,
+                            created_unix: chrono::Utc::now().timestamp(),
+                            updated_unix: chrono::Utc::now().timestamp(),
+                        };
+                        if let Err(persist) = store.lock().unwrap().record_operation(&row) {
+                            tracing::warn!(op = %key, error = %persist, "could not persist the not-sent row — the PRE-SEND probe row remains and reconcile resolves it");
+                        }
+                        let error = if unsigned {
+                            Error::OperatorGasShort {
+                                chain,
+                                have_wei: have,
+                                need_wei: need,
+                            }
+                        } else {
+                            Error::SendRefusedForGas {
+                                chain,
+                                have_wei: have,
+                                need_wei: need,
+                                idempotency_key: key.clone(),
+                            }
+                        };
+                        return Err(SendFailure {
+                            error,
+                            refused: true,
+                        });
+                    }
+                    // At a number it took over: something the network still has there pays more. A refusal at admission too, so it isn't sent; its hash and fee stay on the row for the next try at the same number.
+                    if let Some(refusal) = fee_refusal.filter(|_| take_number::is_fee_refusal(&e))
+                        && let Some(detail_json) = take_number::fee_refused(&probe_json)
+                    {
+                        let row = crate::indexer::store::OperationRow {
+                            id: key.clone(),
+                            machine: machine_owned,
+                            kind,
+                            status: crate::reliability::status::NEVER_BROADCAST.to_string(),
+                            reason_code: Some(take_number::FEE_REFUSED_CODE.into()),
+                            reason: Some(refusal.into()),
+                            remediation: Some("ask again with the same idempotency_key".into()),
+                            tx_hash: None,
+                            detail_json,
                             created_unix: chrono::Utc::now().timestamp(),
                             updated_unix: chrono::Utc::now().timestamp(),
                         };
@@ -1264,12 +1555,8 @@ pub async fn execute(
                             tracing::warn!(op = %key, error = %persist, "could not persist the not-sent row — the PRE-SEND probe row remains and reconcile resolves it");
                         }
                         return Err(SendFailure {
-                            error: Error::OperatorGasShort {
-                                chain,
-                                have_wei: have,
-                                need_wei: need,
-                            },
-                            refused_before_signing: true,
+                            error: Error::Config(refusal.into()),
+                            refused: true,
                         });
                     }
                     let row = crate::indexer::store::OperationRow {
@@ -1299,7 +1586,7 @@ pub async fn execute(
                     }
                     Err(SendFailure {
                         error: send_outcome_unknown(&e),
-                        refused_before_signing: false,
+                        refused: false,
                     })
                 }
             }
@@ -1316,12 +1603,9 @@ pub async fn execute(
     };
     let tx_hash = match send_result {
         Ok(tx_hash) => tx_hash,
-        Err(SendFailure {
-            error,
-            refused_before_signing,
-        }) => {
-            // A send refused before signing is audited as a refusal, like every other refusal in this function. The unknown outcome arm records no terminal audit line.
-            if refused_before_signing {
+        Err(SendFailure { error, refused }) => {
+            // A refused send, by Orbit before signing or by the network at admission, is audited as a refusal, like every other refusal in this function. The unknown outcome arm records no terminal audit line.
+            if refused {
                 audit.record(
                     "execute_action",
                     machine,
@@ -1351,9 +1635,9 @@ pub async fn execute(
 
     // (The pre-receipt `pending` row with the hash was written inside the spawned send task above, the instant the hash was known.)
 
-    let _waited = executor
-        .wait_receipt(tx_hash, std::time::Duration::from_secs(120))
-        .await;
+    // Shorter inside a tool call: its answer has to get out before the call is cut off.
+    let wait = crate::tools::call_deadline::receipt_wait(std::time::Duration::from_secs(120));
+    let _waited = executor.wait_receipt(tx_hash, wait).await;
     // `executor.wait_receipt` (alloy's `pending.get_receipt()` on the provider the send went out through, under the same 120s timeout) is the wait, not the sole Mined proof: an independent eth_getTransactionReceipt on the primary, then failover, backs it.
     let failover: Vec<String> = settings
         .rpc_urls
@@ -1420,7 +1704,12 @@ pub async fn execute(
 
     let (status, gas_used, block, decoded_events, exec_error) = match &receipt {
         None => (
-            outcome.execution_status().to_string(),
+            // At a shared number, "the chain doesn't have this one" can mean that the first send went through: never `dropped`, whose advice is a new key.
+            if (resent || taken.is_some()) && outcome == BroadcastOutcome::NotOnChain {
+                exec_status::PENDING.to_string()
+            } else {
+                outcome.execution_status().to_string()
+            },
             None,
             None,
             vec![],
@@ -1518,11 +1807,20 @@ pub async fn execute(
         }
     };
 
-    let result = ExecutionResult {
+    let mut notes = if resent && outcome == BroadcastOutcome::NotOnChain {
+        Some(serde_json::json!({ "pending": RESENT_NOT_SEEN }))
+    } else {
+        crate::broadcast_outcome::broadcast_notes(&status, &outcome)
+    };
+    if taken.is_some() {
+        notes.get_or_insert_with(|| serde_json::json!({}))["earlier_transfer"] =
+            serde_json::json!(take_number::NOTE);
+    }
+    let mut result = ExecutionResult {
         // Filled by the pipeline, which owns the phase boundaries.
         timings: None,
         // An unsettled broadcast is surfaced with its remediation, so the caller never has to discover the rule elsewhere. Keyed on the outcome the chain established, each with its own advice.
-        notes: crate::broadcast_outcome::broadcast_notes(&status, &outcome),
+        notes,
         idempotency_key: core.idempotency_key.clone(),
         duplicate: false,
         status: status.clone(),
@@ -1564,7 +1862,9 @@ pub async fn execute(
         ts_unix: chrono::Utc::now().timestamp(),
         policy_json,
     };
-    store.lock().unwrap().insert_execution(&row)?;
+    if let Some(note) = keep_execution(store, &row).await {
+        result.notes.get_or_insert_with(|| serde_json::json!({}))["not_saved"] = note.into();
+    }
     audit.record(
         "execute_action",
         machine,
@@ -1605,6 +1905,32 @@ pub async fn execute(
     }
 
     Ok(result)
+}
+
+/// In [`ExecutionResult::notes`]: the result could not be written down ([`keep_execution`]).
+const NOT_SAVED: &str = "The action went out and this is its real result, but Orbit couldn't save it completely yet. Orbit keeps trying. Don't repeat the action.";
+const NOT_SAVED_AT_ALL: &str = "The action went out and this is its real result, but Orbit couldn't save it, not even on the action's own record. Orbit keeps trying while it runs. Tell the user that Orbit can't write to its records (the disk may be full), note the transaction hash, and don't repeat the action.";
+
+/// Saves the result of a send that went out. A write that fails is tried again; if it keeps
+/// failing the store holds the result and saves it later (`indexer::store::unsaved`). The caller
+/// gets the real result either way, with the note this returns: an error would read as "it failed".
+async fn keep_execution(
+    store: &Arc<Mutex<IndexerStore>>,
+    row: &ExecutionRow,
+) -> Option<&'static str> {
+    for wait_ms in [0, 200, 1_000] {
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        let saved = store.lock().unwrap().insert_execution(row);
+        match saved {
+            Ok(()) => return None,
+            Err(e) => {
+                tracing::warn!(op = %row.idempotency_key, tx = ?row.tx_hash, error = %e, "could not save the result of a send that went out")
+            }
+        }
+    }
+    let copied = store.lock().unwrap().keep_unsaved(row);
+    tracing::error!(op = %row.idempotency_key, tx = ?row.tx_hash, copied, "the result of a send that went out is not saved yet");
+    Some(if copied { NOT_SAVED } else { NOT_SAVED_AT_ALL })
 }
 
 /// Decode module events from a receipt into transparent JSON values.
@@ -1664,7 +1990,7 @@ pub(crate) fn probe_call(summary_json: &str) -> serde_json::Value {
 
 fn broadcast_probe_json(
     from: Address,
-    chain: &str,
+    cfg: &MachineConfig,
     nonce: u64,
     core: &ExecuteArgsCore,
     built: &BuiltCall,
@@ -1673,10 +1999,12 @@ fn broadcast_probe_json(
     serde_json::json!({
         "broadcast_probe": {
             "from": format!("{from:?}"),
-            "chain": chain,
+            "chain": cfg.chain,
             "nonce": nonce,
             "target": core.target.label(),
         },
+        // Whose money it is, should the name stand for another wallet by the time it settles.
+        (crate::indexer::store::SENT_BY): {"chain": cfg.chain, "safe_address": cfg.safe},
         // The call as JSON, never as a JSON string: every reader (bridge recovery, in-flight NAV, activity) reads `call.kind`, and a string made a bridge read as "unparseable".
         "call": probe_call(&built.summary_json),
         // A row whose broadcast outcome is unknown must carry the budget it would have been sent with.
@@ -1994,7 +2322,7 @@ mod mined_revert_contract_tests {
         // The wait lives behind the executor with the send (it watches the provider the send went out through), so the await is checked in both halves: this path awaits `wait_receipt`, and `wait_receipt` awaits alloy's receipt.
         let prod = SRC.split("\n#[cfg(test)]").next().unwrap_or(SRC);
         assert!(
-            prod.contains(".wait_receipt(tx_hash, std::time::Duration::from_secs(120))"),
+            prod.contains("executor.wait_receipt(tx_hash, wait).await"),
             "the broadcast path must await a receipt"
         );
         // makinax is a pinned git dependency; read its executor from cargo's checkout of that rev.

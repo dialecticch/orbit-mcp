@@ -74,7 +74,8 @@ it('a changed plan goes back to the plan with Approve, in Orbit’s words',async
  for(let i=0;i<8;i++)await act(async()=>{await Promise.resolve();});
  expect(text()).toContain(owner);
  expect(button('Approve and turn on protection')).toBeDefined();
- expect(text()).not.toContain('Protection isn’t on yet.');
+ // The plan's own card, not the refusal card with that heading.
+ expect(view.root.findAllByType('h2').map(h=>h.children.join(''))).toEqual(['Turn on protection.']);
  expect(text()).not.toContain('That step did not complete.');
  // The plan was read again after the refusal.
  expect(reads.mock.calls.length).toBeGreaterThan(2);

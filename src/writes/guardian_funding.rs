@@ -45,7 +45,8 @@ pub struct Plan {
     /// easing after the review doesn't turn the same plan into one that needs less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gas_bid: Option<u128>,
-    /// The price read when this plan was observed. Never saved: a loaded plan has none (0).
+    /// `eth_gasPrice` when this plan was observed, without the tip the amounts count: the
+    /// guardian's level is judged at it, as the watchdog does. Never saved: a loaded plan has none (0).
     #[serde(skip)]
     pub price_now: u128,
     pub issued_at: i64,
@@ -56,6 +57,10 @@ pub struct Plan {
     /// guardian's balance. Disclosed with the plan; `None` when nothing is sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_cap_raw: Option<U256>,
+    /// The still open transfer this plan takes the place of: it is sent at that transfer's nonce, so
+    /// only one of the two can go through. Such a plan needs its own approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<B256>,
 }
 impl Plan {
     /// The guardian's level at the price just read, from the shared producer the watchdog and
@@ -173,8 +178,35 @@ struct Record {
     /// replacement existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replaced: Vec<Attempt>,
+    /// Empty transfers of the agent wallet to itself at the same nonce, oldest first: once one is
+    /// final, no version of the transfer can land. From the first on, the transfer is never sent
+    /// again ([`close`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    closing: Vec<Attempt>,
+    /// The highest fee cap the owner's approval lets a closing transfer offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closing_ceiling: Option<u128>,
+    /// And the most its network fee may come to, Base's data fee included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closing_budget: Option<U256>,
+    /// Transactions of the agent wallet that took this transfer's nonce for an action of the
+    /// person's ([`give_way`]). From the first on, the transfer is never sent again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    taken_by: Vec<Taker>,
 }
-/// How many times one transfer may be signed again. Each replacement is the network's
+/// Another transaction of the agent wallet at a transfer's nonce, and its own ledger row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Taker {
+    hash: B256,
+    row: String,
+}
+impl Record {
+    fn no_longer_sent(&self) -> bool {
+        !self.closing.is_empty() || !self.taken_by.is_empty()
+    }
+}
+/// How many times one transfer may be signed again, counting the plans it takes over from. Each replacement is the network's
 /// replacement step above the last and within the reviewed ceiling, so this is never reached
 /// in practice; it only bounds the saved record.
 const MAX_REPLACEMENTS: usize = 8;
@@ -298,12 +330,105 @@ fn includable(attempt: &Attempt, network: Network) -> Result<bool> {
 fn attempts(record: &Record) -> impl Iterator<Item = &Attempt> {
     record.attempt.iter().chain(record.replaced.iter().rev())
 }
-/// The saved attempt that was mined, with its receipt: whichever one it is.
+/// A signed version of the transfer, and the plan it belongs to.
+type Version = (B256, Attempt);
+/// The plans `record` takes over from, the latest first. All pay the same guardian from the same
+/// wallet for the same Safe, and were signed.
+fn earlier(state: &Path, record: &Record) -> Result<Vec<(B256, Record)>> {
+    const DIFFERS: &str = "Saved funding transaction differs from the reviewed transfer";
+    let mut found: Vec<(B256, Record)> = vec![];
+    let mut next = record.plan.replaces;
+    while let Some(id) = next {
+        let prior = load(state, id)?;
+        let same = |a: &Plan, b: &Plan| {
+            active_path(state, a) == active_path(state, b)
+                && a.module == b.module
+                && a.identity.safe == b.identity.safe
+                && a.identity.expected_safe == b.identity.expected_safe
+        };
+        if found.len() >= MAX_REPLACEMENTS
+            || !same(&prior.plan, &record.plan)
+            || prior.attempt.is_none()
+        {
+            return Err(DIFFERS.into());
+        }
+        next = prior.plan.replaces;
+        found.push((id, prior));
+    }
+    Ok(found)
+}
+/// Every signed version that can still be the one that is mined, the last signed first: this
+/// plan's own and those of the plans it takes over from. All at one nonce, so at most one lands.
+fn versions(state: &Path, id: B256, record: &Record) -> Result<Vec<Version>> {
+    let mut all: Vec<Version> = attempts(record).map(|a| (id, a.clone())).collect();
+    for (plan, prior) in earlier(state, record)? {
+        all.extend(attempts(&prior).map(|a| (plan, a.clone())));
+    }
+    if all.windows(2).any(|w| w[0].1.nonce != w[1].1.nonce) {
+        return Err("Saved funding transaction differs from the reviewed transfer".into());
+    }
+    Ok(all)
+}
+/// The saved plan that was signed in place of `id`. Saving that signature is what ends `id`: the
+/// active pointer follows in a second write, and a stop between the two changes nothing here.
+fn successor(state: &Path, id: B256) -> Result<Option<B256>> {
+    const UNREAD: &str = "Guardian funding records are unavailable";
+    for entry in std::fs::read_dir(directory(state)).map_err(|_| UNREAD)? {
+        let file = entry.map_err(|_| UNREAD)?.path();
+        let Some(other) = file
+            .file_name()
+            .and_then(|n| n.to_str()?.strip_suffix(".json"))
+            .and_then(|n| n.parse::<B256>().ok())
+        else {
+            continue;
+        };
+        let bytes = crate::watchdog_config::read(&file)?;
+        let names_it = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .is_ok_and(|v| v["plan"]["replaces"] == serde_json::json!(id));
+        if names_it && load(state, other)?.attempt.is_some() {
+            return Ok(Some(other));
+        }
+    }
+    Ok(None)
+}
+/// The plan that was signed in place of `id`, when there is one: `id` itself is then never sent
+/// again.
+fn replaced_by(state: &Path, id: B256, plan: &Plan) -> Result<Option<B256>> {
+    let active = active_path(state, plan);
+    if matches!(std::fs::symlink_metadata(&active), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let current: B256 = serde_json::from_slice(&crate::watchdog_config::read(&active)?)
+        .map_err(|_| "Active guardian funding record is invalid")?;
+    if current == id {
+        return successor(state, id);
+    }
+    let record = load(state, current)?;
+    Ok(
+        (record.attempt.is_some() && earlier(state, &record)?.iter().any(|(p, _)| *p == id))
+            .then_some(current),
+    )
+}
+/// The highest fees any version was signed with; a replacement has to pass all of them, because a
+/// node may still hold an old one.
+fn highest(versions: &[Version]) -> Option<Fees> {
+    let fees = versions
+        .iter()
+        .map(|(_, a)| fees_of(a))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Fees::Eip1559 {
+        max_fee: fees.iter().map(|f| f.cap()).max()?,
+        tip: fees.iter().map(|f| f.tip()).max()?,
+    })
+}
+/// The version that was mined, with its receipt: whichever one it is.
 async fn mined(
     provider: &crate::chain::RootProvider,
-    record: &Record,
-) -> Result<Option<(Attempt, alloy::rpc::types::TransactionReceipt)>> {
-    for attempt in attempts(record) {
+    versions: &[Version],
+) -> Result<Option<(Version, alloy::rpc::types::TransactionReceipt)>> {
+    for version in versions {
+        let attempt = &version.1;
         let Some(receipt) = provider
             .get_transaction_receipt(attempt.tx_hash)
             .await
@@ -317,7 +442,7 @@ async fn mined(
         {
             return Err("Guardian funding receipt identity is incomplete".into());
         }
-        return Ok(Some((attempt.clone(), receipt)));
+        return Ok(Some((version.clone(), receipt)));
     }
     Ok(None)
 }
@@ -328,9 +453,12 @@ fn row_id(id: B256) -> String {
 /// The status while another unresolved Orbit send holds this transfer's nonce: nothing is
 /// sent until it settles.
 pub(crate) const WAITING_ON_ANOTHER_SEND: &str = "waiting_on_another_send";
-/// Whether the node holds one of the saved attempts pending (known, not yet in a block).
-async fn pending_on_node(provider: &crate::chain::RootProvider, record: &Record) -> Result<bool> {
-    for attempt in attempts(record) {
+/// Whether the node holds one of the versions pending (known, not yet in a block).
+async fn pending_on_node(
+    provider: &crate::chain::RootProvider,
+    versions: &[Version],
+) -> Result<bool> {
+    for (_, attempt) in versions {
         let tx: Option<serde_json::Value> = provider
             .raw_request("eth_getTransactionByHash".into(), (attempt.tx_hash,))
             .await
@@ -346,6 +474,32 @@ async fn pending_on_node(provider: &crate::chain::RootProvider, record: &Record)
         }
     }
     Ok(false)
+}
+/// Whether the versions' nonce is still only theirs: nothing was mined at it, and the node either
+/// holds one of them or nothing at all there. A read that fails is an error, never "free". The
+/// mined count is read last: a version mined meanwhile has used the nonce by then.
+async fn place_is_ours(
+    provider: &crate::chain::RootProvider,
+    operator: Address,
+    versions: &[Version],
+) -> Result<bool> {
+    let Some((_, last)) = versions.first() else {
+        return Ok(false);
+    };
+    let free = pending_on_node(provider, versions).await?
+        || provider
+            .get_transaction_count(operator)
+            .pending()
+            .await
+            .map_err(|_| "Operator nonce unavailable")?
+            <= last.nonce;
+    Ok(free
+        && provider
+            .get_transaction_count(operator)
+            .latest()
+            .await
+            .map_err(|_| "Operator nonce unavailable")?
+            <= last.nonce)
 }
 /// How often a saved transfer's bytes are sent without proof that the network lacks them.
 const MAX_BROADCASTS: u8 = 3;
@@ -372,15 +526,16 @@ impl TransferState {
 /// The nonce is read last: an attempt mined between these reads has used it by then.
 async fn network_state(
     provider: &crate::chain::RootProvider,
-    record: &Record,
+    operator: Address,
+    versions: &[Version],
 ) -> Result<TransferState> {
-    let Some(attempt) = &record.attempt else {
+    let Some((_, attempt)) = versions.first() else {
         return Ok(TransferState::Unconfirmed);
     };
-    if mined(provider, record).await?.is_some() {
+    if mined(provider, versions).await?.is_some() {
         return Ok(TransferState::OnNetwork);
     }
-    for saved in attempts(record) {
+    for (_, saved) in versions {
         let known: Option<serde_json::Value> = provider
             .raw_request("eth_getTransactionByHash".into(), (saved.tx_hash,))
             .await
@@ -390,7 +545,7 @@ async fn network_state(
         }
     }
     let next = provider
-        .get_transaction_count(record.plan.operator)
+        .get_transaction_count(operator)
         .latest()
         .await
         .map_err(|_| "Operator nonce unavailable")?;
@@ -404,7 +559,8 @@ async fn network_state(
 /// [`TransferState::Unconfirmed`], never "not there".
 pub(crate) async fn transfer_state(ctx: &PipelineCtx, id: B256) -> TransferState {
     let read = async {
-        let record = load(&ctx.settings.state_dir(), id)?;
+        let state = ctx.settings.state_dir();
+        let record = load(&state, id)?;
         let provider = ctx
             .providers
             .get(&record.plan.chain)
@@ -417,7 +573,12 @@ pub(crate) async fn transfer_state(ctx: &PipelineCtx, id: B256) -> TransferState
         {
             return Err("Funding RPC chain mismatch".to_string());
         }
-        network_state(provider, &record).await
+        network_state(
+            provider,
+            record.plan.operator,
+            &versions(&state, id, &record)?,
+        )
+        .await
     };
     read.await.unwrap_or(TransferState::Unconfirmed)
 }
@@ -452,6 +613,13 @@ pub(crate) const REQUIREMENTS_INCREASED: &str =
 /// The agent wallet can only pay the plain funding now.
 pub(crate) const NEEDS_LESS: &str =
     "Guardian funding now needs less than reviewed; review a fresh plan";
+/// A plan that takes an open transfer's place, asked for outside an enable.
+pub(crate) const APPROVE_REPLACEMENT: &str = "This plan takes the place of a payment that is still open, so it needs its own approval. Show it from get_protection_plan and, once the user agrees, call enable_guardian_protection with that revision. Nothing was sent.";
+/// The guardian got its gas another way before an open transfer was replaced.
+pub(crate) const NOT_NEEDED: &str =
+    "Your protection wallet already has its network fees, so nothing was sent.";
+/// The open transfer's nonce was used, or another transaction waits at it.
+pub(crate) const PLACE_TAKEN: &str = "The earlier payment may still go through, so nothing was sent. Check protection again in a minute.";
 /// How the agent-wallet shortfall refusal begins.
 pub(crate) const FUND_OPERATOR: &str = "Fund the operator";
 
@@ -520,11 +688,45 @@ fn validate_record(record: &Record) -> Result<()> {
     {
         return Err("Saved funding transaction differs from the reviewed transfer".into());
     }
+    validate_closing(record)?;
     let mut nonce = None;
     for attempt in attempts(record) {
         validate_attempt(&record.plan, attempt)?;
         if *nonce.get_or_insert(attempt.nonce) != attempt.nonce {
             return Err("Saved funding transaction differs from the reviewed transfer".into());
+        }
+    }
+    Ok(())
+}
+/// A saved closing transfer pays nobody: the agent wallet to itself, empty, at the transfer's nonce
+/// and within what was approved for it.
+fn validate_closing(record: &Record) -> Result<()> {
+    const DIFFERS: &str = "Saved closing transaction differs from the approved one";
+    if record.closing.is_empty() {
+        return Ok(());
+    }
+    let (Some(transfer), Some(ceiling)) = (&record.attempt, record.closing_ceiling) else {
+        return Err(DIFFERS.into());
+    };
+    let plan = &record.plan;
+    for attempt in &record.closing {
+        let mut bytes = attempt.signed_raw.as_ref();
+        let tx = TxEnvelope::decode_2718(&mut bytes).map_err(|_| DIFFERS)?;
+        if record.closing.len() > MAX_REPLACEMENTS
+            || !bytes.is_empty()
+            || fees_of(attempt)
+                .is_none_or(|f| f.cap() == 0 || f.cap() > ceiling || f.tip() > f.cap())
+            || alloy::primitives::keccak256(&attempt.signed_raw) != attempt.tx_hash
+            || tx.recover_signer().ok() != Some(plan.operator)
+            || tx.chain_id() != Some(plan.identity.expected_chain_id)
+            || tx.to() != Some(plan.operator)
+            || !tx.value().is_zero()
+            || !tx.input().is_empty()
+            || tx.nonce() != transfer.nonce
+            || attempt.nonce != transfer.nonce
+            || tx.gas_limit() != TRANSFER_GAS
+        {
+            return Err(DIFFERS.into());
         }
     }
     Ok(())
@@ -648,7 +850,11 @@ pub async fn status(ctx: &PipelineCtx, id: B256, identity: &Identity) -> Result<
     {
         return Err("Funding RPC chain mismatch".into());
     }
-    if record.attempt.is_none() {
+    let state = ctx.settings.state_dir();
+    // Whichever version was mined is the funding, also one of a plan this one takes over from.
+    let versions = versions(&state, id, &record)?;
+    let landed = mined(provider, &versions).await?;
+    if record.attempt.is_none() && landed.is_none() {
         return Ok(public(
             &record,
             id,
@@ -663,8 +869,16 @@ pub async fn status(ctx: &PipelineCtx, id: B256, identity: &Identity) -> Result<
             },
         ));
     }
-    // Whichever saved attempt was mined is the reviewed funding.
-    let Some((landed, receipt)) = mined(provider, &record).await? else {
+    let Some(((plan, landed), receipt)) = landed else {
+        if let Some(mut value) = closing_state(ctx, provider, id, &record).await? {
+            if value["status"] == PAYMENT_CLOSED {
+                value["next"] = "The payment was closed: it can't go through any more, and nothing was paid but the network fee.".into();
+            }
+            return Ok(value);
+        }
+        if let Some(newer) = replaced_by(&state, id, &record.plan)? {
+            return Ok(replaced(&record, id, newer));
+        }
         return Ok(public(&record, id, "submission_unverified"));
     };
     let mut value = public(
@@ -679,7 +893,693 @@ pub async fn status(ctx: &PipelineCtx, id: B256, identity: &Identity) -> Result<
     value["transaction_hash"] = serde_json::json!(landed.tx_hash);
     value["execution"] = serde_json::json!({"transaction_hash":receipt.transaction_hash,
         "block_number":receipt.block_number,"block_hash":receipt.block_hash});
+    if plan != id {
+        value["earlier_payment_landed"] = true.into();
+    }
     Ok(value)
+}
+/// The answer for a plan whose transfer was signed again under a newer approval.
+fn replaced(record: &Record, id: B256, newer: B256) -> serde_json::Value {
+    let mut value = public(record, id, "replaced");
+    value["replaced_by"] = serde_json::json!(newer);
+    value["next"] = "A newer approved plan took this transfer's place, and only one of the two can go through. Nothing is sent for this plan any more; use replaced_by.".into();
+    value
+}
+/// The transfer's nonce was used up by a closing transfer that is final.
+pub(crate) const PAYMENT_CLOSED: &str = "payment_closed";
+/// A closing transfer is signed, and neither it nor the transfer is final yet.
+pub(crate) const PAYMENT_CLOSING: &str = "closing";
+/// Another action's transaction is final at the transfer's nonce: the payment needs a new plan.
+pub(crate) const PAYMENT_GIVEN_WAY: &str = "payment_given_way";
+/// Another action's transaction has the transfer's nonce, and nothing is final there yet.
+pub(crate) const PAYMENT_GIVING_WAY: &str = "giving_way";
+/// The transfer is still needed, so it isn't closed.
+pub(crate) const STILL_NEEDED: &str = "still_needed";
+/// Closing costs more than was approved, or was never part of the approval: the owner is asked.
+pub(crate) const CLOSE_NEEDS_YES: &str = "close_needs_yes";
+
+/// Whether a closing transfer was signed for this plan's transfer.
+pub(crate) fn is_closing(ctx: &PipelineCtx, id: B256) -> bool {
+    load(&ctx.settings.state_dir(), id).is_ok_and(|r| !r.closing.is_empty())
+}
+fn closings(id: B256, record: &Record) -> Vec<Version> {
+    record
+        .closing
+        .iter()
+        .rev()
+        .map(|a| (id, a.clone()))
+        .collect()
+}
+/// How a transfer that is being closed stands; `None` when it isn't. "Closed" is only said of a
+/// closing transfer in a block the chain calls settled.
+async fn closing_state(
+    ctx: &PipelineCtx,
+    provider: &crate::chain::RootProvider,
+    id: B256,
+    record: &Record,
+) -> Result<Option<serde_json::Value>> {
+    if !record.no_longer_sent() {
+        return Ok(place_used(ctx, provider, id, record)
+            .await?
+            .then(|| public(record, id, PAYMENT_GIVEN_WAY)));
+    }
+    let done = mined(provider, &closings(id, record)).await?;
+    let is_final = match &done {
+        Some((_, receipt)) => settled(provider, receipt).await?,
+        None => false,
+    };
+    let status = if is_final {
+        PAYMENT_CLOSED
+    } else if done.is_none()
+        && (given_way(provider, record).await? || place_used(ctx, provider, id, record).await?)
+    {
+        PAYMENT_GIVEN_WAY
+    } else if record.taken_by.is_empty() {
+        PAYMENT_CLOSING
+    } else {
+        PAYMENT_GIVING_WAY
+    };
+    let mut value = public(record, id, status);
+    if let Some(hash) = done
+        .map(|((_, a), _)| a.tx_hash)
+        .or_else(|| record.closing.last().map(|a| a.tx_hash))
+    {
+        value["closing_transaction_hash"] = serde_json::json!(hash);
+    }
+    Ok(Some(value))
+}
+/// Whether one of the transactions that took the transfer's nonce is final at exactly that nonce, so
+/// that the transfer can never land. Only a named transaction proves it: a missing receipt of the
+/// transfer, or a nonce that moved on, does not.
+async fn given_way(provider: &crate::chain::RootProvider, record: &Record) -> Result<bool> {
+    const UNREAD: &str = "The transaction at the payment's number is unavailable";
+    let Some(transfer) = &record.attempt else {
+        return Ok(false);
+    };
+    for Taker { hash, .. } in &record.taken_by {
+        let Some(receipt) = provider
+            .get_transaction_receipt(*hash)
+            .await
+            .map_err(|_| UNREAD)?
+        else {
+            continue;
+        };
+        let tx: Option<serde_json::Value> = provider
+            .raw_request("eth_getTransactionByHash".into(), (*hash,))
+            .await
+            .map_err(|_| UNREAD)?;
+        let nonce = tx
+            .as_ref()
+            .and_then(|t| u64::from_str_radix(t["nonce"].as_str()?.strip_prefix("0x")?, 16).ok());
+        if receipt.transaction_hash == *hash
+            && receipt.from == record.plan.operator
+            && nonce == Some(transfer.nonce)
+            && settled(provider, &receipt).await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// An earlier top-up of the protection wallet out of the Safe may still arrive: this payment
+/// competes with it for its nonce, or isn't signed (`earlier_top_up`). The error is one of its
+/// sentences, word for word. `held`: what the guardian held at the plan's review.
+async fn compete_with_top_ups(
+    ctx: &PipelineCtx,
+    provider: &crate::chain::RootProvider,
+    cfg: &crate::settings::MachineConfig,
+    identity: &Identity,
+    operator: Address,
+    held: crate::writes::earlier_top_up::Held,
+    id: B256,
+    nonce: u64,
+) -> Result<()> {
+    use crate::writes::earlier_top_up::{Payer, TOP_UP_UNREAD, competes_with};
+    let state = ctx.settings.state_dir();
+    let payer = Payer {
+        state: &state,
+        machine: &identity.safe,
+        safe: cfg.safe,
+        chain: &cfg.chain,
+        operator,
+    };
+    let key = row_id(id);
+    crate::heap_future::on_heap(|| {
+        competes_with(&ctx.indexer, provider, &payer, Some(held), &key, nonce)
+    })
+    .await
+    .map(drop)
+    .map_err(|e| match e {
+        crate::error::Error::Config(words) => words,
+        _ => TOP_UP_UNREAD.into(),
+    })
+}
+/// Whether the transfer's nonce is used for good and by none of its own transactions, whoever used
+/// it: the proof a gas route's deposit closes on (`bridges::absence`): the nonce is used at the
+/// finalized head on every endpoint, none has any of ours, twice across a finalized advance. A
+/// read that fails proves nothing.
+async fn place_used(
+    ctx: &PipelineCtx,
+    provider: &crate::chain::RootProvider,
+    id: B256,
+    record: &Record,
+) -> Result<bool> {
+    use crate::bridges::absence::{Evidence, SourceTx, Step, decide, observe_detailed};
+    const STORE: &str = "Funding activity store unavailable";
+    let Some(transfer) = &record.attempt else {
+        return Ok(false);
+    };
+    let op = row_id(id);
+    let history = ctx
+        .indexer
+        .lock()
+        .map_err(|_| STORE)?
+        .absence(&op)
+        .map_err(|_| STORE)?;
+    if let Some(h) = &history {
+        if h.closed_unix.is_some() {
+            return Ok(true);
+        }
+        // Seen in a block once: a lookup that no longer finds it proves nothing.
+        if h.seen_unix.is_some() {
+            return Ok(false);
+        }
+    }
+    let count = provider
+        .get_transaction_count(record.plan.operator)
+        .latest()
+        .await;
+    if !count.is_ok_and(|n| n > transfer.nonce) {
+        return Ok(false);
+    }
+    let evidence = Evidence::Slot {
+        from: record.plan.operator,
+        nonce: transfer.nonce,
+    };
+    let mut all = closings(id, record);
+    all.extend(versions(&ctx.settings.state_dir(), id, record)?);
+    let now = chrono::Utc::now().timestamp();
+    let mut lowest = u64::MAX;
+    for (_, ours) in &all {
+        let hash = ours.tx_hash.to_string();
+        let (seen, block) = crate::heap_future::on_heap(|| {
+            observe_detailed(&ctx.settings, &record.plan.chain, &hash, &evidence)
+        })
+        .await;
+        match seen {
+            SourceTx::Absent { finalized } => lowest = lowest.min(finalized),
+            SourceTx::Present if block.is_some() => {
+                ctx.indexer
+                    .lock()
+                    .map_err(|_| STORE)?
+                    .note_seen(&op, block, now)
+                    .map_err(|_| STORE)?;
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
+    }
+    let first = history.map(|h| h.first_finalized).filter(|f| *f > 0);
+    let store = ctx.indexer.lock().map_err(|_| STORE)?;
+    match decide(false, first, &SourceTx::Absent { finalized: lowest }) {
+        Step::Close => store
+            .mark_absence_closed(&op, now)
+            .map_err(|_| STORE.into()),
+        Step::Record { finalized } => {
+            store
+                .record_absence(&op, finalized, now)
+                .map_err(|_| STORE)?;
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+/// Whether an action took the transfer's nonce and is provably gone from the network, like every
+/// version of the transfer: the nonce is free, and no endpoint has any of them. The transfer itself
+/// still isn't sent again; a new plan with its own approval may use the nonce.
+async fn takers_gone(
+    ctx: &PipelineCtx,
+    provider: &crate::chain::RootProvider,
+    id: B256,
+    record: &Record,
+) -> Result<bool> {
+    if record.taken_by.is_empty() {
+        return Ok(false);
+    }
+    let mut all = closings(id, record);
+    all.extend(versions(&ctx.settings.state_dir(), id, record)?);
+    if !place_is_ours(provider, record.plan.operator, &all).await? {
+        return Ok(false);
+    }
+    let hashes: Vec<String> = all
+        .iter()
+        .map(|(_, a)| a.tx_hash)
+        .chain(record.taken_by.iter().map(|t| t.hash))
+        .map(|h| h.to_string())
+        .collect();
+    Ok(crate::heap_future::on_heap(|| {
+        crate::bridges::absence::nowhere(&ctx.settings, &record.plan.chain, &hashes)
+    })
+    .await)
+}
+/// The connections that keep an open transfer from ending: every one has to answer for the proofs in
+/// [`place_used`] and [`takers_gone`]. Empty while its nonce is still its own to use.
+pub(crate) async fn held_up_by(ctx: &PipelineCtx, id: B256) -> Vec<String> {
+    let Ok(record) = load(&ctx.settings.state_dir(), id) else {
+        return vec![];
+    };
+    let (Some(transfer), Ok(provider)) = (&record.attempt, ctx.providers.get(&record.plan.chain))
+    else {
+        return vec![];
+    };
+    let operator = record.plan.operator;
+    if record.taken_by.is_empty() {
+        let count = provider.get_transaction_count(operator).latest().await;
+        if !count.is_ok_and(|n| n > transfer.nonce) {
+            return vec![];
+        }
+    }
+    crate::bridges::absence::silent(
+        &ctx.settings,
+        &record.plan.chain,
+        operator,
+        &transfer.tx_hash.to_string(),
+    )
+    .await
+}
+/// Whether the transfer waits for an action that took its nonce.
+pub(crate) fn gives_way(ctx: &PipelineCtx, id: B256) -> bool {
+    load(&ctx.settings.state_dir(), id).is_ok_and(|r| !r.taken_by.is_empty())
+}
+/// An open transfer, for an action that may take its nonce.
+#[derive(Clone, Debug)]
+pub(crate) struct OpenPayment {
+    /// The plan that stands for it now: the newest one signed at this nonce.
+    pub plan_id: B256,
+    pub nonce: u64,
+    /// The highest fee cap and tip signed at this nonce, closing transfers included. Another
+    /// transaction has to pass both by a tenth.
+    pub max_fee: u128,
+    pub tip: u128,
+    /// When it was last signed or sent, in unix seconds.
+    pub last_sent: i64,
+    /// Whether it already gave way, by its own record: it isn't sent any more, and `last_sent` is
+    /// then when that was noted.
+    pub gave_way: bool,
+    /// Every transaction signed for it at this nonce, by any of its plans, closing transfers
+    /// included: a receipt of one of those doesn't mean that the payment arrived.
+    pub hashes: Vec<B256>,
+}
+/// The transfer `id` stands for. Caller holds both send locks.
+pub(crate) fn open_payment(state: &Path, id: B256) -> Result<OpenPayment> {
+    const UNREAD: &str = "Guardian funding record is unavailable";
+    let mut plan_id = id;
+    let mut record = load(state, id)?;
+    if let Some(newer) = replaced_by(state, id, &record.plan)? {
+        (plan_id, record) = (newer, load(state, newer)?);
+    }
+    let mut all = closings(plan_id, &record);
+    all.extend(versions(state, plan_id, &record)?);
+    // An earlier plan was closed, too, if an action that took its nonce is gone from the network.
+    for (prior_id, prior) in earlier(state, &record)? {
+        all.extend(closings(prior_id, &prior));
+    }
+    let nonce = all.first().ok_or(UNREAD)?.1.nonce;
+    let fees = highest(&all).ok_or(UNREAD)?;
+    let last_sent = std::fs::metadata(path(state, plan_id))
+        .and_then(|m| m.modified())
+        .map_err(|_| UNREAD)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| UNREAD)?
+        .as_secs() as i64;
+    Ok(OpenPayment {
+        plan_id,
+        nonce,
+        max_fee: fees.cap(),
+        tip: fees.tip(),
+        last_sent,
+        gave_way: !record.taken_by.is_empty(),
+        hashes: all.iter().map(|(_, a)| a.tx_hash).collect(),
+    })
+}
+/// Adds the transaction `hash`, with its ledger row, to those that take the transfer's nonce. Called after it is signed and saved
+/// and before it is sent, under both send locks: from here on the transfer is never sent again.
+pub(crate) fn give_way(state: &Path, id: B256, hash: B256, row: &str) -> Result<()> {
+    let mut record = load(state, id)?;
+    if record.attempt.is_none() || replaced_by(state, id, &record.plan)?.is_some() {
+        return Err("This payment isn't the open one any more, so nothing was sent.".into());
+    }
+    if !record.taken_by.iter().any(|t| t.hash == hash) {
+        record.taken_by.push(Taker {
+            hash,
+            row: row.into(),
+        });
+        save(state, id, &record)?;
+    }
+    Ok(())
+}
+/// Whether a transfer that is no longer sent has ended without a payment.
+fn ended(value: &serde_json::Value) -> bool {
+    value["status"] == PAYMENT_CLOSED || value["status"] == PAYMENT_GIVEN_WAY
+}
+/// Once one version is mined, or the transfer is closed for good, the ledger row of every other plan
+/// at this nonce is closed, so none of them goes on holding it. Nothing is sent. An ordinary
+/// payment has nothing to close and costs no network read.
+pub(crate) async fn settle_replaced(ctx: &PipelineCtx, id: B256) -> Result<()> {
+    let state = ctx.settings.state_dir();
+    let record = load(&state, id)?;
+    if record.plan.replaces.is_none() && !record.no_longer_sent() && !proven_absent(ctx, id)? {
+        return Ok(());
+    }
+    let provider = ctx
+        .providers
+        .get(&record.plan.chain)
+        .map_err(|_| "Funding RPC unavailable")?;
+    if let Some((landed, receipt)) = mined(provider, &versions(&state, id, &record)?).await? {
+        settle(ctx, &state, id, &record, &landed, receipt.status())?;
+    } else if closing_state(ctx, provider, id, &record)
+        .await?
+        .is_some_and(|v| ended(&v))
+    {
+        settle_closed(ctx, &state, id, &record)?;
+    }
+    Ok(())
+}
+/// Whether [`place_used`] proved that the transfer can never land. Reads Orbit's own record only.
+fn proven_absent(ctx: &PipelineCtx, id: B256) -> Result<bool> {
+    const STORE: &str = "Funding activity store unavailable";
+    let store = ctx.indexer.lock().map_err(|_| STORE)?;
+    let absence = store.absence(&row_id(id)).map_err(|_| STORE)?;
+    Ok(absence.is_some_and(|a| a.closed_unix.is_some()))
+}
+/// Every plan at this nonce ended without a payment.
+fn settle_closed(ctx: &PipelineCtx, state: &Path, id: B256, record: &Record) -> Result<()> {
+    let mut plans = earlier(state, record)?;
+    plans.insert(0, (id, record.clone()));
+    for (plan, saved) in &plans {
+        if let Some(attempt) = &saved.attempt {
+            ledger(
+                ctx,
+                saved,
+                attempt,
+                *plan,
+                crate::reliability::status::CANCELLED,
+            )?;
+        }
+    }
+    Ok(())
+}
+/// The ceiling a closing transfer needs at today's fees, and what it can cost there.
+async fn closing_terms(
+    provider: &crate::chain::RootProvider,
+    chain_id: u64,
+    network: Network,
+    old: Fees,
+) -> Result<(u128, super::protection_budget::FeeBounds)> {
+    let step = |v: u128| v.saturating_add(v.div_ceil(10));
+    let ceiling = network
+        .price
+        .saturating_mul(2)
+        .max(step(old.cap()))
+        .max(step(old.tip()));
+    Ok((ceiling, fee_bounds(provider, chain_id, ceiling).await?))
+}
+/// What there is to say about closing this plan's transfer, read only: that it isn't needed any
+/// more and the most closing it can cost ([`CLOSE_NEEDS_YES`]), that it is being closed, that it is
+/// closed, or that it landed after all. `None` when there is nothing to close or to say.
+pub(crate) async fn closing_outlook(
+    ctx: &PipelineCtx,
+    id: B256,
+    identity: &Identity,
+) -> Result<Option<serde_json::Value>> {
+    let state = ctx.settings.state_dir();
+    let record = load(&state, id)?;
+    scope_matches(ctx, identity, &record.plan)?;
+    if record.attempt.is_none() || replaced_by(&state, id, &record.plan)?.is_some() {
+        return Ok(None);
+    }
+    let provider = ctx
+        .providers
+        .get(&record.plan.chain)
+        .map_err(|_| "Funding RPC is unavailable")?;
+    let signed = versions(&state, id, &record)?;
+    if mined(provider, &signed).await?.is_some() {
+        return Ok((!record.closing.is_empty()).then(|| public(&record, id, "transfer_confirmed")));
+    }
+    if let Some(value) = closing_state(ctx, provider, id, &record).await? {
+        return Ok(Some(value));
+    }
+    let fresh = crate::heap_future::on_heap(|| observe(ctx, identity, Reviewed::default())).await?;
+    if !fresh.amount_raw.is_zero()
+        || !place_is_ours(provider, record.plan.operator, &signed).await?
+    {
+        return Ok(None);
+    }
+    let old = highest(&signed).ok_or("Saved funding transaction is invalid")?;
+    let chain_id = identity.expected_chain_id;
+    let (_, bounds) = closing_terms(provider, chain_id, network(provider).await?, old).await?;
+    let mut value = public(&record, id, CLOSE_NEEDS_YES);
+    value["close_fee_max_raw"] = serde_json::json!(bounds.buffered.to_string());
+    Ok(Some(value))
+}
+/// Closes a transfer that isn't needed any more: an empty transfer of the agent wallet to itself at
+/// the transfer's own nonce, so only one of the two can go through. For any caller that holds a
+/// signed, unmined funding plan; within one request, never in the background.
+///
+/// `covered`: the approval of this transfer included closing it, within its gas ceiling and fee
+/// budget. `agreed`: the most the owner said yes to for closing it. Without either, or past them,
+/// nothing is signed and the answer is [`CLOSE_NEEDS_YES`] with the most it can cost.
+pub(crate) async fn close(
+    ctx: PipelineCtx,
+    id: B256,
+    identity: &Identity,
+    covered: bool,
+    agreed: Option<U256>,
+    is_current: impl Fn() -> bool,
+) -> Result<serde_json::Value> {
+    let guards: crate::writes::send_gate::SendGuards = (
+        ctx.send_lock.clone().lock_owned().await,
+        ctx.send_gate.lock().await.map_err(|e| e.to_string())?,
+    );
+    let state = ctx.settings.state_dir();
+    let mut record = load(&state, id)?;
+    let (cfg, operator, _) = current(&ctx, identity)?;
+    scope_matches(&ctx, identity, &record.plan)?;
+    if !is_current() {
+        return Err("Reviewed guardian funding identity changed".into());
+    }
+    let Some(transfer) = record.attempt.clone() else {
+        return Err("Nothing was sent for this plan, so there is nothing to close.".into());
+    };
+    if let Some(newer) = replaced_by(&state, id, &record.plan)? {
+        return Ok(replaced(&record, id, newer));
+    }
+    let chain_id = identity.expected_chain_id;
+    // Checks the network too, and reads the guardian's balance and today's price now.
+    let fresh =
+        crate::heap_future::on_heap(|| observe(&ctx, identity, Reviewed::default())).await?;
+    let provider = ctx
+        .providers
+        .get(&cfg.chain)
+        .map_err(|_| "Funding RPC is unavailable")?
+        .clone();
+    let signed = versions(&state, id, &record)?;
+    if let Some((landed, receipt)) = mined(&provider, &signed).await? {
+        settle(&ctx, &state, id, &record, &landed, receipt.status())?;
+        let mut value = public(&record, id, "transfer_confirmed");
+        value["transaction_hash"] = serde_json::json!(landed.1.tx_hash);
+        return Ok(value);
+    }
+    let closing = closings(id, &record);
+    if mined(&provider, &closing).await?.is_some() {
+        let value = closing_state(&ctx, &provider, id, &record)
+            .await?
+            .ok_or("Closing outcome is unavailable")?;
+        if value["status"] == PAYMENT_CLOSED {
+            settle_closed(&ctx, &state, id, &record)?;
+        }
+        return Ok(value);
+    }
+    if !record.taken_by.is_empty() {
+        // Another action of this wallet has its nonce; that one is seen through instead.
+        return Err(PLACE_TAKEN.into());
+    }
+    // Once a closing transfer is out it is seen through, whatever the balance does.
+    if closing.is_empty() && !fresh.amount_raw.is_zero() {
+        return Ok(public(&record, id, STILL_NEEDED));
+    }
+    let rows: Vec<String> = std::iter::once(id)
+        .chain(earlier(&state, &record)?.into_iter().map(|(p, _)| p))
+        .map(row_id)
+        .collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let holder = nonce_slot::held_at(
+        &*ctx
+            .indexer
+            .lock()
+            .map_err(|_| "Funding activity store unavailable")?,
+        operator,
+        &cfg.chain,
+        transfer.nonce,
+        &rows,
+    )?;
+    if let Some(holder) = holder {
+        return Err(holder.refusal());
+    }
+    let mut all = closing.clone();
+    all.extend(signed);
+    if !place_is_ours(&provider, operator, &all).await? {
+        return Err(PLACE_TAKEN.into());
+    }
+    let network = network(&provider).await?;
+    if pending_on_node(&provider, &closing).await?
+        && let Some(last) = record.closing.last()
+        && includable(last, network)?
+    {
+        return Ok(public(&record, id, PAYMENT_CLOSING));
+    }
+    // What was approved for closing it: the ceiling and the most the fee may come to.
+    let approved = record
+        .closing_ceiling
+        .zip(record.closing_budget)
+        .or(covered.then_some((record.plan.gas_price, record.plan.fee_budget_raw)));
+    // The saved closing bytes go out again while today's fees include them, within that fee.
+    let goes_on = match (record.closing.last(), approved) {
+        (Some(last), Some((_, budget))) if includable(last, network)? => {
+            let cap = fees_of(last)
+                .ok_or("Saved closing transaction is invalid")?
+                .cap();
+            fee_bounds(&provider, chain_id, cap).await?.present <= budget
+        }
+        _ => false,
+    };
+    if !goes_on {
+        let old = highest(&all).ok_or("Saved funding transaction is invalid")?;
+        let within = |ceiling: u128| replacement(old, priced(network, ceiling)?, ceiling);
+        // The network fee at the ceiling itself, so nothing the approval allows can cost more.
+        let fits = match approved {
+            Some((ceiling, budget)) => {
+                let most = fee_bounds(&provider, chain_id, ceiling).await?.present;
+                within(ceiling)
+                    .filter(|_| most <= budget)
+                    .map(|fees| (fees, ceiling, budget))
+            }
+            None => None,
+        };
+        let (fees, ceiling, budget) = match fits {
+            Some(fits) => fits,
+            None => {
+                let (ceiling, bounds) = closing_terms(&provider, chain_id, network, old).await?;
+                match within(ceiling).zip(agreed.filter(|a| bounds.present <= *a)) {
+                    Some((fees, agreed)) => (fees, ceiling, agreed),
+                    None => {
+                        let mut value = public(&record, id, CLOSE_NEEDS_YES);
+                        value["close_fee_max_raw"] = serde_json::json!(bounds.buffered.to_string());
+                        return Ok(value);
+                    }
+                }
+            }
+        };
+        let most = fee_bounds(&provider, chain_id, fees.cap()).await?.present;
+        if fresh.operator_balance_raw < most {
+            return Err("The agent's wallet can't pay the network fee for closing the earlier payment, so nothing was sent.".into());
+        }
+        if record.closing.len() >= MAX_REPLACEMENTS {
+            return Ok(public(&record, id, PAYMENT_CLOSING));
+        }
+        can_broadcast(&ctx)?;
+        let next = sign(
+            &ctx,
+            &cfg.chain,
+            chain_id,
+            operator,
+            operator,
+            U256::ZERO,
+            transfer.nonce,
+            fees,
+        )
+        .await?;
+        record.closing.push(next);
+        record.closing_ceiling = Some(ceiling);
+        record.closing_budget = Some(budget);
+    }
+    can_broadcast(&ctx)?;
+    validate_record(&record)?;
+    if !is_current() {
+        return Err("Funding scope changed before submission".into());
+    }
+    let attempt = record
+        .closing
+        .last()
+        .cloned()
+        .ok_or("Closing transfer unavailable")?;
+    // Saved before it is sent: from here on the transfer itself is never sent again.
+    save(&state, id, &record)?;
+    let machine = record.plan.identity.safe.clone();
+    const ACTION: &str = "close_operator_guardian_funding";
+    crate::writes::operator_native::audit_send_requested(
+        &ctx,
+        ACTION,
+        &machine,
+        id,
+        attempt.tx_hash,
+    );
+    let task = crate::writes::send_gate::spawn_guarded_send(guards, async move {
+        let sent =
+            crate::heap_future::on_heap(|| provider.send_raw_transaction(&attempt.signed_raw))
+                .await;
+        let status = match sent {
+            Ok(pending) if *pending.tx_hash() == attempt.tx_hash => "submitted",
+            Ok(_) => {
+                tracing::warn!(wallet = %machine, "{}", send_unverified_line(None));
+                "submission_unverified"
+            }
+            Err(e) => {
+                tracing::warn!(wallet = %machine, "{}", send_unverified_line(Some(&e.to_string())));
+                "submission_unverified"
+            }
+        };
+        crate::writes::operator_native::audit_send_outcome(
+            &ctx,
+            ACTION,
+            &machine,
+            id,
+            attempt.tx_hash,
+            status,
+        );
+        let mut value = public(&record, id, PAYMENT_CLOSING);
+        value["closing_transaction_hash"] = serde_json::json!(attempt.tx_hash);
+        value
+    });
+    task.await
+        .map(|(value, _guards)| value)
+        .map_err(|_| "The outcome of closing the earlier payment is unverified".into())
+}
+/// The mined version's row says how it ended; the other plans at its nonce can never land.
+fn settle(
+    ctx: &PipelineCtx,
+    state: &Path,
+    id: B256,
+    record: &Record,
+    landed: &Version,
+    success: bool,
+) -> Result<()> {
+    use crate::reliability::status;
+    let mut plans = earlier(state, record)?;
+    plans.insert(0, (id, record.clone()));
+    for (plan, saved) in &plans {
+        if *plan == landed.0 {
+            let end = if success {
+                status::EXECUTED
+            } else {
+                status::REVERTED
+            };
+            ledger(ctx, saved, &landed.1, *plan, end)?;
+        } else if let Some(attempt) = &saved.attempt {
+            ledger(ctx, saved, attempt, *plan, status::CANCELLED)?;
+        }
+    }
+    Ok(())
 }
 
 fn active_path(state: &Path, plan: &Plan) -> PathBuf {
@@ -800,8 +1700,7 @@ pub(crate) async fn pre_setup_caps(
     {
         return Err("Funding RPC chain mismatch".into());
     }
-    let price = provider
-        .get_gas_price()
+    let price = crate::setup::going_fee_per_gas(&provider)
         .await
         .map_err(|_| "Native gas price is unavailable")?;
     let max_price =
@@ -843,7 +1742,8 @@ pub(crate) fn sent_hash(ctx: &PipelineCtx, id: B256) -> Option<B256> {
 /// Whether this plan's transfer is still unmined and today's fees have priced it out, so
 /// [`execute`] would sign it again at its nonce. Read only.
 pub(crate) async fn priced_out(ctx: &PipelineCtx, id: B256) -> Result<bool> {
-    let record = load(&ctx.settings.state_dir(), id)?;
+    let state = ctx.settings.state_dir();
+    let record = load(&state, id)?;
     let Some(attempt) = &record.attempt else {
         return Ok(false);
     };
@@ -851,10 +1751,44 @@ pub(crate) async fn priced_out(ctx: &PipelineCtx, id: B256) -> Result<bool> {
         .providers
         .get(&record.plan.chain)
         .map_err(|_| "Funding RPC is unavailable")?;
-    if mined(provider, &record).await?.is_some() {
+    if mined(provider, &versions(&state, id, &record)?)
+        .await?
+        .is_some()
+    {
         return Ok(false);
     }
     Ok(!includable(attempt, network(provider).await?)?)
+}
+/// Whether this plan's transfer can only go on under a new approval: it is still unmined, its nonce
+/// is still only its own, and today's fees are past what the reviewed ceiling lets it offer. Read
+/// only; a read that fails is an error.
+pub(crate) async fn needs_new_approval(ctx: &PipelineCtx, id: B256) -> Result<bool> {
+    let state = ctx.settings.state_dir();
+    let record = load(&state, id)?;
+    if record.taken_by.is_empty() && !record.closing.is_empty() {
+        return Ok(false);
+    }
+    let Some(attempt) = &record.attempt else {
+        return Ok(false);
+    };
+    let provider = ctx
+        .providers
+        .get(&record.plan.chain)
+        .map_err(|_| "Funding RPC is unavailable")?;
+    let versions = versions(&state, id, &record)?;
+    if versions.len() > MAX_REPLACEMENTS || mined(provider, &versions).await?.is_some() {
+        return Ok(false);
+    }
+    if !record.taken_by.is_empty() {
+        return takers_gone(ctx, provider, id, &record).await;
+    }
+    let network = network(provider).await?;
+    let ceiling = record.plan.gas_price;
+    let within = || replacement(highest(&versions)?, priced(network, ceiling)?, ceiling);
+    if includable(attempt, network)? || within().is_some() {
+        return Ok(false);
+    }
+    place_is_ours(provider, record.plan.operator, &versions).await
 }
 
 /// Whether this funding is proven final: nothing was ever
@@ -863,16 +1797,22 @@ pub(crate) async fn priced_out(ctx: &PipelineCtx, id: B256) -> Result<bool> {
 /// block (its `finalized` block when `safe` gives no answer), and still the
 /// block at that height (same hash).
 pub(crate) async fn attempt_final(ctx: &PipelineCtx, id: B256) -> Result<bool> {
-    let record = load(&ctx.settings.state_dir(), id)?;
+    let state = ctx.settings.state_dir();
+    let mut record = load(&state, id)?;
     if record.attempt.is_none() {
         return Ok(true);
+    }
+    // The plan that took this transfer's place knows every version; whichever landed ends both.
+    let mut newest = id;
+    if let Some(newer) = replaced_by(&state, id, &record.plan)? {
+        (newest, record) = (newer, load(&state, newer)?);
     }
     let provider = ctx
         .providers
         .get(&record.plan.chain)
         .map_err(|_| "Funding RPC is unavailable")?;
     let mut landed = None;
-    for attempt in attempts(&record) {
+    for (_, attempt) in versions(&state, newest, &record)? {
         if let Some(receipt) = provider
             .get_transaction_receipt(attempt.tx_hash)
             .await
@@ -883,9 +1823,24 @@ pub(crate) async fn attempt_final(ctx: &PipelineCtx, id: B256) -> Result<bool> {
             break;
         }
     }
-    let Some(receipt) = landed else {
-        return Ok(false);
-    };
+    if landed.is_none() {
+        landed = mined(provider, &closings(newest, &record))
+            .await?
+            .map(|(_, receipt)| receipt);
+    }
+    match landed {
+        Some(receipt) => settled(provider, &receipt).await,
+        None => Ok(closing_state(ctx, provider, newest, &record)
+            .await?
+            .is_some_and(|v| ended(&v))),
+    }
+}
+/// Whether the chain itself calls this receipt's block settled, and it is still the block at that
+/// height.
+async fn settled(
+    provider: &crate::chain::RootProvider,
+    receipt: &alloy::rpc::types::TransactionReceipt,
+) -> Result<bool> {
     let mut settled = None;
     for tag in [
         alloy::eips::BlockNumberOrTag::Safe,
@@ -936,6 +1891,7 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
         gas_price: ceiling,
         fee_budget,
         bid,
+        replaces,
     } = reviewed;
     let (cfg, operator, guardian) = current(ctx, identity)?;
     let provider = ctx
@@ -975,14 +1931,13 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
                 .into(),
         );
     }
-    let price = provider
-        .get_gas_price()
+    let (gas_price_read, price) = crate::setup::gas_prices(&provider)
         .await
         .map_err(|_| "Native gas price is unavailable")?;
     // Bounds the existing u128 reserve producer as well as the signed fee cap.
     let max_price =
         u128::MAX / (crate::setup::ACTION_GAS_UNITS * crate::setup::OPERATOR_ACTION_RESERVE * 2);
-    if price == 0 || price > max_price {
+    if gas_price_read == 0 || price > max_price {
         return Err("Native gas price is invalid".into());
     }
     let guardian_balance = provider
@@ -1048,10 +2003,11 @@ async fn observe(ctx: &PipelineCtx, identity: &Identity, reviewed: Reviewed) -> 
         operator_shortfall_raw: required.saturating_sub(operator_balance),
         gas_price,
         gas_bid: Some(judged.min(gas_price)),
-        price_now: price,
+        price_now: gas_price_read,
         issued_at: now,
         expires_at: now + QUOTE_SECONDS,
         amount_cap_raw: (!amount.is_zero()).then_some(cap),
+        replaces: replaces.filter(|_| !amount.is_zero()),
     })
 }
 /// What an earlier review fixed, for a plan priced again under its
@@ -1064,6 +2020,8 @@ pub(crate) struct Reviewed {
     /// The price the reviewed plan judged its top-up at. Under it, gas
     /// easing below that price does not make the guardian read as funded.
     pub bid: Option<u128>,
+    /// The open transfer the plan takes the place of ([`Plan::replaces`]).
+    pub replaces: Option<B256>,
 }
 impl Reviewed {
     /// A reviewed ceiling with no fee budget to keep.
@@ -1073,6 +2031,7 @@ impl Reviewed {
             gas_price,
             fee_budget: None,
             bid: None,
+            replaces: None,
         }
     }
     /// A reviewed ceiling and fee budget.
@@ -1081,11 +2040,19 @@ impl Reviewed {
             gas_price: Some(gas_price),
             fee_budget: Some(fee_budget),
             bid: None,
+            replaces: None,
         }
     }
     /// The same, judged at the reviewed plan's own observed price.
     pub(crate) fn judged_at(self, bid: Option<u128>) -> Self {
         Self { bid, ..self }
+    }
+    /// A plan that takes the place of the open transfer `id`.
+    pub(crate) fn in_place_of(id: B256) -> Self {
+        Self {
+            replaces: Some(id),
+            ..Self::default()
+        }
     }
 }
 pub(crate) async fn inspect(ctx: &PipelineCtx, identity: &Identity) -> Result<Plan> {
@@ -1118,6 +2085,7 @@ fn public(record: &Record, id: B256, status: &str) -> serde_json::Value {
         "operator_balance_raw":p.operator_balance_raw.to_string(),"operator_reserve_raw":p.operator_reserve_raw.to_string(),"operator_required_raw":p.operator_required_raw.to_string(),
         "operator_shortfall_raw":p.operator_shortfall_raw.to_string(),"expires_at":p.expires_at,
         "gas_price_note":crate::writes::operator_native::gas_price_note(p.expires_at),
+        "fees_unusually_high":(!p.amount_raw.is_zero()).then(|| crate::setup::high_fees_protection_note(&p.chain, p.gas_price / 2)).flatten(),
         "transaction_hash":record.attempt.as_ref().map(|a|a.tx_hash),"completion_confirmed":false,
         "next":"Review the exact source, guardian, native amount and fee budget. Explicit enable may fund this plan; a fresh watchdog cycle remains required."})
 }
@@ -1135,6 +2103,10 @@ fn preserve_plan(state: &Path, id: B256, plan: Plan) -> Result<Record> {
         plan,
         attempt: None,
         replaced: vec![],
+        closing: vec![],
+        closing_ceiling: None,
+        closing_budget: None,
+        taken_by: vec![],
     };
     let bytes = serde_json::to_vec(&record).map_err(|_| "Could not encode funding plan")?;
     let mut staged =
@@ -1201,7 +2173,8 @@ pub async fn execute(
 }
 /// [`execute`] for an enable request of the approved plan, from the page or the agent: past the
 /// limit of three sends, the same bytes still go out while the network provably has none of the
-/// saved attempts.
+/// saved attempts. Only this one signs a plan that takes an open transfer's place, because only an
+/// enable shows and records that approval.
 pub(crate) async fn execute_again(
     ctx: PipelineCtx,
     id: B256,
@@ -1247,7 +2220,12 @@ async fn execute_within(
             let bytes = crate::watchdog_config::read(&active)?;
             let previous: B256 = serde_json::from_slice(&bytes)
                 .map_err(|_| "Active guardian funding record is invalid")?;
-            if previous != id {
+            if let Some(newer) = replaced_by(&state, id, &record.plan)? {
+                // A newer approval took this transfer's place: nothing goes out for this one.
+                settle_replaced(&ctx, newer).await?;
+                return Ok(replaced(&record, id, newer));
+            }
+            if previous != id && record.plan.replaces != Some(previous) {
                 let prior = load(&state, previous)?;
                 if active_path(&state, &prior.plan) != active {
                     return Err("Active guardian funding scope mismatch".into());
@@ -1255,10 +2233,13 @@ async fn execute_within(
                 if prior.attempt.is_none() {
                     return Err("Active guardian funding has no transaction identity".into());
                 }
-                if mined(&provider, &prior)
+                if mined(&provider, &versions(&state, previous, &prior)?)
                     .await
                     .map_err(|_| "Previous guardian funding receipt unavailable")?
                     .is_none()
+                    && closing_state(&ctx, &provider, previous, &prior)
+                        .await?
+                        .is_none_or(|v| !ended(&v))
                 {
                     return Err(format!(
                         "Another guardian funding plan is unresolved: {previous}. Reconcile that exact transaction before funding again."
@@ -1269,27 +2250,34 @@ async fn execute_within(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(_) => return Err("Active guardian funding record is unavailable".into()),
     }
-    if let Some(attempt) = record.attempt.clone() {
-        if let Some((landed, receipt)) = mined(&provider, &record).await? {
-            ledger(
-                &ctx,
-                &record,
-                &landed,
-                id,
-                if receipt.status() {
-                    crate::reliability::status::EXECUTED
-                } else {
-                    crate::reliability::status::REVERTED
-                },
-            )?;
-            if !receipt.status() {
-                return Err(REVERTED.into());
-            }
-            let mut value = public(&record, id, "transfer_confirmed");
-            value["transaction_hash"] = serde_json::json!(landed.tx_hash);
-            value["execution"] = serde_json::json!({"transaction_hash":receipt.transaction_hash,"block_number":receipt.block_number,"block_hash":receipt.block_hash});
-            return Ok(value);
+    // Every version signed so far, also of the plans this one takes over from.
+    let signed = versions(&state, id, &record)?;
+    let rows: Vec<String> = std::iter::once(id)
+        .chain(earlier(&state, &record)?.into_iter().map(|(p, _)| p))
+        .map(row_id)
+        .collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    if let Some((landed, receipt)) = mined(&provider, &signed).await? {
+        settle(&ctx, &state, id, &record, &landed, receipt.status())?;
+        if !receipt.status() {
+            return Err(REVERTED.into());
         }
+        let mut value = public(&record, id, "transfer_confirmed");
+        value["transaction_hash"] = serde_json::json!(landed.1.tx_hash);
+        value["execution"] = serde_json::json!({"transaction_hash":receipt.transaction_hash,"block_number":receipt.block_number,"block_hash":receipt.block_hash});
+        if landed.0 != id {
+            value["earlier_payment_landed"] = true.into();
+        }
+        return Ok(value);
+    }
+    if let Some(value) = closing_state(&ctx, &provider, id, &record).await? {
+        // Being closed: the transfer is never sent again.
+        if ended(&value) {
+            settle_closed(&ctx, &state, id, &record)?;
+        }
+        return Ok(value);
+    }
+    if let Some(attempt) = record.attempt.clone() {
         // Another Orbit send that saved this same nonce is never overtaken: neither our old
         // bytes nor a replacement go out over it.
         if let Some(holder) = nonce_slot::held_at(
@@ -1300,7 +2288,7 @@ async fn execute_within(
             operator,
             &cfg.chain,
             attempt.nonce,
-            &row_id(id),
+            &rows,
         )? {
             let mut value = public(&record, id, WAITING_ON_ANOTHER_SEND);
             value["held_by"] = serde_json::json!({"id": holder.id, "kind": holder.kind});
@@ -1313,7 +2301,7 @@ async fn execute_within(
         let spent = attempt.broadcasts >= MAX_BROADCASTS
             && !(again
                 && matches!(
-                    network_state(&provider, &record).await,
+                    network_state(&provider, operator, &signed).await,
                     Ok(TransferState::NotOnNetwork)
                 ));
         if spent && !priced_out {
@@ -1331,13 +2319,11 @@ async fn execute_within(
         })
         .await?
         .within(Some(record.plan.fee_budget_raw));
+        // The reserve without the tip: a jump in tips doesn't hold back a transfer that is
+        // already approved and signed.
+        let reserve = crate::setup::gas_floor_wei(crate::setup::GasRole::Operator, fresh.price_now);
         if current_fee > record.plan.fee_budget_raw
-            || fresh.operator_balance_raw
-                < sum(&[
-                    record.plan.amount_raw,
-                    current_fee,
-                    fresh.operator_reserve_raw,
-                ])?
+            || fresh.operator_balance_raw < sum(&[record.plan.amount_raw, current_fee, reserve])?
         {
             return Err("Funding retry no longer fits the reviewed fee budget and operator reserve; the saved transaction remains unresolved".into());
         }
@@ -1356,15 +2342,14 @@ async fn execute_within(
                 // Its receipt shows up once the node has it; nothing is sent meanwhile.
                 return Ok(public(&record, id, "submission_unverified"));
             }
-            // A replacement only replaces our own transfer: one of the saved attempts must be
-            // the one the node holds pending at this nonce. When none is (the network dropped
-            // it), the last signed bytes are sent again below, never a new signature.
-            let ours_pending = pending_on_node(&provider, &record).await?;
-            let again = (ours_pending && record.replaced.len() < MAX_REPLACEMENTS)
+            // A replacement only replaces our own transfer: the node holds one of the versions at
+            // this nonce, or nothing at all (the network never took it, or dropped it). When
+            // something else waits there, nothing is signed.
+            let ours = place_is_ours(&provider, operator, &signed).await?;
+            let again = (ours && signed.len() <= MAX_REPLACEMENTS)
                 .then(|| {
-                    let old = fees_of(&attempt)?;
                     replacement(
-                        old,
+                        highest(&signed)?,
                         priced(network, record.plan.gas_price)?,
                         record.plan.gas_price,
                     )
@@ -1397,6 +2382,9 @@ async fn execute_within(
             }
         }
     } else {
+        if record.plan.replaces.is_some() && !again {
+            return Err(APPROVE_REPLACEMENT.into());
+        }
         record
             .plan
             .gas_bid
@@ -1430,6 +2418,10 @@ async fn execute_within(
         })
         .await?;
         if fresh.amount_raw.is_zero() {
+            if record.plan.replaces.is_some() {
+                // Nothing to pay, so the open transfer isn't replaced either.
+                return Err(NOT_NEEDED.into());
+            }
             return Ok(public(&record, id, "already_funded"));
         }
         if record.plan.needs_more_than(&fresh) {
@@ -1456,22 +2448,54 @@ async fn execute_within(
         let fees = priced(network(&provider).await?, record.plan.gas_price)
             .ok_or(REQUIREMENTS_INCREASED)?;
         can_broadcast(&ctx)?;
-        let nonce = provider
-            .get_transaction_count(operator)
-            .pending()
-            .await
-            .map_err(|_| "Operator nonce unavailable")?;
+        // A transfer that is being closed, or gave way to an action that may still land, keeps its
+        // nonce. Once that action is gone from the network, its row doesn't hold the nonce either.
+        let mut rows: Vec<String> = rows.iter().map(|r| r.to_string()).collect();
+        for (prior_id, prior) in earlier(&state, &record)? {
+            if prior.no_longer_sent() && !takers_gone(&ctx, &provider, prior_id, &prior).await? {
+                return Err(PLACE_TAKEN.into());
+            }
+            rows.extend(prior.taken_by.into_iter().map(|t| t.row));
+        }
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let (nonce, fees) = if let Some((_, open)) = signed.first() {
+            // In place of the open transfer: at its nonce, never another, so only one of them can
+            // go through. A nonce that is used or taken signs nothing.
+            if signed.len() > MAX_REPLACEMENTS
+                || !place_is_ours(&provider, operator, &signed).await?
+            {
+                return Err(PLACE_TAKEN.into());
+            }
+            let fees = highest(&signed)
+                .and_then(|old| replacement(old, fees, record.plan.gas_price))
+                .ok_or(REQUIREMENTS_INCREASED)?;
+            (open.nonce, fees)
+        } else {
+            let next = provider
+                .get_transaction_count(operator)
+                .pending()
+                .await
+                .map_err(|_| "Operator nonce unavailable")?;
+            (next, fees)
+        };
+        let held = crate::writes::earlier_top_up::Held {
+            guardian,
+            balance: record.plan.guardian_balance_raw,
+        };
+        compete_with_top_ups(&ctx, &provider, &cfg, identity, operator, held, id, nonce).await?;
         // Never at a nonce another unresolved Orbit send still holds.
-        if let Some(holder) = nonce_slot::held_by_another(
-            &*ctx
+        let holder = {
+            let store = ctx
                 .indexer
                 .lock()
-                .map_err(|_| "Funding activity store unavailable")?,
-            operator,
-            &cfg.chain,
-            nonce,
-            &row_id(id),
-        )? {
+                .map_err(|_| "Funding activity store unavailable")?;
+            if signed.is_empty() {
+                nonce_slot::held_by_another(&store, operator, &cfg.chain, nonce, &row_id(id))?
+            } else {
+                nonce_slot::held_at(&store, operator, &cfg.chain, nonce, &rows)?
+            }
+        };
+        if let Some(holder) = holder {
             return Err(holder.refusal());
         }
         let attempt = sign(
@@ -1701,10 +2725,20 @@ mod tests {
         pub(super) base_fee: Option<u128>,
         /// `eth_maxPriorityFeePerGas`.
         pub(super) tip: u128,
+        /// The tip recent blocks paid (`eth_feeHistory`), which the amounts count.
+        paid_tip: Option<u128>,
         /// A receipt per transaction; [`RpcState::receipt`] answers any other hash.
         pub(super) receipts: std::collections::HashMap<B256, Value>,
         /// The agent wallet's mined nonce, when it moved past the pending one.
         pub(super) latest_nonce: Option<u64>,
+        /// The agent wallet's nonce with the pending pool, when another transaction waits.
+        pub(super) pending_nonce: Option<u64>,
+        /// Every read of this method fails.
+        pub(super) failing: Option<&'static str>,
+        /// The agent wallet's nonce at the finalized head.
+        pub(super) finalized_nonce: Option<u64>,
+        /// The chain's settled block, when it names one.
+        pub(super) settled: Option<u64>,
         /// Transactions the node holds pending (`eth_getTransactionByHash`). Every send is
         /// added; clearing it is a transaction the network dropped.
         pub(super) pool: std::collections::HashSet<B256>,
@@ -1714,6 +2748,11 @@ mod tests {
         axum::Json(request): axum::Json<Value>,
     ) -> axum::Json<Value> {
         let mut s = state.lock().unwrap();
+        if s.failing == request["method"].as_str() {
+            return axum::Json(
+                json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"unavailable"}}),
+            );
+        }
         let value = match request["method"].as_str().unwrap() {
             "eth_chainId" => json!(format!("0x{:x}", s.chain)),
             "eth_getCode" => json!(if s.guardian_contract { "0x6000" } else { "0x" }),
@@ -1763,9 +2802,15 @@ mod tests {
                 ))
             }
             "eth_feeHistory" => match s.base_fee {
-                Some(base) => json!({"oldestBlock":"0x10",
-                    "baseFeePerGas":[format!("0x{base:x}"),format!("0x{base:x}")],
-                    "gasUsedRatio":[0.5]}),
+                Some(base) => {
+                    let mut history = json!({"oldestBlock":"0x10",
+                        "baseFeePerGas":[format!("0x{base:x}"),format!("0x{base:x}")],
+                        "gasUsedRatio":[0.5]});
+                    if let Some(tip) = s.paid_tip {
+                        history["reward"] = json!([[format!("0x{tip:x}")]]);
+                    }
+                    history
+                }
                 None => {
                     return axum::Json(
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"method not found"}}),
@@ -1774,7 +2819,13 @@ mod tests {
             },
             "eth_maxPriorityFeePerGas" => json!(format!("0x{:x}", s.tip)),
             "eth_getTransactionCount" => match (request["params"][1].as_str(), s.latest_nonce) {
-                (Some("latest"), Some(nonce)) => json!(format!("0x{nonce:x}")),
+                (Some(at), Some(nonce)) if at == "latest" || at.starts_with("0x") => {
+                    json!(format!("0x{nonce:x}"))
+                }
+                (Some("finalized"), _) => {
+                    json!(format!("0x{:x}", s.finalized_nonce.unwrap_or(7)))
+                }
+                (Some("pending"), _) => json!(format!("0x{:x}", s.pending_nonce.unwrap_or(7))),
                 _ => json!("0x7"),
             },
             "eth_getTransactionReceipt" => {
@@ -1793,6 +2844,20 @@ mod tests {
                     Value::Null
                 }
             }
+            "eth_getBlockByNumber" => {
+                let asked = request["params"][0].as_str().unwrap();
+                let number = match asked {
+                    "safe" | "finalized" => s.settled,
+                    n => u64::from_str_radix(n.trim_start_matches("0x"), 16).ok(),
+                };
+                number.map_or(Value::Null, |number| {
+                    let mut block =
+                        alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::default();
+                    block.header.inner.number = number;
+                    block.header.hash = B256::repeat_byte(5);
+                    serde_json::to_value(block).unwrap()
+                })
+            }
             "eth_sendRawTransaction" => {
                 let raw: Bytes = request["params"][0].as_str().unwrap().parse().unwrap();
                 s.pool.insert(alloy::primitives::keccak256(&raw));
@@ -1803,6 +2868,7 @@ mod tests {
                     json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"response unavailable"}}),
                 );
             }
+            "eth_blockNumber" => json!("0x10"),
             method => panic!("unexpected RPC {method}"),
         };
         axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":value}))

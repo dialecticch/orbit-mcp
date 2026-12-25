@@ -100,6 +100,9 @@ fn the_consent_holds_only_within_every_disclosed_limit() {
         reason: String::new(),
         amount_cap: Some(U256::from(amount * 2)),
         steps_expire_at: None,
+        replaces: None,
+        guardian_balance: None,
+        closable: false,
     };
     let original = review(100, 10, 2, 1);
     assert!(within_consent(&original, &review(200, 10, 2, 2)));
@@ -156,7 +159,12 @@ async fn a_guardian_below_its_reserve_but_able_to_pause_is_not_asked_for_gas_aga
     let f = fixture().await;
     let one = crate::setup::one_pause_wei(1_000_000_000);
     f.rpc.lock().unwrap().guardian_balance = Some(one * U256::from(2u64));
-    let revision = f.seed(&f.record(Source::AlreadyFunded, vec![], "funded"));
+    let mut started = f.record(Source::AlreadyFunded, vec![], "funded");
+    started.start = Some(Start {
+        made: true,
+        ..Start::default()
+    });
+    let revision = f.seed(&started);
     let answer = f.recover(revision).await.unwrap();
     let reason = answer["reason"].as_str().unwrap();
     assert!(!reason.contains("needs a little more gas"), "{reason}");
@@ -878,7 +886,9 @@ fn the_most_an_approval_can_send_is_what_the_check_accepts() {
                         original,
                         approved: false,
                         approved_by: None,
+                        text: None,
                     }),
+                    start: None,
                 };
                 let anchor = original.as_ref().unwrap_or(&record.review);
                 let accepted = (1..=9u64)
@@ -957,6 +967,9 @@ fn latest_review_stub() -> Review {
         reason: String::new(),
         amount_cap: None,
         steps_expire_at: None,
+        replaces: None,
+        guardian_balance: None,
+        closable: false,
     }
 }
 
@@ -989,8 +1002,8 @@ async fn an_unreadable_gas_price_keeps_the_approved_cap() {
 /// the smaller amount, and never a second press.
 #[tokio::test]
 async fn a_need_that_falls_just_before_the_send_goes_through_in_the_same_press() {
-    // How many guardian-balance reads a plain enable makes before it signs; the last is the
-    // send's own check.
+    // Which guardian-balance read of a plain enable is the send's own check of the need: the last
+    // but one. The last one, after the number, only stops money that came since.
     let probe = fixture().await;
     probe.rpc.lock().unwrap().root = B256::ZERO;
     let approved = fresh_plan(&probe).await;
@@ -1006,7 +1019,7 @@ async fn a_need_that_falls_just_before_the_send_goes_through_in_the_same_press()
     probe.recover(approved).await.unwrap();
     let (reads, plain_sends) = {
         let rpc = probe.rpc.lock().unwrap();
-        (rpc.guardian_reads, rpc.sends.len())
+        (rpc.guardian_reads - 1, rpc.sends.len())
     };
     assert_eq!(plain_sends, 1);
 

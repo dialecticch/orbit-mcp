@@ -1,12 +1,13 @@
 import {describe,expect,it} from 'vitest';
 import fs from 'node:fs';
-// When the review's own prepare gets module_creation_unverified, the page says Orbit couldn't check the setup, with Try again only when Orbit says retrying helps.
+// When the review's own prepare gets module_creation_unverified, the page says Orbit couldn't check the setup, with Check again from the start, and tries again by itself only when Orbit says retrying helps.
 describe('the review names an unchecked setup',()=>{
  const s=fs.readFileSync(new URL('./SetupReview.tsx',import.meta.url),'utf8');
  it('keeps the refusal’s retry and says it plainly',()=>{
-  expect(s).toContain("if(refusalData(error)?.code==='module_creation_unverified'){if(valid())setUnchecked({retry:refusalData(error)?.retry===true});return;}");
-  expect(s).toContain('Orbit couldn’t check your setup safely just now, so nothing was prepared and nothing was sent.');
-  expect(s).toMatch(/unchecked\.retry\?\{label:'Try again'/);
+  expect(s).toContain('const cut=uncheckedFrom(error);if(cut){if(valid())setUnchecked(cut);return;}');
+  expect(s).toContain('return {retry:data.retry===true,');
+  expect(s).toContain('export const UNCHECKED_AGAIN="Orbit couldn’t check your setup just now and is trying again. Nothing is lost."');
+  expect(s).toContain('export const UNCHECKED_OVER="Orbit couldn’t check your setup just now. Nothing is lost."');
  });
 });
 

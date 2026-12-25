@@ -167,10 +167,10 @@ describe.each(Object.keys(surfaces))('%s',name=>{
  it('after a failed resend the payment can still arrive: protection turns on without another press',async()=>{
   vi.useFakeTimers();try{
    let now=open('not_on_network');const enable=vi.fn(async(..._a:unknown[])=>({}));enable.mockImplementationOnce(async()=>{throw new Error('no');});
-   await mount({plan:vi.fn(async()=>now),enable});await press('Check again');expect(text()).toContain('That step did not complete.');
+   await mount({plan:vi.fn(async()=>now),enable});await press('Check again');expect(text()).toContain('Orbit couldn’t confirm that step');
    now=arrived;started();await again();await wait(60_000);
    expect(enable.mock.calls.map(c=>(c[1] as GuardianFundingPlan).revision)).toEqual(['r1','r2']);
-   expect(text()).not.toContain('That step did not complete.');
+   expect(text()).not.toContain('Orbit couldn’t confirm that step');
   }finally{vi.useRealTimers();}
  });
  it('a plan shown as not available starts nothing, even when a new read would allow it',async()=>{

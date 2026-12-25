@@ -23,7 +23,7 @@ describe('add-network status reads name the source',()=>{
  const src=(f:string)=>fs.readFileSync(new URL(f,import.meta.url),'utf8');
  it('every add-network status read is wired to the source',()=>{
   expect(src('../App.tsx')).toContain("statusArgs(setupChain??'',undefined,adding&&route.journey?.kind==='add-chain'?route.journey.source.safe:undefined)");
-  expect(src('./Wizard.tsx')).toContain('useSetupStatus(chain, token, !!rail, statusRevision, integration?.scope, integration?.sourceSafe)');
+  expect(src('./Wizard.tsx')).toContain('useSetupStatus(chain, token, !!rail, statusRevision, integration?.scope, integration?.sourceSafe,');
   expect(src('./Wizard.tsx')).toContain('readSetupStatus(chain, token, controller.signal,integration?.scope,integration?.sourceSafe)');
   expect(src('./ProductionSetupAdapter.tsx')).toContain('sourceSafe:source?.safe');
   expect(src('./ProductionSetupAdapter.tsx')).toContain('<AccessCodeGate chain={network.chain} token={token} source={source?.safe}>');

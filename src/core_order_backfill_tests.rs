@@ -259,3 +259,90 @@ async fn past_its_time_budget_it_stops_and_leaves_the_rest_for_the_next_start() 
     assert_eq!(out.left, 1);
     assert!(!load_marker(dir.path(), safe()).done);
 }
+
+/// A HYPE purchase and sale as 0.1.18 recorded them: a block that doesn't say which order. The
+/// order comes from the transaction's own log, also when an earlier repair said it was done.
+#[tokio::test]
+async fn a_spot_row_with_a_block_but_no_order_gets_its_order() {
+    let (dir, store) = setup();
+    let old =
+        json!({"status": "success", "core_order": {"execution": "enqueued", "status_line": "x"}});
+    let spot = |is_buy| CoreLimitOrder {
+        asset: 10_107,
+        isBuy: is_buy,
+        limitPx: 2_500_000_000,
+        sz: 50_000_000,
+        reduceOnly: false,
+        tif: 3,
+        cloid: crate::tools::perp_order::cloid_for(10_107, 0),
+    };
+    old_row(&store, "buy", 10, old.clone());
+    old_row(&store, "sell", 11, old.clone());
+    old_row(&store, "unread", 12, old.clone());
+    let earlier = dir.path().join("hyperliquid");
+    std::fs::create_dir_all(&earlier).unwrap();
+    std::fs::write(
+        earlier.join(format!("core-order-backfill-v2-{:x}.json", safe())),
+        json!({"done": true}).to_string(),
+    )
+    .unwrap();
+    let out = run(dir.path(), &store, MACHINE, safe(), 0, BUDGET, |h| {
+        let found = [(10u64, true), (11, false)]
+            .into_iter()
+            .find(|(n, _)| hash(*n) == h)
+            .map(|(n, is_buy)| mined(n, vec![log_for(safe(), action(&spot(is_buy)))]));
+        async move { found }
+    })
+    .await;
+    assert_eq!((out.filled, out.unreadable), (2, 1), "{out:?}");
+    for (key, is_buy) in [("buy", true), ("sell", false)] {
+        let order = &stored(&store, key)["core_order"]["order"];
+        assert_eq!(order["asset"], 10_107);
+        assert_eq!(order["is_buy"], is_buy);
+        assert_eq!(order["cloid"], "0x00000000000000434c4f4944000277b0");
+    }
+    assert_eq!(
+        stored(&store, "unread"),
+        old,
+        "a receipt not read changes nothing"
+    );
+}
+
+/// Nearly every row: its order is recorded. The new pass leaves it exactly as it was and doesn't
+/// even read its transaction, also when an earlier repair said it was done.
+#[tokio::test]
+async fn a_row_that_records_its_order_is_untouched_by_the_new_pass() {
+    let (dir, store) = setup();
+    let perp = action(&order(2, 0x21));
+    let mut spot = order(3, crate::tools::perp_order::cloid_for(10_107, 0));
+    spot.asset = 10_107;
+    for (key, n, sent) in [("perp", 10, perp), ("spot", 11, action(&spot))] {
+        let block = block_from_logs(&[log_for(safe(), sent)], safe()).unwrap();
+        assert!(block["order"].is_object());
+        let mut result = plain();
+        result["core_order"] = block;
+        old_row(&store, key, n, result);
+    }
+    let text = |key: &str| {
+        let row = store.lock().unwrap().get_execution(key).unwrap().unwrap();
+        row.result_json
+    };
+    let before = (text("perp"), text("spot"));
+    let earlier = dir.path().join("hyperliquid");
+    std::fs::create_dir_all(&earlier).unwrap();
+    std::fs::write(
+        earlier.join(format!("core-order-backfill-v2-{:x}.json", safe())),
+        json!({"done": true}).to_string(),
+    )
+    .unwrap();
+    let fetched = AtomicUsize::new(0);
+    let out = run(dir.path(), &store, MACHINE, safe(), 0, BUDGET, |_| {
+        fetched.fetch_add(1, Ordering::SeqCst);
+        async { None }
+    })
+    .await;
+    assert_eq!(fetched.load(Ordering::SeqCst), 0, "no receipt is read");
+    assert_eq!(out, Outcome::default());
+    assert_eq!((text("perp"), text("spot")), before, "byte for byte");
+    assert!(load_marker(dir.path(), safe()).done);
+}

@@ -30,13 +30,13 @@ fn selector(sig: &str) -> String {
     hex::encode(&keccak256(sig.as_bytes())[..4])
 }
 
-/// A chain that answers as Ethereum with the module root in `live`.
-pub(in crate::tools::finalize_setup) async fn chain(live: Arc<Mutex<B256>>) -> String {
-    chain_refusing(live, Default::default()).await
-}
-
-/// [`chain`], where a request whose method or call selector is `refused` gets an RPC error.
-async fn chain_refusing(live: Arc<Mutex<B256>>, refused: Arc<Mutex<String>>) -> String {
+/// A chain that answers as Ethereum with the module root in `live`. A request whose method or call selector is `refused` gets an RPC error, and
+/// the Safe has executed the approval in `ran`, if any.
+async fn chain_refusing(
+    live: Arc<Mutex<B256>>,
+    refused: Arc<Mutex<String>>,
+    ran: Arc<Mutex<Option<B256>>>,
+) -> String {
     use axum::{Json, Router, routing::post};
     let root = selector("allowedInstrRoot()");
     let app = Router::new().route(
@@ -45,6 +45,7 @@ async fn chain_refusing(live: Arc<Mutex<B256>>, refused: Arc<Mutex<String>>) -> 
             let live = live.clone();
             let root = root.clone();
             let refused = refused.lock().unwrap().clone();
+            let ran = *ran.lock().unwrap();
             async move {
                 let call = request["params"][0]["input"]
                     .as_str()
@@ -59,16 +60,40 @@ async fn chain_refusing(live: Arc<Mutex<B256>>, refused: Arc<Mutex<String>>) -> 
                         "error":{"code":-32000,"message":"connection dropped"}}));
                 }
                 let word = |v: U256| serde_json::json!(format!("0x{v:064x}"));
+                let block_hash = B256::repeat_byte(0x64);
+                let logs = |digest: B256| {
+                    serde_json::json!([{"address": SAFE,
+                        "topics": [keccak256("ExecutionSuccess(bytes32,uint256)"), digest],
+                        "data": format!("0x{}", "00".repeat(32)), "blockNumber": "0x64",
+                        "blockHash": block_hash, "transactionHash": B256::repeat_byte(0x77),
+                        "transactionIndex": "0x0", "logIndex": "0x0", "removed": false}])
+                };
+                let block = || {
+                    let mut block =
+                        alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::default();
+                    block.header.inner.number = 100;
+                    block.header.inner.timestamp = chrono::Utc::now().timestamp() as u64;
+                    if ran.is_some() {
+                        block.header.hash = block_hash;
+                    }
+                    serde_json::to_value(block).unwrap()
+                };
+                // The proof that an approval never ran: its history and the block, in one request.
+                if let Some(both) = request.as_array() {
+                    let answers = both.iter().map(|q| {
+                        let result = if q["method"] == "eth_getLogs" {
+                            ran.map_or(serde_json::json!([]), logs)
+                        } else {
+                            block()
+                        };
+                        serde_json::json!({"jsonrpc":"2.0","id":q["id"],"result":result})
+                    });
+                    return Json(answers.collect());
+                }
                 let result = match request["method"].as_str().unwrap_or_default() {
                     "eth_chainId" => serde_json::json!("0x1"),
                     "eth_blockNumber" => serde_json::json!("0x64"),
-                    "eth_getBlockByNumber" => {
-                        let mut block =
-                            alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::default();
-                        block.header.inner.number = 100;
-                        block.header.inner.timestamp = chrono::Utc::now().timestamp() as u64;
-                        serde_json::to_value(block).unwrap()
-                    }
+                    "eth_getBlockByNumber" => block(),
                     "eth_call" => {
                         let tx = &request["params"][0];
                         let input = tx["input"]
@@ -80,13 +105,20 @@ async fn chain_refusing(live: Arc<Mutex<B256>>, refused: Arc<Mutex<String>>) -> 
                         if input.starts_with(&root) {
                             serde_json::json!(format!("{:?}", *live.lock().unwrap()))
                         } else if input.starts_with(&selector("nonce()")) {
-                            word(U256::ZERO)
+                            word(U256::from(u8::from(ran.is_some())))
                         } else {
                             // isModuleEnabled / isOperator and anything else: true.
                             word(U256::from(1))
                         }
                     }
-                    "eth_getLogs" => serde_json::json!([]),
+                    "eth_getLogs" => ran.map_or(serde_json::json!([]), logs),
+                    "eth_getTransactionReceipt" if ran.is_some() => serde_json::json!({
+                        "transactionHash": B256::repeat_byte(0x77), "transactionIndex": "0x0",
+                        "blockHash": block_hash, "blockNumber": "0x64", "from": OP, "to": SAFE,
+                        "cumulativeGasUsed": "0x1", "gasUsed": "0x1", "effectiveGasPrice": "0x1",
+                        "contractAddress": null, "logs": logs(ran.unwrap_or_default()),
+                        "logsBloom": format!("0x{}", "00".repeat(256)), "type": "0x2",
+                        "status": "0x1"}),
                     "eth_getCode" => serde_json::json!("0x01"),
                     _ => serde_json::Value::Null,
                 };
@@ -107,6 +139,9 @@ pub(in crate::tools::finalize_setup) struct World {
     pub(in crate::tools::finalize_setup) next: crate::instructions::InstructionLibrary,
     pub(in crate::tools::finalize_setup) next_path: std::path::PathBuf,
     pub(in crate::tools::finalize_setup) live: Arc<Mutex<B256>>,
+    /// The approval the Safe has executed.
+    #[allow(dead_code)]
+    ran: Arc<Mutex<Option<B256>>>,
 }
 
 /// A configured `demo` Safe on Ethereum. `rooted`: its config carries the
@@ -115,7 +150,8 @@ pub(in crate::tools::finalize_setup) async fn world(rooted: bool) -> World {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let live = Arc::new(Mutex::new(B256::ZERO));
-    let url = chain(live.clone()).await;
+    let ran = Arc::new(Mutex::new(None));
+    let url = chain_refusing(live.clone(), Default::default(), ran.clone()).await;
     let rootfile = if rooted {
         format!("rootfile = \"local:{PREVIOUS}\"\n")
     } else {
@@ -148,6 +184,7 @@ pub(in crate::tools::finalize_setup) async fn world(rooted: bool) -> World {
         next,
         next_path,
         live,
+        ran,
     }
 }
 
@@ -577,7 +614,7 @@ async fn a_checkout_root_binding_adopts_through_the_same_finalize() {
 async fn a_read_that_fails_while_finishing_says_to_read_again() {
     let w = world(false).await;
     let refused = Arc::new(Mutex::new(String::new()));
-    let url = chain_refusing(w.live.clone(), refused.clone()).await;
+    let url = chain_refusing(w.live.clone(), refused.clone(), Default::default()).await;
     let mut settings = w.svc.settings();
     settings
         .rpc_urls

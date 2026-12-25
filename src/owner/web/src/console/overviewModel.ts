@@ -2,7 +2,7 @@
 // Holdings group as Tokens (by symbol, one row per network, nothing merged across networks), Earning (lent out, a vault or
 // a pool) and Trading (the Hyperliquid account).
 import {chainName} from './ChainIcon';
-import {globalPortfolioModel,holdingGroups,partialEligible,realWallets,partialPortfolio,visibleHoldingGroups,decimal,type GlobalPortfolioSnapshot,type HoldingGroup,type PortfolioRow,type PortfolioSnapshot} from './portfolioModel';
+import {globalPortfolioModel,leftOutWallets,holdingGroups,partialEligible,realWallets,partialPortfolio,visibleHoldingGroups,decimal,type GlobalPortfolioSnapshot,type LeftOutWallet,type TransferCheck,type HoldingGroup,type PortfolioRow,type PortfolioSnapshot} from './portfolioModel';
 import {unpricedCount} from './purposeModel';
 import type {SafeScope} from './ownerNavigation';
 import type {TimelineEntry} from '../api';
@@ -51,11 +51,37 @@ export interface PortfolioSummary {
  moving:{count:number;value:bigint|null};
  /** Some Safe or account couldn't be read, so its holdings are missing. */
  unreadable:boolean;
+ /** Every wallet here is left out: there is no total, not even zero. */
+ noTotal:boolean;
+ /** Wallets the total leaves out because they aren't set up. */
+ leftOut:string[];
+ /** Transfers whose outcome Orbit doesn't know. */
+ transfers:string[];
  /** Each Safe or account that couldn't be read, named; it is left out of every total. */
  missing:MissingPart[];
 }
 /** Something that couldn't be read. `short` goes after the total ("without Ethereum"); `label` in the sentence. */
 export interface MissingPart {short:string;label:string}
+/** Said instead of a total, never $0: every connected wallet is left out. Orbit's agent says the same. */
+export const NO_TOTAL='None of your connected wallets is set up with Orbit, so there is no total.';
+const NO_TOTAL_ONE='This wallet isn’t set up with Orbit, so there is no total.';
+const HOLDS={something:'Orbit found funds in it.',unknown:'Orbit doesn’t know yet whether it holds anything.'};
+export const TRANSFER_LINES:Record<TransferCheck,string>={
+ checking:'A transfer is still being checked, so your total may be too low. Don’t send it again.',
+ not_found:'Orbit couldn’t confirm a transfer, so your total may be wrong. Don’t send it again.',
+ unknown:'Orbit couldn’t check whether a transfer is still on its way, so your total may be wrong.'};
+/** What may be missing from the total, and whether there is one at all. */
+function totalGaps(doc:GlobalPortfolioSnapshot):Pick<PortfolioSummary,'noTotal'|'leftOut'|'transfers'> {
+ const out=leftOutWallets(doc),noTotal=out.length>0&&!doc.safes.length&&!(doc.core_accounts??[]).length;
+ // Anything else than Orbit's "nothing found" may be a gap.
+ const holds=(w:LeftOutWallet)=>w.holds==='nothing_found'?null:HOLDS[w.holds==='something'?'something':'unknown'];
+ const alone=noTotal&&doc.chosen&&out.length===1;
+ const leftOut=alone?[NO_TOTAL_ONE,holds(out[0])].filter((x):x is string=>!!x)
+  :[...(noTotal?[NO_TOTAL]:[]),...out.flatMap(w=>{const h=holds(w);return h?[`${w.display_name?.trim()||w.safe} isn’t set up with Orbit, so the total leaves it out. ${h}`]:[];})];
+ // Only a missing field means there is nothing to say; a word this page doesn't know may be anything.
+ const checks=doc.safes.map(s=>s.transfer_check&&(s.transfer_check==='checking'||s.transfer_check==='not_found'?s.transfer_check:'unknown'));
+ return {noTotal,leftOut,transfers:(['checking','not_found','unknown'] as const).filter(k=>checks.includes(k)).map(k=>TRANSFER_LINES[k])};
+}
 /** The Safe rows as list_safes gives them, for naming a Safe that couldn't be read. */
 export interface SafeRow {name:string;display_name?:string|null;chain:string}
 
@@ -96,7 +122,8 @@ export function scopeDoc(given:GlobalPortfolioSnapshot,scope?:SafeScope|null):Gl
  const mine=(s:GlobalPortfolioSnapshot['safes'][number])=>'error' in s?s.safe===scope.safe
   :(s.safe??s.machine)===scope.safe||(!!s.safe_address&&s.safe_address.toLowerCase()===address&&s.chain_id===scope.chainId);
  const {chain_allocation:_drop,...global}=doc.global;
- return {...doc,safes:doc.safes.filter(mine),core_accounts:(doc.core_accounts??[]).filter(c=>c.safe===scope.safe||c.safe_address?.toLowerCase()===address),global,
+ if(global.left_out)global.left_out=leftOutWallets(doc).filter(w=>w.safe===scope.safe||(w.address?.toLowerCase()===address&&w.chain===scope.chain));
+ return {...doc,chosen:true,safes:doc.safes.filter(mine),core_accounts:(doc.core_accounts??[]).filter(c=>c.safe===scope.safe||c.safe_address?.toLowerCase()===address),global,
   ...(doc.gas_wallets?{gas_wallets:doc.gas_wallets.filter(g=>g.chain===scope.chain)}:{})};
 }
 
@@ -196,7 +223,7 @@ export function portfolioSummary(doc:GlobalPortfolioSnapshot,safes:readonly Safe
  const transit=model.rows.filter(r=>r.category==='transit');
  const movingValues=transit.map(r=>r.value).filter((v):v is bigint=>v!==null);
  const unpricedNames=[...new Set(model.rows.filter(r=>r.counted!==false&&r.value===null&&r.category!=='transit'&&!/^0(\.0*)?( |$)/.test(r.quantity??'')).map(r=>r.category==='spot'?symbolOf(r):r.holdingLabel??r.name))];
- return {total,approximate,unpriced,unpricedNames,own,owe,byType,byNetwork,groups,
+ return {...totalGaps(doc),total,approximate,unpriced,unpricedNames,own,owe,byType,byNetwork,groups,
   moving:{count:transit.length,value:transit.length&&movingValues.length===transit.length?movingValues.reduce((s,v)=>s+v,0n):null},
   unreadable:doc.safes.some(x=>'error' in x)||(doc.core_accounts??[]).some(c=>c.issues?.length&&!c.accounts?.length),missing:missingParts(doc,safes)};
 }

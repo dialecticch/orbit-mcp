@@ -77,8 +77,8 @@ fn status_and_next(p: &PendingBridge, is_cctp: bool) -> (String, String) {
                     "Orbit submits the claim on its next poll; nothing is needed from you"
                         .to_string()
                 }
-                _ => "Circle signs it, then Orbit claims it. Nothing is needed from you, and \
-                      nothing expires."
+                _ => "Circle signs it, then Orbit claims it. Nothing is needed from you \
+                      right now. Please don't send it again."
                     .to_string(),
             };
             (status, next)
@@ -113,8 +113,8 @@ fn status_and_next(p: &PendingBridge, is_cctp: bool) -> (String, String) {
         ),
         BridgeState::TimedOut if is_cctp => (
             "burned and NOT yet minted for longer than expected".to_string(),
-            "the funds are safe and still claimable — a CCTP message does not expire. \
-             Check health_check for the remedy calldata anyone can submit"
+            "not claimed yet. Do not send it again. health_check says what is holding it and, \
+             where a claim is possible, how to send it"
                 .to_string(),
         ),
         BridgeState::TimedOut => (
@@ -266,15 +266,19 @@ mod tests {
         assert!(block.contains("complete"), "{block}");
     }
 
-    /// A stuck CCTP burn must not read like a loss. It is the state most likely to
-    /// be relayed to an anxious person.
+    /// A stuck CCTP burn says what is known and what to do, and promises nothing. It is the state
+    /// most likely to be relayed to an anxious person.
     #[test]
-    fn a_stuck_burn_says_the_funds_are_safe_and_where_the_remedy_is() {
+    fn a_stuck_burn_says_not_to_send_again_and_where_the_remedy_is() {
         let mut p = cctp("15000000");
         p.state = BridgeState::TimedOut;
         let block = tracking_block(&p, Some(6));
-        assert!(block.contains("funds are safe"), "{block}");
-        assert!(block.contains("does not expire"), "{block}");
+        assert!(block.contains("not claimed yet"), "{block}");
+        assert!(block.contains("Do not send it again"), "{block}");
+        assert!(
+            !block.contains("safe") && !block.contains("expire"),
+            "{block}"
+        );
         assert!(
             block.contains("health_check"),
             "the remedy's location: {block}"

@@ -97,7 +97,7 @@ export function MandateLimits({ why, presets, onReady, readPending, propose, onP
   const setAmount = (v: string) => { setAmountState(v); writeLimitsDraft({ amount: v, preset }); };
   const setPreset = (v: string) => { setPresetState(v); writeLimitsDraft({ amount, preset: v }); };
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   useEffect(() => { onPhase?.(phase); }, [phase, onPhase]);
   useEffect(() => {
     let alive = true;
@@ -109,7 +109,7 @@ export function MandateLimits({ why, presets, onReady, readPending, propose, onP
   const valid = shareOf(amount, 1) !== null && tiers.some((t) => t.id === preset);
   const submit = async () => {
     if (!valid || busy) return;
-    setBusy(true); setFailed(false);
+    setBusy(true); setFailed(null);
     try {
       const profile = { intent: "yield", intended_deposit: amount.trim(), risk: preset };
       const answer = propose ? await propose(profile) : await (await import("../api")).consoleCall("propose_global_mandate", { profile });
@@ -127,7 +127,7 @@ export function MandateLimits({ why, presets, onReady, readPending, propose, onP
         clearTimeout(deadline);
       }
       setPhase("ready"); onReady?.();
-    } catch { setFailed(true); } finally { setBusy(false); }
+    } catch (e) { setFailed((await import("./OwnConnection")).ownerWords(e) ?? "Your limits couldn’t be prepared. Try again, or ask your agent to set them."); } finally { setBusy(false); }
   };
   return (
     <div className="wz-limits" data-limits={phase}>
@@ -150,7 +150,7 @@ export function MandateLimits({ why, presets, onReady, readPending, propose, onP
         <button className="wz-primary" disabled={!valid || busy} onClick={() => void submit()}>{busy ? "Preparing…" : submitLabel}</button>
         {/* A greyed button says what it waits for. */}
         {!valid && !busy && shareOf(amount, 1) === null && <p className="wz-small wz-muted" data-limits-waiting>{AMOUNT_NEEDED}</p>}
-        {failed && <p className="wz-small" role="alert">Your limits couldn’t be prepared. Try again, or ask your agent to set them.</p>}
+        {failed && <p className="wz-small" role="alert">{failed}</p>}
       </>}
       {phase === "needed" && tiers.length === 0 && <p className="wz-small">Ask your agent to set your limits.</p>}
       {phase === "unread" && <p className="wz-small">Your limits couldn’t be checked just now. If nothing is waiting on the Approvals tab, ask your agent to set them.</p>}

@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::portfolio::left_out::Holds;
 use crate::reads::hypercore_holdings::reading;
 
 /// When the wallets and Hyperliquid were read, and a minute later.
@@ -50,6 +51,8 @@ fn wallet(name: &str, chain: u64, b: u8, doc: Option<Value>) -> WalletReading {
         doc: doc.map(|d| serde_json::from_value(d).unwrap()),
         hyperliquid: None,
         moved: None,
+        left_out: None,
+        transfer_check: None,
     }
 }
 
@@ -119,6 +122,7 @@ fn case(base_doc: Value, borrowed_and_unread_venue: bool) -> (Value, Holdings) {
         account.venues = vec![crate::reads::hypercore_account::VenueAccount {
             venue: "xyz".into(),
             dex: 1,
+            open_orders: account.open_orders.clone(),
             perps,
         }];
     }
@@ -394,4 +398,52 @@ fn an_empty_hyperliquid_account_never_makes_the_total_partial() {
     assert!(h.complete, "{h:?}");
     assert!(h.rows.iter().all(|r| r.priced == Priced::Now));
     assert!(at_times(true, READ - 3_000, READ, None, NOW).complete);
+}
+
+/// A wallet that isn't set up is named beside the total, not as a missing reading. The total is
+/// complete without it only when it is known to hold nothing.
+#[test]
+fn a_wallet_that_is_not_set_up_is_named_beside_the_total() {
+    for (holds, complete) in [
+        (Holds::NothingFound, true),
+        (Holds::Something, false),
+        (Holds::Unknown, false),
+    ] {
+        let mut earlier = wallet("earlier", 8453, 0x62, None);
+        earlier.left_out = Some(LeftOut {
+            safe: "earlier".into(),
+            display_name: None,
+            address: format!("{:#x}", addr(0x62)),
+            chain: "base".into(),
+            reason: "not_set_up",
+            holds,
+        });
+        let h = holdings(&[earlier], NOW);
+        assert_eq!(h.left_out.len(), 1);
+        assert!(h.not_read.is_empty() && h.rows.is_empty(), "{h:?}");
+        assert_eq!(h.complete, complete, "{holds:?}");
+    }
+    // Without that fact it stays a missing reading.
+    let h = holdings(&[wallet("earlier", 8453, 0x62, None)], NOW);
+    assert!(h.left_out.is_empty() && h.not_read.len() == 1);
+}
+
+/// A transfer without a known outcome is said for its wallet, and the total isn't complete.
+#[test]
+fn a_transfer_without_an_outcome_keeps_the_total_incomplete() {
+    let told = |check| {
+        let mut w = wallet("main", 8453, 0x61, Some(base("1000.25", None, json!([]))));
+        w.transfer_check = check;
+        holdings(&[w], NOW)
+    };
+    let none = told(None);
+    assert!(none.transfer_checks.is_empty());
+    let h = told(Some(TransferCheck::NotFound));
+    assert!(!h.complete);
+    assert_eq!(h.rows, none.rows);
+    assert_eq!(
+        serde_json::to_value(&h.transfer_checks).unwrap(),
+        json!([{"chain": 8453, "safe": format!("{:#x}", addr(0x61)),
+            "state": "not_found"}])
+    );
 }

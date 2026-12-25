@@ -18,7 +18,10 @@ use std::{
 };
 
 use crate::{
-    chain::Providers, indexer::IndexerStore, indexer::store::OperationRow, settings::Settings,
+    chain::Providers,
+    indexer::IndexerStore,
+    indexer::store::{OperationRow, SpendSettlement},
+    settings::Settings,
 };
 
 /// Terminal operation statuses (the `operations.status` vocabulary).
@@ -32,8 +35,9 @@ pub mod status {
     /// A bridge send that timed out unfilled and was refunded on the source chain. Terminal, never
     /// `executed`, surfaced by `list_incomplete_operations`.
     pub const REFUNDED: &str = "refunded";
-    /// The operator's nonce for this attempt was never consumed, so the transaction definitively never
-    /// reached the chain. Terminal; the only status entitled to assert that (unlike `rpc_unavailable`).
+    /// The operator's nonce for this attempt was not consumed over the whole check, so nothing of it
+    /// reached the chain so far. Terminal. A lost send can still arrive late, so a retry under the same
+    /// key goes out at the same nonce or not at all ([`first_send`](super::first_send)).
     pub const NEVER_BROADCAST: &str = "never_broadcast";
     /// The send call returned no usable response, so no tx hash was learned, but the node may have
     /// accepted it. Unlike `pending`, what was sent is not known. Resolvable: the row carries a nonce
@@ -71,6 +75,10 @@ pub mod status {
     pub const SETTLED: &str = "settled";
 }
 
+pub(crate) mod first_send;
+pub(crate) mod instead_of;
+pub(crate) mod late_sends;
+pub mod not_sent;
 pub mod settle;
 pub use settle::{SETTLE_AFTER_S, is_settleable, settle_one, settle_stale};
 
@@ -94,6 +102,9 @@ pub mod reason_code {
     pub const ACCOUNT_CHANGE_NOT_READ_BACK: &str = "account_change_not_read_back";
     /// The network refused a send because the agent wallet couldn't pay the gas. Definitely not sent.
     pub const OPERATOR_GAS_SHORT: &str = "operator_gas_short";
+    /// The network refused a signed send because the agent wallet couldn't pay the gas. It may still
+    /// arrive, so its number stays watched.
+    pub const SEND_REFUSED_FOR_GAS: &str = "send_refused_for_gas";
     /// Execute was called with a simulation receipt that had expired or no longer matched. Refused
     /// before anything was sent; the same code the refusal carried.
     pub const SIMULATION_STALE: &str = "simulation_stale";
@@ -188,19 +199,40 @@ pub(crate) fn unchecked_sweep(op: &crate::indexer::store::OperationRow, machine:
 /// Settles those rows once a read of the book shows no order Orbit placed is left open.
 #[cfg(feature = "write")]
 pub(crate) fn settle_unchecked_sweeps(store: &IndexerStore, machine: &str) {
-    let Ok(rows) = store.operations_of_kind("hyperliquid_protective_order") else {
-        return;
-    };
+    let words = "No stop-loss or take-profit order Orbit placed was left open, so there was \
+                 nothing to do.";
+    settle_sweeps(store, unchecked_sweeps(store, machine), words);
+}
+
+/// The open [`unchecked_sweep`] rows of `machine`; none when they can't be read.
+#[cfg(feature = "write")]
+pub(crate) fn unchecked_sweeps(
+    store: &IndexerStore,
+    machine: &str,
+) -> Vec<crate::indexer::store::OperationRow> {
+    let mut rows = store
+        .operations_of_kind("hyperliquid_protective_order")
+        .unwrap_or_default();
+    rows.retain(|op| unchecked_sweep(op, machine));
+    rows
+}
+
+/// Settles `rows`, each only if it is still as it was read.
+#[cfg(feature = "write")]
+pub(crate) fn settle_sweeps(
+    store: &IndexerStore,
+    rows: Vec<crate::indexer::store::OperationRow>,
+    words: &str,
+) {
     let now = chrono::Utc::now().timestamp();
-    for mut op in rows.into_iter().filter(|op| unchecked_sweep(op, machine)) {
-        op.status = status::SETTLED.into();
-        op.reason = Some(
-            "No stop-loss or take-profit order Orbit placed was left open, so there was nothing \
-             to do."
-                .into(),
-        );
-        op.updated_unix = now;
-        let _ = store.record_operation(&op);
+    for op in rows {
+        let settled = crate::indexer::store::OperationRow {
+            status: status::SETTLED.into(),
+            reason: Some(words.into()),
+            updated_unix: now,
+            ..op.clone()
+        };
+        let _ = store.replace_operation_if_unchanged(&op, &settled);
     }
 }
 
@@ -248,15 +280,6 @@ pub fn never_reached_chain(status: &str) -> bool {
 /// are not among them.
 pub const CALLER_KINDS: &[&str] = &["execute", "swap", "bridge"];
 
-/// Does this row leave the agent's open list? Only an attempt from an action call that never
-/// reached the chain, with no transaction hash. The row itself is unchanged: `list_operations`, the
-/// owner page and the week-long settle still see it.
-pub fn leaves_open_list(row: &OperationRow) -> bool {
-    CALLER_KINDS.contains(&row.kind.as_str())
-        && never_reached_chain(&row.status)
-        && row.tx_hash.is_none()
-}
-
 /// Settle a policy hold once an operation's outcome is established: proven
 /// non-execution releases it, execution commits it, anything else keeps it.
 /// A confirmed revert (a status-0 receipt) moved nothing, so it releases too.
@@ -275,8 +298,30 @@ pub fn settle_reservation_checked(
     outcome: &str,
 ) -> crate::error::Result<()> {
     match outcome {
-        status::NEVER_BROADCAST
-        | status::REVERTED
+        status::NEVER_BROADCAST => {
+            let released =
+                store.release_spend_settled(machine, op_id, chrono::Utc::now().timestamp())?;
+            let released = match released {
+                SpendSettlement::Discarded(hold) => Some(hold),
+                SpendSettlement::Released { .. } => store.last_charge(machine, op_id)?,
+                SpendSettlement::Nothing => None,
+            };
+            match released {
+                Some(released) => {
+                    if !first_send::note_released(store, op_id, released)?
+                        && first_send::may_still_count(store, op_id)
+                    {
+                        tracing::warn!(
+                            op = op_id,
+                            "a released amount couldn't be noted on its send"
+                        );
+                    }
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        }
+        status::REVERTED
         | status::CANCELLED
         | status::NOT_EXECUTED_ATTESTED
         | status::NOT_ON_CHAIN => store
@@ -379,6 +424,19 @@ pub fn classify_failure(
             err.to_string(),
             None,
         ),
+        // Signed and handed over: the row says which key may go out again, for a reader who never
+        // saw the refusal.
+        #[cfg(feature = "write")]
+        Error::SendRefusedForGas { .. } => (
+            status::PRECONDITION_MISSING,
+            Some(reason_code::SEND_REFUSED_FOR_GAS.into()),
+            err.to_string(),
+            Some(
+                "top up the agent wallet's gas, then simulate again and execute with the same \
+                 idempotency_key, never a new one"
+                    .into(),
+            ),
+        ),
         #[cfg(feature = "write")]
         Error::SimulationRequired => (
             status::PRECONDITION_MISSING,
@@ -412,6 +470,8 @@ async fn discover_unrecorded_burns(
     providers: &Providers,
     settings: &Settings,
     now: i64,
+    // A claim was just sent.
+    claimed: bool,
 ) -> usize {
     use crate::bridges::cctp_discover;
 
@@ -425,7 +485,9 @@ async fn discover_unrecorded_burns(
             let s = store.lock().unwrap();
             let schedule = cctp_discover::load_schedule(&s, machine);
             let in_flight = cctp_discover::bridge_in_flight(&s, machine);
-            if !cctp_discover::due(&schedule, run, clock, in_flight) {
+            if !cctp_discover::due(&schedule, run, clock, in_flight)
+                || claimed && clock < schedule.next_due.saturating_add(SEARCH_WAITS_AT_MOST_S)
+            {
                 continue;
             }
             (schedule, cctp_discover::cadence_s(&s, settings))
@@ -447,8 +509,18 @@ async fn discover_unrecorded_burns(
         };
         let mut pass =
             cctp_discover::scan_pass(machine, cfg, store, providers, settings, source).await;
-        let burns = std::mem::take(&mut pass.burns);
+        let mut burns = std::mem::take(&mut pass.burns);
         let scanned_to = pass.scanned_to;
+        // Older blocks of a wallet that is new here, only once the new ones are read.
+        let mut older = None;
+        if pass.complete {
+            older =
+                cctp_discover::older_pass(machine, cfg, store, providers, settings, source, clock)
+                    .await;
+        }
+        if let Some(older) = older.as_mut() {
+            burns.append(&mut older.burns);
+        }
         let mut all_durable = true;
         for burn in burns {
             // Destination chain name from the burn's domain, so the row says where the money is going.
@@ -470,7 +542,7 @@ async fn discover_unrecorded_burns(
                 .cloned()
                 .or_else(|| {
                     route.as_ref().and_then(|r| {
-                        crate::kit_chain::by_id(r.to_chain).map(|c| c.key.to_string())
+                        crate::kit_chain::network_by_id(r.to_chain).map(|c| c.key.to_string())
                     })
                 })
                 .or_else(|| {
@@ -480,10 +552,13 @@ async fn discover_unrecorded_burns(
                 })
                 .unwrap_or_else(|| format!("domain-{}", burn.destination_domain));
             let detail = burn.to_pending_with_route(&cfg.chain, &dest_chain, route);
-            let Ok(detail_json) = serde_json::to_string(&detail) else {
+            let Ok(mut detail) = serde_json::to_value(&detail) else {
                 all_durable = false;
                 continue;
             };
+            detail[crate::indexer::store::SENT_BY] =
+                serde_json::json!({"chain": cfg.chain, "safe_address": cfg.safe});
+            let detail_json = detail.to_string();
             let row = OperationRow {
                 id: burn.op_id(),
                 machine: machine.clone(),
@@ -522,11 +597,17 @@ async fn discover_unrecorded_burns(
                 }
             }
         }
+        // Nor for a name that stands for another wallet by now.
+        let same_wallet = store.lock().unwrap().still_history_of(machine, cfg).is_ok();
         // The cursor moves only when every row from this window is durable.
         if let Some(block) = scanned_to
             && all_durable
+            && same_wallet
         {
             cctp_discover::advance_cursor(store, machine, block);
+            if let Some(older) = &older {
+                older.save(&store.lock().unwrap(), machine, clock, cadence);
+            }
         }
         // A row that could not be kept leaves its window to be read again, paced like a failed read.
         if !all_durable {
@@ -537,6 +618,25 @@ async fn discover_unrecorded_burns(
         cctp_discover::save_schedule(&store.lock().unwrap(), machine, next);
     }
     created
+}
+
+/// How long after a claim the search for unrecorded burns waits for it to settle. The search can
+/// take a while, and until it is over the transfer counts as under way although it may have arrived.
+/// Only the search waits, known transfers are checked as always. A claim sent by someone else while
+/// a search is running isn't covered.
+const CLAIM_SETTLES_WITHIN_S: i64 = 60;
+/// One claim after another can't put a wallet's search off for longer than this.
+const SEARCH_WAITS_AT_MOST_S: u64 = 240;
+
+/// A claim went out moments ago and nothing has been seen of it at the destination. One from the
+/// future (the clock was set back) doesn't count.
+fn claim_just_sent(op: &OperationRow, now: i64) -> bool {
+    op.kind == "bridge"
+        && crate::bridges::recovery::canonical(op).is_some_and(|p| {
+            !crate::bridges::arrived_mint_unread(&p)
+                && p.claim_submitted_unix
+                    .is_some_and(|at| (0..CLAIM_SETTLES_WITHIN_S).contains(&(now - at)))
+        })
 }
 
 /// Re-checks every `pending` operation against chain state and resolves it. Called once at startup;
@@ -561,8 +661,11 @@ pub async fn reconcile_pending(
     // Before resolving rows, find burns that have no row at all. A discovered burn is written as
     // `pending` and resolved by the poller's first cycle, since this pass iterates the earlier snapshot
     // and the boot path holds no signer to claim it.
-    report.burns_discovered = discover_unrecorded_burns(store, providers, settings, now).await;
+    let claimed = pending.iter().any(|op| claim_just_sent(op, now));
+    report.burns_discovered =
+        discover_unrecorded_burns(store, providers, settings, now, claimed).await;
     for op in pending {
+        let op = name_mined_bridge(op, store, providers, settings, now).await;
         // An interrupted bridge send left only its probe: rebuild the record
         // from the receipt first, so this pass resolves the real row.
         let op = if op.kind == "bridge"
@@ -633,11 +736,41 @@ pub async fn reconcile_pending(
                     if let Some(detail_json) = detail_json {
                         updated.detail_json = detail_json;
                     }
+                    if instead_of::is_noted(&updated.detail_json) {
+                        updated.reason_code = Some(instead_of::CODE.into());
+                    } else if updated.reason_code.as_deref() == Some(instead_of::CODE) {
+                        updated.reason_code = None;
+                    }
+                    // Named by the hash saved before the send: the one that was mined.
+                    if let Some(mined) = first_send::mined_hash(&updated.detail_json) {
+                        updated.tx_hash = Some(mined);
+                    }
+                    // It can't arrive any more, so its key is free: what it signed stays in its detail.
+                    if new_status == status::NEVER_BROADCAST {
+                        updated.tx_hash = None;
+                    }
                     updated.updated_unix = now;
                     // One guard for the row, its history and its policy hold; released before anything else locks the store.
                     let recorded = {
                         let g = store.lock().unwrap();
-                        let ok = g.record_operation(&updated).is_ok();
+                        let ok = g
+                            .atomically(|s| {
+                                s.record_operation(&updated)?;
+                                if new_status == status::NEVER_BROADCAST {
+                                    s.drop_unsettled_execution(&updated.id)?;
+                                }
+                                if new_status == status::EXECUTED {
+                                    first_send::count_the_mined_version(
+                                        s,
+                                        &updated.machine,
+                                        &updated.id,
+                                        &updated.detail_json,
+                                        now,
+                                    )?;
+                                }
+                                Ok(())
+                            })
+                            .is_ok();
                         if ok {
                             settle_reservation(&g, &updated.machine, &updated.id, new_status);
                             // A status change is part of the row's history (a refreshed detail at the same status is not).
@@ -662,10 +795,18 @@ pub async fn reconcile_pending(
             None => report.still_pending += 1,
         }
     }
+    // A send given up without an answer can still arrive: it is watched until its nonce is used.
+    late_sends::watch(store, providers, now).await;
+    // A cancel that is out closes its row once it is final, whether or not anyone asks again.
+    #[cfg(feature = "write")]
+    crate::writes::cancel_follow::follow(store, providers, now).await;
     // Pending sends a person recorded as dropped stay watched until their slot is settled.
     watch_dropped_slots(store, providers, now).await;
     // Close bridge sends proven absent at the finalized head, and reopen any closed one that has since appeared.
     crate::bridges::absence::sweep(store, settings, now).await;
+    // Signed setup approvals whose time is over: only their bytes are deleted, nothing is sent.
+    #[cfg(feature = "write")]
+    crate::onboard::setup_send::drop_expired_bytes(&settings.state_dir(), now).await;
     if report.scanned > 0 {
         tracing::info!(
             scanned = report.scanned,
@@ -763,7 +904,8 @@ async fn resolve_operator_native(
     let chain = detail.get("chain")?.as_str()?;
     let chain_id = detail.get("chain_id")?.as_u64()?;
     let provider = providers.get(chain).ok()?;
-    if crate::chain::read_cache::chain_id(&provider).await.ok()? != chain_id {
+    // Asked each time: this read decides how a payment ended.
+    if provider.get_chain_id().await.ok()? != chain_id {
         return None;
     }
     let hash: alloy::primitives::B256 = op.tx_hash.as_ref()?.parse().ok()?;
@@ -785,7 +927,7 @@ async fn resolve_operator_native(
                 .get("detail")
                 .and_then(|d| d.get("delivery"))
                 .and_then(serde_json::Value::as_str),
-            Some("delivered" | "refunded" | "failed")
+            Some("delivered" | "refunded" | "failed" | "failed_for_good")
         )
     {
         return None;
@@ -830,7 +972,8 @@ async fn resolve_guardian_funding(
         return None;
     }
     let provider = providers.get(&cfg.chain).ok()?;
-    if crate::chain::read_cache::chain_id(&provider).await.ok()? != identity.expected_chain_id {
+    // Asked each time: this read decides how a payment ended.
+    if provider.get_chain_id().await.ok()? != identity.expected_chain_id {
         return None;
     }
     let hash: alloy::primitives::B256 = op.tx_hash.as_ref()?.parse().ok()?;
@@ -859,6 +1002,18 @@ async fn resolve_broadcast(
     settings: &Settings,
 ) -> Option<(&'static str, Option<String>, Option<String>)> {
     use alloy::providers::Provider;
+    // At an earlier transfer's number, that transfer going through ends this action.
+    if !instead_of::of(&op.detail_json).is_empty() {
+        let cfg = settings.machines.get(&op.machine)?;
+        let sending = instead_of::names(providers.endpoints(&cfg.chain).unwrap_or_default());
+        match instead_of::verdict(providers.get(&cfg.chain).ok()?, op, &sending).await {
+            instead_of::Verdict::Ordinary => {}
+            instead_of::Verdict::Wait => return None,
+            instead_of::Verdict::Became(status, reason, detail) => {
+                return Some((status, Some(reason), detail));
+            }
+        }
+    }
     // No hash means none was learned (a crash between node-accept and the row write, or a lost send
     // response), which is not "it did not happen". The nonce recorded on the row makes the question
     // decidable against the chain.
@@ -869,6 +1024,10 @@ async fn resolve_broadcast(
     let provider = providers.get(&cfg.chain).ok()?;
     let hash: alloy::primitives::B256 = tx_hash.parse().ok()?;
     match provider.get_transaction_receipt(hash).await {
+        Ok(None) => {
+            let now = chrono::Utc::now().timestamp();
+            first_send::lost_to_first(provider, op, hash, now).await
+        }
         Ok(receipt) => broadcast_verdict(tx_hash, receipt.map(|r| r.status())),
         Err(_) => None, // RPC hiccup → leave pending, retry next restart
     }
@@ -909,12 +1068,16 @@ pub(crate) fn is_probed_pending(op: &OperationRow) -> bool {
 }
 
 /// Whether this row says a send went out or may have (the states listed at
-/// `writes::execute::already_broadcast`).
+/// `writes::execute::already_broadcast`), or was cancelled after it did: the user said no to that
+/// very send, so its key is finished too.
 pub(crate) fn may_have_been_sent(op: &OperationRow) -> bool {
     op.tx_hash.is_some()
         || matches!(
             op.status.as_str(),
-            status::SEND_UNCONFIRMED | status::MANUAL_CHECK_REQUIRED | status::EXECUTED_ATTESTED
+            status::SEND_UNCONFIRMED
+                | status::MANUAL_CHECK_REQUIRED
+                | status::EXECUTED_ATTESTED
+                | status::CANCELLED
         )
         || is_probed_pending(op)
 }
@@ -933,6 +1096,44 @@ pub(crate) fn parse_broadcast_probe(detail_json: &str) -> Option<BroadcastProbe>
             .to_string(),
         unconsumed_since: p.get("unconsumed_since").and_then(|v| v.as_i64()),
     })
+}
+
+/// A bridge send whose answer was lost, once the hash saved before it has a receipt: the row gets
+/// that hash, and the pass rebuilds its record from the receipt like any interrupted bridge send.
+async fn name_mined_bridge(
+    op: OperationRow,
+    store: &Arc<Mutex<IndexerStore>>,
+    providers: &Providers,
+    settings: &Settings,
+    now: i64,
+) -> OperationRow {
+    if op.kind != "bridge" || op.tx_hash.is_some() {
+        return op;
+    }
+    let Some(provider) = settings
+        .machines
+        .get(&op.machine)
+        .and_then(|cfg| providers.get(&cfg.chain).ok())
+    else {
+        return op;
+    };
+    let Ok(Some((hash, _, _))) = first_send::mined(provider, &op).await else {
+        return op;
+    };
+    let named = OperationRow {
+        tx_hash: Some(format!("{hash:?}")),
+        updated_unix: now,
+        ..op.clone()
+    };
+    let written = store
+        .lock()
+        .unwrap()
+        .replace_operation_if_unchanged(&op, &named);
+    if matches!(written, Ok(true)) {
+        named
+    } else {
+        op
+    }
 }
 
 /// Decides an unresolved broadcast that has no tx hash, using the operator's nonce. Nonce still
@@ -956,14 +1157,29 @@ pub(crate) async fn resolve_by_nonce(
     }
     let cfg = settings.machines.get(&op.machine)?;
     let provider = providers.get(&cfg.chain).ok()?;
+    // The hash saved before the send names it: its own receipt settles the row, whatever the nonce says.
+    match first_send::mined(provider, op).await {
+        // A bridge isn't done when its source transaction is: `name_mined_bridge` hands it on.
+        Ok(Some(_)) if op.kind == "bridge" => return None,
+        Ok(Some((hash, success, detail))) => {
+            return broadcast_verdict(&hash.to_string(), Some(success))
+                .map(|(status, reason, _)| (status, reason, Some(detail)));
+        }
+        Ok(None) => {}
+        // Unread is not "not mined": nothing is decided on this pass.
+        Err(()) => return None,
+    }
     // Pending, symmetric with the send. `latest` counts mined transactions only, so a tx in the mempool
     // at nonce N reads as unconsumed; closing the row `never_broadcast` ("safe to retry") seconds before
     // it mines could make both the original and the retry execute.
-    let count = provider
-        .get_transaction_count(probe.from)
-        .pending()
-        .await
-        .ok()?;
+    // At an earlier transfer's number the mempool says nothing about this send: the transfer itself
+    // may wait there. Only mined transactions count, and a retry can only take the same number.
+    let count = if instead_of::of(&op.detail_json).is_empty() {
+        provider.get_transaction_count(probe.from).pending().await
+    } else {
+        provider.get_transaction_count(probe.from).await
+    }
+    .ok()?;
     if count <= probe.nonce {
         // Still unconsumed, but one read is not proof: a tx can be evicted from the mempool without mining.
         // `never_broadcast` authorizes a retry, so it requires the nonce to stay unconsumed across two
@@ -973,7 +1189,7 @@ pub(crate) async fn resolve_by_nonce(
             Some(first) if now - first >= NONCE_UNCONSUMED_CONFIRM_S => Some((
                 status::NEVER_BROADCAST,
                 Some(format!(
-                    "nonce {} has been unconsumed by {:?} on {} across two checks {}s apart (pending count is still {count}) — the transaction definitively never reached the chain; it is safe to retry",
+                    "nonce {} has been unconsumed by {:?} on {} across two checks {}s apart (pending count is still {count}): the network shows no trace of this send. To try again, use the SAME idempotency_key: Orbit then sends at the same nonce or not at all, so only one of the two can go through. Don't use a new key for it",
                     probe.nonce,
                     probe.from,
                     probe.chain,
@@ -1002,12 +1218,16 @@ pub(crate) async fn resolve_by_nonce(
             )),
         }
     } else {
+        // This send may have been mined between the two reads.
+        if !matches!(first_send::mined(provider, op).await, Ok(None)) {
+            return None;
+        }
         // Consumed: something went out from that slot, this call or a later replacement. Terminal:
         // re-reading it every tick would change nothing.
         Some((
             status::MANUAL_CHECK_REQUIRED,
             Some(format!(
-                "nonce {} WAS consumed by {:?} on {} (pending count is now {count}) — a transaction went out from that slot but Orbit never learned its hash. Check the operator's transaction at that nonce before retrying: a retry may double-execute.",
+                "nonce {} WAS consumed by {:?} on {} (pending count is now {count}) — a transaction went out from that slot and Orbit can't show that it was this one. Check the operator's transaction at that nonce before retrying: a retry may double-execute.",
                 probe.nonce, probe.from, probe.chain
             )),
             None,
@@ -1094,13 +1314,16 @@ async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Provi
         let Some(probe) = parse_broadcast_probe(&op.detail_json) else {
             continue;
         };
-        let Some(hash) = op
-            .tx_hash
-            .as_deref()
-            .and_then(|h| h.parse::<alloy::primitives::B256>().ok())
-        else {
+        // Every transaction saved for it: any of them may still arrive.
+        let mut hashes = first_send::signed_hashes(&op.detail_json);
+        hashes.extend(
+            op.tx_hash
+                .as_deref()
+                .and_then(|h| h.parse::<alloy::primitives::B256>().ok()),
+        );
+        if hashes.is_empty() {
             continue;
-        };
+        }
         let Ok(provider) = providers.get(&probe.chain) else {
             continue;
         };
@@ -1109,13 +1332,29 @@ async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Provi
         detail["attestation"]["watch_slot"] = serde_json::json!(false);
         let mut updated = op.clone();
         updated.updated_unix = now;
-        let outcome = match slot_verdict(provider, &probe, hash).await {
+        let mut verdict = SlotVerdict::UsedByAnother;
+        for hash in hashes {
+            match slot_verdict(provider, &probe, hash).await {
+                SlotVerdict::UsedByAnother => {}
+                other => {
+                    let mined = matches!(other, SlotVerdict::Mined(_));
+                    verdict = other;
+                    if mined {
+                        break;
+                    }
+                }
+            }
+        }
+        let outcome = match verdict {
             SlotVerdict::Mined(r) => {
-                let mined = if r.status() {
-                    status::EXECUTED
-                } else {
-                    status::REVERTED
+                let hash = r.transaction_hash;
+                let mined = match (r.status(), op.kind.as_str()) {
+                    (false, _) => status::REVERTED,
+                    // Its record is rebuilt from the receipt on the next pass.
+                    (true, "bridge") => status::PENDING,
+                    (true, _) => status::EXECUTED,
                 };
+                updated.tx_hash = Some(hash.to_string());
                 detail["attestation"]["mined_after"] = serde_json::json!(hash);
                 updated.status = mined.into();
                 updated.reason_code = Some("mined_after_attestation".into());
@@ -1137,6 +1376,33 @@ async fn watch_dropped_slots(store: &Arc<Mutex<IndexerStore>>, providers: &Provi
                 return Ok(false);
             }
             settle_reservation_checked(s, &updated.machine, &updated.id, outcome)?;
+            // The person was told that it wasn't sent.
+            if updated.status != op.status {
+                // Its stored answer hides this row in Activity: it says the same.
+                if let (Some(hash), Some(stored)) = (
+                    updated.tx_hash.as_deref(),
+                    match outcome {
+                        status::EXECUTED => Some("success"),
+                        status::REVERTED => Some("reverted"),
+                        _ => None,
+                    },
+                ) {
+                    s.correct_unsettled_execution(&updated.id, stored, hash)?;
+                }
+                s.insert_event(&crate::indexer::EventRow {
+                    machine: updated.machine.clone(),
+                    block: 0,
+                    tx_hash: format!("operation:{}:corrected:{now}", updated.id),
+                    log_index: 0,
+                    kind: "operation_corrected".into(),
+                    initiator: "system".into(),
+                    payload_json: serde_json::json!({
+                        "op": updated.id, "status": updated.status, "reason": updated.reason,
+                    })
+                    .to_string(),
+                    ts_unix: Some(now),
+                })?;
+            }
             s.record_attempt(
                 &updated.id,
                 now,

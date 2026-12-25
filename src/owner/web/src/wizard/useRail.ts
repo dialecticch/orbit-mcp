@@ -62,15 +62,26 @@ export function settlingSince(
   return previous.env.outcome === "could_not_observe" ? previous.unobservedSince : null;
 }
 
+/** How often in a row Orbit's answer may change while it contradicts the saved progress before it is shown anyway. */
+export const DOUBT_READS = 3;
+/** The contradiction the answer's current step carries, in Orbit's own words; null when it carries none. */
+export function contradictionOf(env: Envelope): string | null {
+  if (env.outcome !== "rail") return null;
+  const st = env.rail.stages.find(s => s.id === env.rail.current_stage_id);
+  return st?.status.kind === "contradicted" ? JSON.stringify([st.id, st.status.receipt_says, st.status.chain_says]) : null;
+}
+
 export function useRail(chain: string, token: string, enabled = true, reader?: (signal:AbortSignal)=>Promise<Envelope>, bindingKey = "") {
   const scope = `${chain}:${token}:${bindingKey}`;
   type Answer = {
     scope: string; env: Envelope; rail: WizardState | null; lastSeen: string | null;
     unobservedSince: number | null; settling: boolean;
+    /** The contradiction read last, and how many reads in a row carried one. */
+    contradiction: string | null; contradictions: number; doubted: boolean;
   };
   const [answer, setAnswer] = useState<Answer | null>(null);
   const latest = useRef<Answer | null>(null);
-  const [refresh, setRefresh] = useState(0);
+  const poll = useRef<{ checkNow: () => void } | null>(null);
   const [paused, setPaused] = useState(false);
   const [checking, setChecking] = useState(false);
 
@@ -79,22 +90,30 @@ export function useRail(chain: string, token: string, enabled = true, reader?: (
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController;
-    let unobserved = 0;
+    let unobserved = 0, open = false, again = false;
     const tick = async () => {
+      clearTimeout(timer);
+      open = true; again = false;
       controller = new AbortController();
       const deadline = setTimeout(() => controller.abort(), 15000);
       setChecking(true);
       const env = reader ? await reader(controller.signal) : await fetchRail(chain, token, controller.signal);
       clearTimeout(deadline);
+      open = false;
       if (!alive) return;
       const now = Date.now();
       const previous = latest.current;
       const same = previous?.scope === scope ? previous : null;
       const unobservedSince = settlingSince(same, env, now);
       const settling = unobservedSince !== null && now - unobservedSince < SETTLE_MS;
+      // One read can catch a step while it lands and see its two halves apart. Only a second read in a row that says the same
+      // counts; until then the last progress stays and nothing is offered.
+      const contradiction = contradictionOf(env);
+      const contradictions = contradiction ? (same?.contradictions ?? 0) + 1 : 0;
+      const doubted = !!contradiction && contradiction !== same?.contradiction && contradictions < DOUBT_READS;
       const next = {
-        scope, env, unobservedSince, settling,
-        rail: env.outcome === "rail" ? stableServiceStage(same?.rail ?? null, moduleCoveredByApprove(env.rail)) : same?.rail ?? null,
+        scope, env, unobservedSince, settling, contradiction, contradictions, doubted,
+        rail: doubted ? same?.rail ?? null : env.outcome === "rail" ? stableServiceStage(same?.rail ?? null, moduleCoveredByApprove(env.rail)) : same?.rail ?? null,
         lastSeen: env.outcome === "rail" ? new Date().toLocaleTimeString() : same?.lastSeen ?? null,
       };
       const freshCurrent = env.outcome === "rail" ? env.rail.stages.find(s => s.id === env.rail.current_stage_id) : undefined;
@@ -103,16 +122,21 @@ export function useRail(chain: string, token: string, enabled = true, reader?: (
       latest.current = next;
       setAnswer(next);
       setChecking(false);
+      // Asked for meanwhile (something was just done, or a press): one more read, right now.
+      if (again) { unobserved = 0; void tick(); return; }
       // Schedule after completion: a slow RPC must not create overlapping reads.
-      timer = setTimeout(() => void tick(), railPollMs(settling, unobserved));
+      timer = setTimeout(() => void tick(), doubted ? SETTLE_POLL_MS : railPollMs(settling, unobserved));
     };
+    // A read that is still open is never cut for the next one: on a poor connection none would ever answer.
+    const mine = poll.current = { checkNow() { if (open) again = true; else { unobserved = 0; void tick(); } } };
     void tick();
     return () => {
       alive = false;
+      if (poll.current === mine) poll.current = null;
       clearTimeout(timer);
       controller?.abort();
     };
-  }, [chain, token, scope, refresh, paused, enabled, reader]);
+  }, [chain, token, scope, paused, enabled, reader]);
 
   const current = answer?.scope === scope ? answer : null;
   return {
@@ -121,7 +145,9 @@ export function useRail(chain: string, token: string, enabled = true, reader?: (
     lastSeen: current?.lastSeen ?? null,
     /** A could-not-check answer inside the expected short gap: show no card yet. */
     settling: current?.settling ?? false,
+    /** The last answer contradicted the saved progress and no second one has confirmed it: `rail` is still the one before. */
+    doubted: current?.doubted ?? false,
     checking, paused, setPaused,
-    recheck: () => setRefresh((n) => n + 1),
+    recheck: () => poll.current?.checkNow(),
   };
 }

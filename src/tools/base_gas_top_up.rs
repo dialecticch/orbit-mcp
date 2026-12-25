@@ -162,8 +162,12 @@ fn top_up_finished(
     // Otherwise only what the reconcile pass or a person established.
     Ok(operation.is_some_and(|o| {
         use crate::reliability::{is_closed, status};
-        [status::REVERTED, status::NEVER_BROADCAST].contains(&o.status.as_str())
-            || is_closed(&o.status)
+        // A send that was given up, or that a person recorded as not sent, can still arrive until
+        // its nonce is used: another try keeps its key, so it goes out at that nonce and never
+        // beside it.
+        o.status == status::REVERTED
+            || ((o.status == status::NEVER_BROADCAST || is_closed(&o.status))
+                && crate::reliability::first_send::of(&o).is_none())
     }))
 }
 
@@ -362,7 +366,7 @@ impl Service {
             .setup_need_with_ceiling(&chain, operator, safe.as_ref().map(|s| s.0.as_str()))
             .await
         {
-            Some((n, c)) => (Some(n), Some(c)),
+            Some(n) => (Some(n.need), Some((n.ceiling, n.price))),
             None => (None, None),
         };
         let args = super::gas_route_tools::PrepareGasRouteArgs {
@@ -372,7 +376,14 @@ impl Service {
             safe: safe.as_ref().map(|s| s.0.clone()),
         };
         let short = match self
-            .plan_gas_route_capped(&routes, args, |_, _, _| async move { need }, None, ceiling)
+            .plan_gas_route_capped(
+                &routes,
+                args,
+                |_, _, _| async move { need },
+                None,
+                ceiling.map(|c| c.0),
+                ceiling.and_then(|c| c.1),
+            )
             .await
         {
             Ok(_) | Err(E::NothingToSend(_)) => None,
@@ -1061,6 +1072,48 @@ mod tests {
         operation(&second, crate::reliability::status::EXECUTED);
         let third = key(&plan());
         assert_ne!(third, second);
+        // Given up without an answer: it keeps its key until its nonce is used.
+        let left = |status: &str, more: Value, attestation: Value| {
+            let mut probe = json!({"from": Address::repeat_byte(3), "chain": "base", "nonce": 7,
+                "target": "mainnet"});
+            probe
+                .as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let row = OperationRow {
+                id: third.clone(),
+                machine: "base-main".into(),
+                kind: "execute".into(),
+                status: status.into(),
+                reason_code: None,
+                reason: None,
+                remediation: None,
+                tx_hash: None,
+                detail_json: json!({ "broadcast_probe": probe, "attestation": attestation })
+                    .to_string(),
+                created_unix: 1,
+                updated_unix: 1,
+            };
+            ledger.lock().unwrap().record_operation(&row).unwrap();
+        };
+        use crate::reliability::status::{NEVER_BROADCAST, NOT_EXECUTED_ATTESTED};
+        left(NEVER_BROADCAST, json!({}), Value::Null);
+        assert_eq!(key(&plan()), third);
+        // Recorded as not sent: the same while its nonce is watched.
+        left(
+            NOT_EXECUTED_ATTESTED,
+            json!({}),
+            json!({"watch_slot": true}),
+        );
+        assert_eq!(key(&plan()), third);
+        left(
+            NOT_EXECUTED_ATTESTED,
+            json!({}),
+            json!({"watch_slot": false}),
+        );
+        assert_ne!(key(&plan()), third);
+        left(NEVER_BROADCAST, json!({"not_signed": true}), Value::Null);
+        assert_ne!(key(&plan()), third);
         // A revert is final too.
         executed(&third, "reverted");
         assert_ne!(key(&plan()), third);

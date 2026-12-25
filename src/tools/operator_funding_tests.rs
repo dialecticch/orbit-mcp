@@ -1,5 +1,5 @@
 //! The one Base figure, from each later network's own setup estimate.
-use super::setup_shortfall;
+use super::{advice_only_with_an_amount, high_fees_advice, setup_shortfall};
 use alloy::primitives::U256;
 use serde_json::json;
 
@@ -66,4 +66,18 @@ fn package_access_is_never_in_the_funding_figure() {
     ] {
         assert!(!prod.contains(gone), "{gone}");
     }
+}
+
+/// "This amount" is only said where the same answer names one.
+#[test]
+fn the_advice_to_wait_is_only_given_beside_an_amount() {
+    let advice = high_fees_advice("hyperevm", false);
+    for amount in ["send_amount", "known_shortfall_amount"] {
+        let mut v = json!({"fees_unusually_high": advice, amount: "0.0068"});
+        advice_only_with_an_amount(&mut v);
+        assert_eq!(v["fees_unusually_high"], json!(advice), "{amount}");
+    }
+    let mut v = json!({"fees_unusually_high": advice});
+    advice_only_with_an_amount(&mut v);
+    assert!(v["fees_unusually_high"].is_null(), "{v}");
 }

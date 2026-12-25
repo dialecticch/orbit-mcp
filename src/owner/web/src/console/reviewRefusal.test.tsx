@@ -5,7 +5,7 @@ import {afterEach,expect,it,vi} from 'vitest';
 // The page always has a window; this test runs in node, so give it one to carry the signed event.
 if(typeof window==='undefined')vi.stubGlobal('window',new EventTarget());
 const decide=vi.hoisted(()=>vi.fn());
-vi.mock('../api',()=>({decideReview:decide,resetLossLimit:vi.fn()}));
+vi.mock('../api',()=>({decideReview:decide,resetLossLimit:vi.fn(),getNeedsYou:async()=>{throw new Error('offline');}}));
 import {clearReviewHolds} from './reviewHold';
 import {APPROVE_UNCONFIRMED,ReviewActions} from './NeedsYouList';
 
@@ -30,6 +30,6 @@ it('a cancelled confirmation shows nothing new',async()=>{
 });
 it('an approval that failed without Orbit’s code says Orbit couldn’t confirm (0.1.19 c2: never "try again")',async()=>{
  expect(await press(new TypeError('Failed to fetch'))).toEqual([APPROVE_UNCONFIRMED]);
- await act(async()=>view?.unmount());
+ await act(async()=>view?.unmount());clearReviewHolds();
  expect(await press(refused(500,{error:'internal'}))).toEqual([APPROVE_UNCONFIRMED]);
 });

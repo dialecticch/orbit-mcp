@@ -20,9 +20,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::Service;
+use super::owner_chat_steps::Unconfirmed;
 use super::relay_wake::unix_now;
 use crate::portal::pairing::{self, Outcome, OwnerCheck, Refusal, StoredPairing};
-use crate::relay::PortalMailbox;
+use crate::portal::snapshot::Parts;
+use crate::relay::returns::Setup;
+use crate::relay::{PortalMailbox, Transport, Written};
 
 /// Minutes a link stays usable (the code mailbox's own lifetime).
 pub const LINK_MINUTES: u64 = 10;
@@ -34,8 +37,110 @@ pub struct PortalLinkArgs {}
 const UNAVAILABLE: &str =
     "The browser view can't be opened right now. Nothing was changed; try again later.";
 
+/// The answer when no wallet set up here can be confirmed, so no link is made.
+fn not_confirmed(why: Unconfirmed) -> McpError {
+    let (message, minutes) = match why {
+        Unconfirmed::TooNew {
+            settled_age_s: Some(age),
+        } => {
+            let minutes = minutes_until_settled(age);
+            let unit = if minutes == 1 { "minute" } else { "minutes" };
+            (
+                format!(
+                    "Orbit can't confirm this wallet yet, so I can't give you a link right now. Try again in about {minutes} {unit}."
+                ),
+                Some(minutes),
+            )
+        }
+        Unconfirmed::TooNew {
+            settled_age_s: None,
+        } => (
+            "Orbit can't confirm this wallet yet, so I can't give you a link right now. Try again in about half an hour.".to_owned(),
+            Some(30),
+        ),
+        Unconfirmed::Unread => (
+            "Orbit can't confirm who controls this wallet right now, so I can't give you a link. Try again in a few minutes. If you changed its approval keys, confirm the new ones first: on your Orbit page, go to Settings, then Wallet.".to_owned(),
+            None,
+        ),
+    };
+    let mut data = json!({ "code": "wallet_not_confirmed", "link_created": false });
+    if let Some(m) = minutes {
+        data["try_again_minutes"] = json!(m);
+    }
+    McpError::invalid_params(message, Some(data))
+}
+
+/// Settled blocks arrive in steps of several minutes where they are minutes old, so the wait can
+/// be a step longer than the age read now.
+fn minutes_until_settled(age_s: u64) -> u64 {
+    if age_s <= 60 {
+        1
+    } else {
+        age_s.div_ceil(60) + 5
+    }
+}
+
 /// The running code session, so a new link can end it.
 static ACTIVE: Mutex<Option<(tokio::task::JoinHandle<()>, PortalMailbox)>> = Mutex::new(None);
+
+/// What became of a link this process made. Codes only: never the link or a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkState {
+    Open,
+    Paired,
+    /// Over without a pairing: a refusal's code, `unused` or `relay_unreachable`.
+    Ended(&'static str),
+}
+
+/// The last link this process made, by its mailbox id.
+static LAST_LINK: Mutex<Option<([u8; 16], LinkState)>> = Mutex::new(None);
+
+fn set_last_link(mailbox: [u8; 16], state: LinkState) {
+    *LAST_LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((mailbox, state));
+}
+
+/// A new link ends the one still open. A link that paired stays "paired".
+fn replaced(l: ([u8; 16], LinkState), mailbox: [u8; 16]) -> ([u8; 16], LinkState) {
+    if l == (mailbox, LinkState::Open) {
+        (mailbox, LinkState::Ended("replaced"))
+    } else {
+        l
+    }
+}
+
+fn replace_last_link(mailbox: [u8; 16]) {
+    let mut last = LAST_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    *last = last.map(|l| replaced(l, mailbox));
+}
+
+const OTHER_PROCESS: &str = "Another Orbit process made the last link, and only that process can answer it. If it has ended, the page waits in vain. Make a new link and keep this same Orbit running until the browser is connected. If your app starts a new Orbit for every call, the link can't work there: tell the person so.";
+
+/// What became of the last link: `here` is this process's own, `on_disk` the code mailbox kept in
+/// the state folder while a link is open, with its expiry. `None`: no link is known.
+fn link_report(
+    here: Option<([u8; 16], LinkState)>,
+    on_disk: Option<([u8; 16], u64)>,
+    now: u64,
+) -> Option<serde_json::Value> {
+    if let Some((mailbox, until)) = on_disk
+        && here.is_none_or(|(mine, _)| mine != mailbox)
+    {
+        return Some(json!({
+            "state": "other_process", "expired": now >= until, "note": OTHER_PROCESS,
+        }));
+    }
+    Some(match here?.1 {
+        LinkState::Open => json!({ "state": "open" }),
+        LinkState::Paired => json!({ "state": "paired" }),
+        LinkState::Ended(why) => json!({ "state": "ended", "reason": why }),
+    })
+}
+
+pub(crate) fn last_link(state_dir: &std::path::Path) -> Option<serde_json::Value> {
+    let here = *LAST_LINK.lock().unwrap_or_else(|e| e.into_inner());
+    let on_disk = pairing::leftover_code(state_dir).map(|mb| (mb.m, mb.expires_at));
+    link_report(here, on_disk, unix_now())
+}
 
 /// The live owner check: owners read now through the reference connections.
 struct LiveOwners(Service);
@@ -78,6 +183,7 @@ impl Service {
         let previous = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some((task, mb)) = previous {
             task.abort();
+            replace_last_link(mb.m);
             let _ = setup.client().close_portal(&mb).await;
             pairing::forget_code(&state);
         }
@@ -98,6 +204,8 @@ impl Service {
         let check = LiveOwners(self.clone());
         let after = self.clone();
         let task_mb = mb.clone();
+        let mailbox = mb.m;
+        set_last_link(mailbox, LinkState::Open);
         let task_state = state.clone();
         let task = tokio::spawn(async move {
             let store_dir = task_state.clone();
@@ -108,6 +216,7 @@ impl Service {
                 &check,
                 move |p: &StoredPairing| {
                     crate::owner::portal_pairings::create(&store_dir, store_row(p))?;
+                    set_last_link(mailbox, LinkState::Paired);
                     // §4.1a(d): open the inbox and write the first snapshot now,
                     // beside the "paired" reply (the page then moves to the inbox).
                     let (svc, id) = (after.clone(), p.id.clone());
@@ -130,11 +239,15 @@ impl Service {
             // Codes only: never the link, the owner or the pairing's secret.
             match outcome {
                 Outcome::Paired { .. } => tracing::info!("portal: a browser was paired"),
-                Outcome::NotPaired { last } => tracing::info!(
-                    refusal = last.map(Refusal::code).unwrap_or("unused"),
-                    "portal: link ended without pairing"
-                ),
-                Outcome::RelayLost => tracing::info!("portal: link ended, relay unreachable"),
+                Outcome::NotPaired { last } => {
+                    let why = last.map(Refusal::code).unwrap_or("unused");
+                    set_last_link(mailbox, LinkState::Ended(why));
+                    tracing::info!(refusal = why, "portal: link ended without pairing");
+                }
+                Outcome::RelayLost => {
+                    set_last_link(mailbox, LinkState::Ended("relay_unreachable"));
+                    tracing::info!("portal: link ended, relay unreachable");
+                }
             }
         });
         *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((task, mb));
@@ -145,12 +258,16 @@ impl Service {
 #[tool_router(router = portal_link_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "LINK. Only when the person asks to see Orbit from a browser or another device: a one-time link that opens Orbit's view there (holdings and protection, with a pause). Give the link to the person exactly as returned and nothing else; it works once, for 10 minutes, and asks for a signature from a wallet that controls their Orbit wallet. Never offer it unprompted, never store or repeat it, and a new call ends the previous link. Paired browsers are listed, and can be ended, with portal_pairings or on the owner page."
+        description = "LINK. Only when the person asks to see Orbit from a browser or another device: a one-time link that opens Orbit's view there (holdings and protection, with a pause). Give the link to the person exactly as returned and nothing else; it works once, for 10 minutes, and asks for a signature from a wallet that controls their Orbit wallet. Only this same Orbit process can answer the link: keep it running until the browser is connected. If the page keeps waiting, portal_pairings says in `last_link` what became of it. Never offer it unprompted, never store or repeat it, and a new call ends the previous link. Paired browsers are listed, and can be ended, with portal_pairings or on the owner page."
     )]
     pub(crate) async fn portal_link(
         &self,
         Parameters(_args): Parameters<PortalLinkArgs>,
     ) -> Result<CallToolResult, McpError> {
+        // Before anything else, so a refusal leaves an earlier link as it is.
+        if let Some(why) = self.portal_unconfirmed().await {
+            return Err(not_confirmed(why));
+        }
         match self.portal_link_inner().await {
             Ok(link) => Ok(CallToolResult::success(vec![Content::text(
                 json!({
@@ -177,6 +294,8 @@ static LAST_REFRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refreshed {
     Sent,
+    /// The relay already holds a report that started later.
+    Older,
     /// The owner controls none of the Safes now, or seq ran out: the pairing ended.
     Ended,
     /// Owners unreadable, relay down, or too big: try at the next refresh.
@@ -411,62 +530,183 @@ impl Service {
         id: &str,
         receipts: Vec<crate::portal::snapshot::PauseReceipt>,
     ) -> (Refreshed, OnchainSeen) {
-        use crate::portal::snapshot;
         let state = self.settings().state_dir();
-        let now = unix_now();
-        let Ok(Some(v)) = crate::owner::portal_pairings::live(&state, id, now as i64) else {
+        let Ok(Some(v)) = crate::owner::portal_pairings::live(&state, id, unix_now() as i64) else {
             return (Refreshed::Later, OnchainSeen::default());
         };
         let Ok(row) = serde_json::from_value::<StoredPairing>(v) else {
             return (Refreshed::Later, OnchainSeen::default());
         };
-        let (Ok(owner), Some(s)) = (row.owner.parse(), secret_of(&row)) else {
+        let Ok(owner) = row.owner.parse::<alloy::primitives::Address>() else {
             return (Refreshed::Later, OnchainSeen::default());
-        };
-        let owned = match self.portal_owned_safes(owner).await {
-            Ok(o) if o.is_empty() => {
-                self.portal_end(&row).await;
-                return (Refreshed::Ended, OnchainSeen::default());
-            }
-            Ok(o) => o,
-            Err(()) => return (Refreshed::Later, OnchainSeen::default()),
         };
         let Some(setup) = self.relay_setup() else {
             return (Refreshed::Later, OnchainSeen::default());
         };
-        let Ok(inbox) =
-            PortalMailbox::inbox(&s, Some(row.inbox.t_o), row.expires_unix.max(0) as u64, now)
-        else {
-            return (Refreshed::Later, OnchainSeen::default());
-        };
-        let Ok(pass) = setup.pass(now).await else {
-            return (Refreshed::Later, OnchainSeen::default());
-        };
-        if setup
-            .client()
-            .open_portal(&inbox, &pass, now)
-            .await
-            .is_err()
-        {
-            return (Refreshed::Later, OnchainSeen::default());
-        }
-        let parts = crate::owner::portal_snapshot::parts(self, &owned, receipts).await;
-        let seen = onchain_seen(&parts);
-        let seq = match snapshot::next_seq(&state, &row.id) {
-            Ok(Some(seq)) => seq,
-            Ok(None) => {
-                self.portal_end(&row).await;
-                return (Refreshed::Ended, OnchainSeen::default());
+        let gather = async {
+            match self.portal_owned_safes(owner).await {
+                Ok(o) if o.is_empty() => Err(Refreshed::Ended),
+                Ok(o) => Ok(crate::owner::portal_snapshot::parts(self, &o, receipts).await),
+                Err(()) => Err(Refreshed::Later),
             }
-            Err(_) => return (Refreshed::Later, OnchainSeen::default()),
         };
-        let keys = crate::portal::keys::PairingKeys::from_secret(&s);
-        let Ok(body) = snapshot::seal(&keys, &inbox.m, &row.id, row.pv, seq, now, &parts) else {
-            return (Refreshed::Later, OnchainSeen::default());
-        };
-        match setup.client().write_o2p(&inbox, seq, &body, now).await {
-            Ok(_) => (Refreshed::Sent, seen),
-            Err(_) => (Refreshed::Later, OnchainSeen::default()),
+        let out = send_report(&setup, &state, &row, unix_now, gather).await;
+        if out.0 == Refreshed::Ended {
+            self.portal_end(&row).await;
         }
+        out
+    }
+}
+
+/// Number, gather, seal and upload one report. The number is taken before anything is read, so a
+/// report that started before a pause can never replace the one that shows the pause. `gather`
+/// says why there is no report when it has none.
+pub(crate) async fn send_report<T: Transport>(
+    setup: &Setup<T>,
+    state: &std::path::Path,
+    row: &StoredPairing,
+    clock: fn() -> u64,
+    gather: impl Future<Output = Result<Parts, Refreshed>>,
+) -> (Refreshed, OnchainSeen) {
+    use crate::portal::snapshot;
+    let nothing = |r| (r, OnchainSeen::default());
+    let started = clock();
+    let Some(s) = secret_of(row) else {
+        return nothing(Refreshed::Later);
+    };
+    let Ok(inbox) = PortalMailbox::inbox(
+        &s,
+        Some(row.inbox.t_o),
+        row.expires_unix.max(0) as u64,
+        started,
+    ) else {
+        return nothing(Refreshed::Later);
+    };
+    let seq = match snapshot::next_seq(state, &row.id) {
+        Ok(Some(seq)) => seq,
+        Ok(None) => return nothing(Refreshed::Ended),
+        Err(_) => return nothing(Refreshed::Later),
+    };
+    let parts = match gather.await {
+        Ok(p) => p,
+        Err(r) => return nothing(r),
+    };
+    let keys = crate::portal::keys::PairingKeys::from_secret(&s);
+    let Ok(body) = snapshot::seal(&keys, &inbox.m, &row.id, row.pv, seq, started, &parts) else {
+        return nothing(Refreshed::Later);
+    };
+    // A pairing that ends meanwhile has had its inbox deleted. `Err`: the store can't be read.
+    let live =
+        || crate::owner::portal_pairings::live(state, &row.id, clock() as i64).map(|r| r.is_some());
+    let written = upload(setup, &inbox, seq, &body, clock(), &live).await;
+    if matches!(live(), Ok(false)) {
+        let _ = setup.client().close_portal(&inbox).await;
+        return nothing(Refreshed::Later);
+    }
+    match written {
+        Some(Written::Stored) => (Refreshed::Sent, onchain_seen(&parts)),
+        // The page has the newer one; what this one read of the on-chain pause settles nothing.
+        Some(Written::Taken) => nothing(Refreshed::Older),
+        Some(Written::Gone) | None => nothing(Refreshed::Later),
+    }
+}
+
+/// Upload a sealed report. The inbox is opened, which needs a pass, only when the relay doesn't
+/// hold it: a new pairing, or a relay restart; never for a pairing that isn't `live` any more.
+/// `None`: not uploaded.
+async fn upload<T: Transport>(
+    setup: &Setup<T>,
+    inbox: &PortalMailbox,
+    seq: u32,
+    body: &[u8],
+    now: u64,
+    live: &(dyn Fn() -> std::io::Result<bool> + Sync),
+) -> Option<Written> {
+    match setup.client().write_o2p(inbox, seq, body, now).await.ok()? {
+        Written::Gone => {}
+        w => return Some(w),
+    }
+    let pass = setup.pass(now).await.ok()?;
+    if !matches!(live(), Ok(true)) {
+        return None;
+    }
+    setup.client().open_portal(inbox, &pass, now).await.ok()?;
+    setup.client().write_o2p(inbox, seq, body, now).await.ok()
+}
+
+#[cfg(test)]
+mod link_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_wallet_not_confirmed_yet_says_when_to_try_again() {
+        let said = |age| {
+            let e = not_confirmed(Unconfirmed::TooNew { settled_age_s: age });
+            let d = e.data.unwrap();
+            assert_eq!(d["code"], "wallet_not_confirmed");
+            assert_eq!(d["link_created"], false);
+            (e.message.to_string(), d["try_again_minutes"].as_u64())
+        };
+        let (m, n) = said(Some(1));
+        assert!(m.ends_with("in about 1 minute.") && n == Some(1), "{m}");
+        let (m, n) = said(Some(1_074));
+        assert!(m.ends_with("in about 23 minutes.") && n == Some(23), "{m}");
+        let (m, n) = said(None);
+        assert!(m.ends_with("half an hour.") && n == Some(30), "{m}");
+        let e = not_confirmed(Unconfirmed::Unread);
+        assert!(e.data.unwrap()["try_again_minutes"].is_null());
+    }
+
+    const MINE: [u8; 16] = [1; 16];
+    const OTHER: [u8; 16] = [2; 16];
+
+    fn state(
+        here: Option<([u8; 16], LinkState)>,
+        on_disk: Option<([u8; 16], u64)>,
+    ) -> serde_json::Value {
+        link_report(here, on_disk, 100).unwrap()
+    }
+
+    #[test]
+    fn a_link_of_this_process_says_how_it_stands() {
+        let mine = |s| Some((MINE, s));
+        assert_eq!(
+            state(mine(LinkState::Open), Some((MINE, 200))),
+            json!({ "state": "open" })
+        );
+        // The mailbox stays on disk for a while after a pairing.
+        assert_eq!(
+            state(mine(LinkState::Paired), Some((MINE, 200))),
+            json!({ "state": "paired" })
+        );
+        assert_eq!(
+            state(mine(LinkState::Ended("not_owner")), None),
+            json!({ "state": "ended", "reason": "not_owner" })
+        );
+        assert_eq!(link_report(None, None, 100), None);
+    }
+
+    #[test]
+    fn a_new_link_ends_only_one_still_open() {
+        assert_eq!(
+            replaced((MINE, LinkState::Open), MINE),
+            (MINE, LinkState::Ended("replaced"))
+        );
+        for state in [LinkState::Paired, LinkState::Ended("not_owner")] {
+            assert_eq!(replaced((MINE, state), MINE), (MINE, state));
+        }
+    }
+
+    #[test]
+    fn a_link_of_another_process_is_said_as_that() {
+        for here in [None, Some((MINE, LinkState::Open))] {
+            let v = state(here, Some((OTHER, 200)));
+            assert_eq!(v["state"], "other_process");
+            assert_eq!(v["expired"], false);
+        }
+        let v = state(None, Some((OTHER, 100)));
+        assert_eq!(v["expired"], true);
+        // Nothing of the mailbox itself.
+        assert!(!v.to_string().contains(&hex::encode(OTHER)));
     }
 }

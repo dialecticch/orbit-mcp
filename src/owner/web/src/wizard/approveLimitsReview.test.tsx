@@ -23,11 +23,11 @@ afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.unstub
 
 const pending={proposals:[{id:'p1',machine:'*global*',status:'pending',origin:'owner_console'}]};
 const proposal=(extra:Partial<Proposal>={})=>({id:'p1',rows:[{label:'Per-action cap',value:'$500.00'}],scope_matches:true,message_to_sign:'m',...extra}) as unknown as Proposal;
-async function approve(){
+async function approve(more:Partial<LiveSetupContext>={}){
  // A reviewed update already waits (owner_batch_ready), so nothing is prepared and the limits section is in view.
  const live={readiness:{chain:'base',machine:'base-safe',safe_address:address,credential_saved:true,can_generate:false,packages_ready:true,owner_batch_ready:true,
   mandate:{required:true,drafted:true,pending_proposal:true,answers_needed:false},module_wait:{chosen_seconds:120,question:'q',options_seconds:[120]}},
-  canRun:true,running:false,awaitingConfirmation:false,runError:null,registrationUnknown:false,run:vi.fn(),runAuto:vi.fn(),recheck:vi.fn(),checkRequestStatus:vi.fn(),backToPackages:vi.fn()} as unknown as LiveSetupContext;
+  canRun:true,running:false,awaitingConfirmation:false,runError:null,registrationUnknown:false,run:vi.fn(),runAuto:vi.fn(),recheck:vi.fn(),checkRequestStatus:vi.fn(),backToPackages:vi.fn(),...more} as unknown as LiveSetupContext;
  const transport={recoverBatch:vi.fn(async()=>null)} as unknown as ScopedSetupTransport;
  await act(async()=>{view=create(<SetupReview context={{chain:'base',chainId:8453,destination}} identity={null} live={live} transport={transport} onIdentity={vi.fn()} onVerified={vi.fn()}/>);});
  await flush();

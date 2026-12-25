@@ -13,7 +13,7 @@ import type {AgentControl} from './shellContext';
 import {useShell} from './shellContext';
 import {useHomeSummary,useSetupStatuses,type Read,type SetupStatuses} from './homeReads';
 import {termsPending} from './TermsAccept';
-import {isSetupItem,needsUnread,pageNeeds,protectionNeeds,protectionWord,wholeList,type NeedsYouAction,type NeedsYouItem} from './homeModel';
+import {isSetupItem,needsUnread,pageNeeds,protectionNeeds,protectionWord,setAside,wholeList,type NeedsYouAction,type NeedsYouItem} from './homeModel';
 import {NeedsYouCard} from './NeedsYouCard';
 import {OnchainSection,useOnchainPause} from './OnchainPause';
 import {NetworkCheckSection,useNetworkCheck} from './NetworkCheck';
@@ -112,6 +112,7 @@ export interface HomeViewProps {
  wallets?:{scope:SafeScope;name:string}[];
  /** A wallet shown here is connected, and Orbit can't confirm it is the user's: money is asked for only when another wallet can take it. */
  unconfirmed?:boolean;
+ /** The wallet chosen in the switcher isn’t set up with Orbit, while another one is. */ unused?:boolean;
  onNeed:(action:NeedsYouAction)=>void;
  onOpen:(item:SidebarItem)=>void;
  /** Something was decided, or Try again: read again. */
@@ -137,10 +138,11 @@ function Warn({children,onRetry,className='v-ov-warn'}:{children:ReactNode;onRet
 }
 
 /** Protection, one quiet line. Left out where a card below already says it's off. */
-function Guard({protection,count,oneSafe,agent,cardSaysOff,onOpen,onRetry}:{protection:ProtectionState;count:number;oneSafe:boolean;agent:AgentRunState|null;cardSaysOff:boolean;onOpen?:()=>void;onRetry?:()=>void}) {
+function Guard({unused,protection,count,oneSafe,agent,cardSaysOff,onOpen,onRetry}:{unused?:boolean;protection:ProtectionState;count:number;oneSafe:boolean;agent:AgentRunState|null;cardSaysOff:boolean;onOpen?:()=>void;onRetry?:()=>void}) {
  // With protection off nothing watches the agent, so "running" alone would read as all clear.
  const bare=protection==='off';
  const running=agent==='running'&&<span className="v-ov-phone" data-agent-unprotected={bare||undefined}><i className={bare?'v-mark':'v-mark ok'} aria-hidden="true"/>{bare?'Agent running without protection':'Agent running'}</span>;
+ if(unused)return <p className="v-ov-guard">{running}<span className="v-ov-phone"><i className="v-mark" aria-hidden="true"/>Not set up</span></p>;
  if(protection==='unread')return <Warn className="v-ov-guard warn" onRetry={onRetry}>Couldn’t check protection just now.</Warn>;
  if(protection==='off'&&cardSaysOff)return running?<p className="v-ov-guard">{running}</p>:null;
  if(protection==='on'||protection==='off')return <p className="v-ov-guard">{running}<button type="button" className="v-ov-guard-btn" data-protection={protection} onClick={onOpen}>
@@ -152,6 +154,10 @@ function Guard({protection,count,oneSafe,agent,cardSaysOff,onOpen,onRetry}:{prot
 function weekStart(p:ValuePoint):string {
  return p.at<=Date.now()/1000-6*86_400?`${usd(p.value,false)} a week ago`:`${usd(p.value,false)}, ${atText(p.at)}`;
 }
+/** Beside the note about the total, not instead of it: a wallet that is left out stays left out until it is set up. */
+export function TotalGaps({summary}:{summary:Pick<PortfolioSummary,'leftOut'|'transfers'>}) {
+ return <>{summary.transfers.length>0&&<Warn>{summary.transfers.join(' ')}</Warn>}{summary.leftOut.length>0&&<p className="v-ov-since" data-left-out>{summary.leftOut.join(' ')}</p>}</>;
+}
 function MoneyCard({portfolio,since,sinceNote,week,notSetUp,wallets=[],staleAt,onOpen}:Pick<HomeViewProps,'portfolio'|'since'|'sinceNote'|'week'|'notSetUp'|'wallets'|'staleAt'|'onOpen'>) {
  const [who,setWho]=useState<string|null>(null);
  const s=portfolio.value;
@@ -159,7 +165,8 @@ function MoneyCard({portfolio,since,sinceNote,week,notSetUp,wallets=[],staleAt,o
  const link=<p className="v-ov-go-line"><button type="button" className="v-link" onClick={()=>onOpen('portfolio')}>View portfolio</button></p>;
  if(!s&&portfolio.failed&&!notSetUp)return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}<Warn onRetry={portfolio.retry}>Couldn’t load your balances just now.</Warn></div></section>;
  if(!s&&!notSetUp)return <section className="v-card v-ov-money" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}<span className="v-ov-sk big"/><p className="v-ov-since" role="status">Reading your balances…</p></div><span className="v-ov-sk line"/></section>;
- const empty=notSetUp||(!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length);
+ if(s?.noTotal)return <section className="v-card v-ov-money alone" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}<div className="v-ov-big" data-total><span aria-label="Not available">–</span></div><p className="v-ov-since">{s.leftOut.join(' ')}</p></div></section>;
+ const empty=notSetUp||(!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length&&!s.leftOut.length&&!s.transfers.length);
  if(empty)return <section className="v-card" aria-labelledby="v-mh" data-home-section="portfolio">
   <div className="v-ov-money one"><div>{head}<div className="v-ov-big">$0.00</div><p className="v-ov-since">{notSetUp?'Your balances show here once your wallet is set up.':'Nothing here yet. When you add money to your wallet, it shows here.'}</p></div></div>
   {!notSetUp&&wallets.length>0&&<div className="v-ov-wallets">{wallets.map(w=><Row key={w.scope.safe} id={`add:${w.scope.safe}`} icon={<NetworkIcon chain={w.scope.chainId} name={w.name}/>} label={w.name} open={who===w.scope.safe} onToggle={()=>setWho(x=>x===w.scope.safe?null:w.scope.safe)}>
@@ -168,14 +175,15 @@ function MoneyCard({portfolio,since,sinceNote,week,notSetUp,wallets=[],staleAt,o
   </Row>)}</div>}
  </section>;
  const old=portfolio.old??null,stale=portfolio.stale??[];
- const approx=s!.approximate||s!.missing.length>0||stale.length>0;
- const note=old?(staleAt?<p className="v-ov-since">{`Last known value, from ${old}`}</p>:<Warn onRetry={portfolio.retry}>{`Couldn’t read your balances just now. This is the last known value, from ${old}.`}</Warn>)
+ const approx=s!.approximate||s!.missing.length>0||stale.length>0||s!.leftOut.length>0||s!.transfers.length>0;
+ const said=old?(staleAt?<p className="v-ov-since">{`Last known value, from ${old}`}</p>:<Warn onRetry={portfolio.retry}>{`Couldn’t read your balances just now. This is the last known value, from ${old}.`}</Warn>)
   :stale.length?<Warn onRetry={portfolio.retry}>{stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`).concat(unpricedSentences(s!)).join(' ')}</Warn>
   :s!.missing.length?<Warn onRetry={portfolio.retry}>{s!.missing.map(missingSentence).concat(unpricedSentences(s!)).join(' ')}</Warn>
   :s!.unpricedNames.length?<p className="v-ov-since">{unpricedSentences(s!).join(' ')}</p>
   :s!.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
-  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>
-  :sinceNote?<p className="v-ov-since" data-since-note>{sinceNote}</p>:null;
+  :since!=null&&!s!.transfers.length?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>
+  :sinceNote&&!s!.transfers.length?<p className="v-ov-since" data-since-note>{sinceNote}</p>:null;
+ const note=<>{said}<TotalGaps summary={s!}/></>;
  const big=<div className={old?'v-ov-big old':'v-ov-big'} data-total>{approx&&<><Glyph c="≈"/>{' '}</>}{money(s!.total,'USD')}</div>;
  const line=(week?.length??0)>=2?week!:null;
  if(!line)return <section className="v-card v-ov-money alone" aria-labelledby="v-mh" data-home-section="portfolio"><div>{head}{big}{note}</div>{link}</section>;
@@ -218,7 +226,7 @@ export function HomeView(props:HomeViewProps) {
  // With nothing else waiting, the heading says what the held card says, never "Nothing needs you." above it.
  const heldLine=heldOut.length?(heldOut[0].phase==='approving'?REVIEW_SENDING:heldOut[0].line):null;
  const down=portfolio.failed&&!portfolio.value&&needs.server===null&&needs.failed&&!notSetUp;
- const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length;
+ const s=portfolio.value,empty=!!s&&(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length&&!s.leftOut.length&&!s.transfers.length;
  const setupShown=!!setup&&!props.setupEmpty;
  const [lead,rest]=leadSentence({agent:agent.state,needs:needs.server===null&&!notSetUp?null:count,down,staleAt:down?null:props.staleAt??null,notSetUp,setupUnfinished:setupShown,setupUnread:!!props.setupUnread,unread:!!props.needsUnread,termsOpen:!!props.termsOpen,empty:empty&&!(props.unconfirmed&&!props.wallets?.length),held:heldLine});
  const stale=!!props.staleAt&&!down;
@@ -227,7 +235,7 @@ export function HomeView(props:HomeViewProps) {
  return <div className="v-overview v-ov" data-page="home">
   <h1 className="v-ov-h1">{lead}</h1>
   {rest&&<p className="v-ov-lede">{rest}</p>}
-  {!quiet&&<Guard protection={props.protection} count={props.safeCount??0} oneSafe={!!props.oneSafe} agent={agent.state} cardSaysOff={cardSaysOff} onOpen={props.onProtection} onRetry={props.onProtectionRetry}/>}
+  {!quiet&&<Guard unused={props.unused} protection={props.protection} count={props.safeCount??0} oneSafe={!!props.oneSafe} agent={agent.state} cardSaysOff={cardSaysOff} onOpen={props.onProtection} onRetry={props.onProtectionRetry}/>}
   {(down||stale)&&<p className="v-ov-do"><button type="button" className={down?'v-btn primary':'v-btn'} onClick={onChanged}>Try again</button></p>}
   {agent.error&&<p className="v-need-error" role="alert">{agent.error}</p>}
   {props.setupUnread&&lead!==SETUP_UNREAD&&<p className="v-muted v-small" role="status">{setupShown?SETUP_UNREAD:`${SETUP_UNREAD} It keeps trying.`}</p>}
@@ -265,7 +273,7 @@ export function overviewPageNeeds(scopes:SafeScope[],statuses:(OnboardingStatus|
  const rows:(OnboardingStatus|null)[]=statuses??scopes.map(()=>null);
  const done=scopes.map((s,i)=>completedSetupFor(rows[i],s));
  // Only a setup step still open makes the setup card (protection and the backup are their own items).
- const setupScope=scopes.find((s,i)=>rows[i]&&!done[i]&&!s.notConfirmed&&!protectionNeeds([s],[rows[i]]).length&&openSetupStep(rows[i],s)!=='backup');
+ const setupScope=scopes.find((s,i)=>rows[i]&&!done[i]&&!s.notConfirmed&&!setAside(s,scopes)&&!protectionNeeds([s],[rows[i]]).length&&openSetupStep(rows[i],s)!=='backup');
  const setupChain=noSafes?onboardingChain:setupScope?.chain??null;
  const items=pageNeeds({scopes,statuses:rows,setupDone:done,noSafes}).filter(i=>keepSetup||!(setupChain&&isSetupItem(i)));
  return {items,setupScope,setupChain,rows};
@@ -319,8 +327,10 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
  const history=useValueHistory(inScope,'week',{active:!noSafes&&!!scoped,hyperliquid:!!scoped&&countsHyperliquid(scoped)});
  const at=(sc:SafeScope)=>rows[scopes.findIndex(x=>x.safe===sc.safe)]??null;
  const covered=scope?[scope]:scopes;
- const offAt=covered.find(sc=>{const p=at(sc)?.protection;return !!p&&p.ready!==true;});
- const line=pageProtection(s,statuses,covered.map(at),scope);
+ // A wallet that isn’t set up is watched by nobody; it says nothing about the protection of the others.
+ const watched=covered.filter(sc=>!setAside(sc,scopes));
+ const offAt=watched.find(sc=>{const p=at(sc)?.protection;return !!p&&p.ready!==true;});
+ const line=watched.length?pageProtection(s,statuses,watched.map(at),scope):null;
  // Every network, whatever Safe is chosen: the lift covers every paused network.
  const onchain=useOnchainPause(agent.state,summary.retry);
  const network=useNetworkCheck(agent.state,summary.retry);
@@ -347,7 +357,8 @@ export function HomePage({scopes,scope,onNeed,onOpen,noSafes,onboardingChain=nul
   agent={agent} protection={line?.state??null}
   onProtection={()=>{const target=offAt??scope??scopes[0];onNeed({kind:'open',to:'protection',...(target?{scope:target}:{})});}}
   onProtectionRetry={()=>{statuses.retry();summary.retry();}}
-  safeCount={line?.state==='on'?line.count:covered.length} oneSafe={!!scope}
+  safeCount={line?.state==='on'?line.count:watched.length} oneSafe={!!scope}
+  unused={!!scope&&setAside(scope,scopes)}
   unconfirmed={covered.some(sc=>scopes.some(x=>x.safe===sc.safe&&x.notConfirmed))}
   wallets={covered.filter(sc=>completedSetupFor(at(sc),sc)&&!scopes.some(x=>x.safe===sc.safe&&x.notConfirmed)).map(sc=>({scope:sc,name:chainName(sc.chain)}))}
   notSetUp={noSafes} names={names}

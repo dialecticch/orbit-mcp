@@ -15,9 +15,28 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub struct OperatorGuardianFundingArgs {
     pub identity: crate::watchdog_settings::Identity,
+    /// Required: the `plan_id` from the answer of prepare_operator_guardian_funding.
     #[schemars(with = "crate::tools::arg_schema::Bytes32")]
-    pub plan_id: alloy::primitives::B256,
+    pub plan_id: Option<alloy::primitives::B256>,
 }
+
+#[cfg(feature = "write")]
+impl OperatorGuardianFundingArgs {
+    fn plan(&self) -> Result<alloy::primitives::B256, McpError> {
+        self.plan_id.ok_or_else(|| {
+            McpError::invalid_params(
+                "plan_id is missing. It's in the answer of prepare_operator_guardian_funding. \
+                 Without such a plan there is no transfer to look up; health_check shows the \
+                 guardian's gas.",
+                Some(serde_json::json!({
+                    "code": "plan_id_missing", "retry": false,
+                    "comes_from": "prepare_operator_guardian_funding", "see_also": "health_check",
+                })),
+            )
+        })
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GasTopUpArgs {
@@ -475,7 +494,7 @@ impl Service {
         ))]))
     }
     #[tool(
-        description = "SIGNS AND MAY BROADCAST. Enable protection with the exact plan revision get_protection_plan shows. When that plan names already_approved_by (the owner's executed setup or spending plan covers it), follow its next without asking again (under a spending plan, run_funding_plan pays the guardian first and enable then needs no money); otherwise only after the owner's explicit review of this exact plan revision, Safe, source, guardian, amount, conversion and total fee budget. Retains normal signed permissions and policy approval; bounds every funding step and operator reserve. Exact receipt recovery prevents duplicate funding. Starts monitoring only after guardian funding is verified; only a fresh matching daemon cycle establishes completion. Name the Safe with safe; expected_safe and expected_chain_id are optional checks."
+        description = "SIGNS AND MAY BROADCAST. Enable protection with the exact plan revision get_protection_plan shows. A plan's offer is a new payment in place of an open one: the user has to see its new amount and say yes first, and only then is it enabled, with its revision and replaces. When that plan names already_approved_by (the owner's executed setup or spending plan covers it), follow its next without asking again (under a spending plan, run_funding_plan pays the guardian first and enable then needs no money); otherwise only after the owner's explicit review of this exact plan revision, Safe, source, guardian, amount, conversion and total fee budget. Retains normal signed permissions and policy approval; bounds every funding step and operator reserve. Exact receipt recovery prevents duplicate funding. Starts monitoring only after guardian funding is verified; only a fresh matching daemon cycle establishes completion. Name the Safe with safe; expected_safe and expected_chain_id are optional checks."
     )]
     pub(crate) async fn enable_guardian_protection(
         &self,
@@ -527,8 +546,9 @@ impl Service {
         &self,
         Parameters(args): Parameters<OperatorGuardianFundingArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let plan_id = args.plan()?;
         let ctx = self.pipeline();
-        let value = crate::writes::guardian_funding::status(&ctx, args.plan_id, &args.identity)
+        let value = crate::writes::guardian_funding::status(&ctx, plan_id, &args.identity)
             .await
             .map_err(error)?;
         if !crate::writes::guardian_funding::same_context(&ctx, &self.pipeline(), &args.identity) {
@@ -545,18 +565,19 @@ impl Service {
         &self,
         Parameters(args): Parameters<OperatorGuardianFundingArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let plan_id = args.plan()?;
         let ctx = self.pipeline();
         let before = ctx.clone();
-        let value =
-            crate::writes::guardian_funding::execute(ctx, args.plan_id, &args.identity, || {
-                crate::writes::guardian_funding::same_context(
-                    &before,
-                    &self.pipeline(),
-                    &args.identity,
-                )
-            })
-            .await
-            .map_err(error)?;
+        let value = crate::writes::guardian_funding::execute(ctx, plan_id, &args.identity, || {
+            crate::writes::guardian_funding::same_context(&before, &self.pipeline(), &args.identity)
+        })
+        .await
+        .map_err(|why| {
+            let code = super::protection_tools::earlier_top_up_code(&why);
+            let mut e = error(why);
+            e.data = code.map(|c| serde_json::json!({"code": c}));
+            e
+        })?;
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &value,
         ))]))
@@ -575,7 +596,7 @@ impl Service {
         ))]))
     }
     #[tool(
-        description = "LOCAL PROCESS RESTART. Only after explicit user review of the exact watchdog instance, saved revision and current RPC revision. Requests a cooperative stop at a durable poll boundary, preserves all covered Safes/keys/settings/checkpoints, refreshes configured RPC snapshots, then starts through the existing verified watchdog startup flow. When a service (systemd/launchd) runs the watchdog it saves the same checked refresh, never stops or starts a process, and answers code supervised with unit, config_refreshed and the restart step for that service. No forced kill, transaction signing or funding. Pending stop/start and unavailable legacy process stay unverified; only a fresh exact cycle proves protection. Pass get_watchdog_settings restart.call_args exactly as given (safe, expected_safe, expected_chain_id, expected_revision, expected_rpc_revision, expected_instance_id); never the nested restart.review."
+        description = "LOCAL PROCESS RESTART. Only after explicit user review of the exact watchdog instance, saved revision and current RPC revision. Requests a cooperative stop at a durable poll boundary, preserves all covered Safes/keys/settings/checkpoints, refreshes configured RPC snapshots, then starts through the existing verified watchdog startup flow. An old process that stops late is waited for by Orbit itself (status stop_pending): don't call again. Never starts what the user turned off (status turned_off). When a service (systemd/launchd) runs the watchdog it saves the same checked refresh, never stops or starts a process, and answers code supervised with unit, config_refreshed and the restart step for that service. No forced kill, transaction signing or funding. Pending stop/start and unavailable legacy process stay unverified; only a fresh exact cycle proves protection. Pass get_watchdog_settings restart.call_args exactly as given (safe, expected_safe, expected_chain_id, expected_revision, expected_rpc_revision, expected_instance_id); never the nested restart.review."
     )]
     pub(crate) async fn restart_watchdog(
         &self,
@@ -617,48 +638,15 @@ impl Service {
                 "Install the complete matching Orbit release before restarting its watchdog; the current process was not stopped",
             ));
         }
-        let settings = self.settings();
-        let ready = crate::watchdog_restart::stop_and_refresh(&settings, &args, || self.settings())
-            .await
-            .map_err(error)?;
-        if !ready {
-            return Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                &serde_json::json!({
-                    "status":"stop_pending","completion_confirmed":false,"identity":args.identity,
-                    "call_args":crate::watchdog_restart::flat_review(&args),
-                    "next":"The exact watchdog is finishing its current poll/action. Retry restart_watchdog with call_args exactly as given; do not force-stop it or launch a duplicate."
-                }),
-            ))]));
+        #[cfg(not(feature = "write"))]
+        {
+            Err(error(
+                "Restarting protection requires the write-enabled Orbit; nothing was stopped",
+            ))
         }
-        self.start_after_restart(&args.identity).await
-    }
-    /// The start at the end of a restart, after the old process stopped. Bounded: a start that gives
-    /// no answer in time answers not_answering with completion_confirmed false, instead of holding
-    /// the restart (and the send lock it holds) open.
-    pub(crate) async fn start_after_restart(
-        &self,
-        identity: &crate::watchdog_settings::Identity,
-    ) -> Result<CallToolResult, McpError> {
-        let args = super::PrepareWatchdogArgs {
-            machine: Some(identity.safe.clone()),
-            expected_safe: Some(identity.expected_safe),
-            expected_chain_id: Some(identity.expected_chain_id),
-        };
-        match self.prepare_watchdog_within(args).await {
-            Some(started) => started,
-            None => {
-                let mut value =
-                    super::protection_tools::watchdog_not_answering(serde_json::json!({
-                        "safe": identity.safe,
-                        "expected_safe": identity.expected_safe,
-                        "expected_chain_id": identity.expected_chain_id,
-                    }));
-                value["completion_confirmed"] = serde_json::json!(false);
-                value["identity"] = serde_json::json!(identity);
-                Ok(CallToolResult::success(vec![Content::text(json_pretty(
-                    &value,
-                ))]))
-            }
+        #[cfg(feature = "write")]
+        {
+            self.restart_and_start(args, _guard).await
         }
     }
     #[tool(
@@ -844,6 +832,8 @@ mod protection_refusal_tests {
         );
         let other = super::protection_refusal("Something else".into(), 1, None);
         assert_eq!(other.message, "Something else");
+        let words = crate::tools::protection_tools::waiting_for_gas_words(999);
+        assert!(words.contains("gas on HyperEVM."), "{words}");
     }
 
     /// While the plan's guardian line waits on the agent wallet's gas, the refusal
@@ -1005,5 +995,33 @@ mod legacy_amount_tests {
         let untouched = pair.clone();
         gas::sync_legacy_amounts(&mut pair, Some(op), None);
         assert_eq!(pair, untouched);
+    }
+}
+
+#[cfg(all(test, feature = "write"))]
+mod guardian_plan_id_tests {
+    use super::*;
+
+    /// Without a plan_id, the refusal says which tool gives it.
+    #[test]
+    fn a_missing_plan_id_says_where_it_comes_from() {
+        let mut args = OperatorGuardianFundingArgs {
+            identity: crate::watchdog_settings::Identity {
+                safe: "demo".into(),
+                expected_safe: alloy::primitives::Address::ZERO,
+                expected_chain_id: 1,
+            },
+            plan_id: None,
+        };
+        let refused = args.plan().unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("prepare_operator_guardian_funding"),
+            "{refused:?}"
+        );
+        assert_eq!(refused.data.unwrap()["code"], "plan_id_missing");
+        args.plan_id = Some(alloy::primitives::B256::ZERO);
+        assert_eq!(args.plan().unwrap(), alloy::primitives::B256::ZERO);
     }
 }

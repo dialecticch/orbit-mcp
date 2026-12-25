@@ -324,9 +324,16 @@ pub fn overview(settings: &Settings, identity: &Identity) -> Result<serde_json::
             crate::tools::stuck_words(&crate::kit_chain::display_name(chain), &identity.safe)
         });
     let after_restart = crate::watchdog_autostart::after_restart(&settings.state_dir());
+    let turned_off = crate::watchdog_autostart::turned_off_words(&settings.state_dir()).is_some();
+    let mut restart = crate::watchdog_restart::review(settings, identity, bytes.as_deref());
+    restart["progress"] = crate::watchdog_restart::progress::status(
+        &settings.state_dir(),
+        chrono::Utc::now().timestamp(),
+    );
     let mut value = serde_json::json!({
         "rpc_settings":rpc_settings,
-        "restart":crate::watchdog_restart::review(settings,identity,bytes.as_deref()),
+        "restart":restart,
+        "turned_off":turned_off,
         "identity":identity,"scope":expected,"configured":cfg.is_some(),"scope_configured":covered,
         "desired_revision":desired,"applied_revision":cycle.as_ref().filter(|_|live).map(|c|&c.config_digest),
         "application":if applied {"applied"} else if cfg.is_some(){"unverified"} else {"not_configured"},

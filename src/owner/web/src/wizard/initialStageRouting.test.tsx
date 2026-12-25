@@ -9,10 +9,10 @@ const fixture=vi.hoisted(()=>({rail:null as WizardState|null,status:null as Onbo
 vi.mock('./useRail',()=>({useRail:()=>({rail:fixture.rail,env:{outcome:'rail',chain:'hyperevm',rail:fixture.rail},checking:false,paused:false,setPaused:vi.fn(),recheck:vi.fn(),lastSeen:0})}));
 vi.mock('./useSetupStatus',()=>({useSetupStatus:()=>({data:fixture.status,error:null})}));
 const unknown:Stage={id:'proposer_set',label:'Proposer',authority:'auto',status:{kind:'could_not_observe',why:'Safe has not been deployed',actor:'kit'}};
-function render(current:Stage,operator:string|null='0x'+'1'.repeat(40),proposer:Stage=unknown,complete=false,setupScope?:WizardState['setupScope'],extra:Partial<WizardIntegration>={}){
+function render(current:Stage,operator:string|null='0x'+'1'.repeat(40),proposer:Stage=unknown,complete=false,setupScope?:WizardState['setupScope'],extra:Partial<WizardIntegration>={},chain='hyperevm'){
  fixture.rail={current_stage_id:current.id,complete,operator,safe:null,tier:null,first_swap:null,payment_modes:['operator_pays'],stages:current.id==='proposer_set'?[current]:[current,proposer],...(setupScope?{setupScope}:{})};
  const integration:WizardIntegration={key:'isolated-fresh-setup',gather:vi.fn(()=> <h2>Required setup inputs</h2>),review:vi.fn(live=><h2>{live.registrationUnknown?'Review: registration unknown':'Review: registration observed'}</h2>),afterExecution:vi.fn(()=> <h2>Protection</h2>),run:vi.fn(),...extra};
- const page=renderToStaticMarkup(<LiveWizard chain="hyperevm" token="test" presets={{unavailable:'Fixture'}} integration={integration}/>);
+ const page=renderToStaticMarkup(<LiveWizard chain={chain} token="test" presets={{unavailable:'Fixture'}} integration={integration}/>);
  return {page,integration};
 }
 beforeEach(()=>{fixture.status={recovery_backup:{required:true,saved_by_user:true}} as OnboardingStatus;});
@@ -21,8 +21,9 @@ describe('fresh integrated wizard with a later unknown proposer read',()=>{
   const {page,integration}=render({id,label:id,authority:'auto',status:{kind:'pending'}});
   expect(page).toContain('Required setup inputs');expect(integration.review).not.toHaveBeenCalled();expect(integration.run).not.toHaveBeenCalled();
  });
+ const fund:Stage={id:'operator_ready',label:'Fund operator',authority:'auto',status:{kind:'waiting',on:'Fund native gas',actor:'user'}};
  it('keeps the required operator funding screen',()=>{
-  const {page,integration}=render({id:'operator_ready',label:'Fund operator',authority:'auto',status:{kind:'waiting',on:'Fund native gas',actor:'user'}});
+  const {page,integration}=render(fund,undefined,undefined,undefined,undefined,undefined,'base');
   expect(page).toContain('data-stop="fund"');expect(page).not.toContain('Setup stages');expect(page).not.toContain('Transaction details');expect(integration.review).not.toHaveBeenCalled();expect(integration.run).not.toHaveBeenCalled();
  });
  it.each(['operator_ready','safe_deployed','module_deployed','ownership_transferred'])('allows the actual %s stop to resume without treating later uncertainty as missing registration',id=>{
@@ -63,7 +64,6 @@ it('keeps existing-key backup recovery ahead of reconnecting the signer',()=>{
  const {page}=render({id:'operator_ready',label:'Wallet',authority:'auto',status:{kind:'could_not_observe',why:'No active signer',actor:'kit'}},null);
  expect(page).toContain('data-stop="recovery"');expect(page).not.toContain('create-operator-keystore');expect(page).not.toContain('Reconnecting your agent wallet');
 });
-
 
 describe('executed setup activation routing',()=>{
  it.each([

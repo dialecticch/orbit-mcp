@@ -71,6 +71,17 @@ it('leaves “Finishing your setup.”, stops the 4 s re-checks, and Try again s
  expect(enable).not.toHaveBeenCalled();
 });
 
+it('a Try again that Orbit refuses shows its sentence until the next try starts',async()=>{
+ let release!:()=>void;
+ const startAgain=vi.fn().mockRejectedValueOnce(Object.assign(new Error('boom'),{body:{data:{owner_words:'Orbit’s own sentence.'}}})).mockImplementationOnce(()=>new Promise<void>(r=>{release=r;}));
+ await mount({plan:vi.fn(async()=>failed),enable:vi.fn(async()=>{}),startAgain});
+ await act(async()=>{await button(START_FAILED_RETRY)!.props.onClick();});await flush();
+ expect(text()).toContain('Orbit’s own sentence.');expect(text()).not.toContain('boom');
+ await act(async()=>{void button(START_FAILED_RETRY)!.props.onClick();});
+ expect(text()).not.toContain('Orbit’s own sentence.');expect(text()).toContain(START_FAILED_LINE);
+ await act(async()=>release());await flush();
+});
+
 it('a Try again that fails stays quiet and shows the card again',async()=>{
  const startAgain=vi.fn(async()=>{throw new Error('boom');});
  await mount({plan:vi.fn(async()=>failed),enable:vi.fn(async()=>{}),startAgain});

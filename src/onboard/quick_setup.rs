@@ -707,14 +707,25 @@ pub fn step_verdict(
     }
 }
 
-/// The factory's live CREATE2 preimage, for a prediction made outside the step
+/// The factory's CREATE2 preimage, asked once per connection (`read_cache::proxy_code`).
+async fn creation_code<P: alloy::providers::Provider>(
+    provider: &P,
+) -> Result<alloy::primitives::Bytes, alloy::contract::Error> {
+    crate::chain::read_cache::proxy_code(provider, async {
+        ISafeProxyFactoryRead::new(super::deploy::SAFE_PROXY_FACTORY, provider)
+            .proxyCreationCode()
+            .call()
+            .await
+    })
+    .await
+}
+
+/// The factory's CREATE2 preimage, for a prediction made outside the step
 /// check (`onboard::predicted_safe`).
 pub async fn proxy_creation_code<P: alloy::providers::Provider>(
     provider: &P,
 ) -> Result<Vec<u8>, String> {
-    ISafeProxyFactoryRead::new(super::deploy::SAFE_PROXY_FACTORY, provider)
-        .proxyCreationCode()
-        .call()
+    creation_code(provider)
         .await
         .map(|b| b.to_vec())
         .map_err(|_| "the Safe factory couldn't be read".to_string())
@@ -759,7 +770,7 @@ pub async fn operator_funding(
     use alloy::providers::Provider as _;
     match (
         provider.get_balance(operator).await,
-        provider.get_gas_price().await,
+        crate::setup::going_fee_per_gas(provider).await,
     ) {
         (Ok(b), Ok(price)) if crate::onboard::funding::reserves(price).is_some() => {
             let (required, _) = crate::onboard::funding::reserves(price).unwrap();
@@ -868,8 +879,8 @@ pub fn gas_ask_for_the_owner(chain_name: &str, funding: &serde_json::Value) -> O
     if offer["funding_plan"] == true && offer["funding_plan_top_up"] == true {
         return None;
     }
-    // Orbit may be able to move it itself in a minute.
-    if offer["reason"] == "route_price_pending" {
+    // Orbit may be able to move it itself in a minute, or gas may already be on its way.
+    if offer["reason"] == "route_price_pending" || offer["reason"] == "by_hand_unread" {
         return None;
     }
     direct_gas_ask_words(chain_name, funding)
@@ -1025,8 +1036,20 @@ pub fn fund_the_operator_from(chain_name: &str, funding: &serde_json::Value) -> 
             .as_str()
             .map(|id| format!(" with plan_id={id}"))
             .unwrap_or_default();
+        if offer["may_still_arrive"] == true
+            && let Some(send) = direct_gas_ask_words(chain_name, funding)
+        {
+            return format!(
+                "Relay couldn't deliver the agent's gas to {network} yet; it may still arrive or be refunded, so Orbit doesn't send more for up to an hour. Tell the user they can wait, or go on now by sending the gas themselves: \"{send}\" While waiting, call `get_gas_send_status`{plan}; once there is enough gas in the wallet, run `run_quick_setup` again."
+            );
+        }
         return format!(
-            "A gas transfer from the agent's own wallet to {network} is already on its way, so nothing new is sent. Call `get_gas_send_status`{plan} until it says delivered, refunded or failed, then run `run_quick_setup` again; after a refund Orbit offers the transfer again."
+            "A gas transfer from the agent's own wallet to {network} is already on its way, so nothing new is sent. Call `get_gas_send_status`{plan} until it says delivered, refunded or failed_for_good, then run `run_quick_setup` again; after a refund Orbit offers the transfer again."
+        );
+    }
+    if needed && offer["reason"] == "by_hand_unread" {
+        return format!(
+            "Orbit can't read who sends the network fees on {network}, and some may already be on their way, so ask the user to send nothing yet. Ask them to open the owner page and choose there again to send the fees themselves: Orbit then checks what is on its way and says whether to send. Then run `run_quick_setup` again."
         );
     }
     if needed && offer["funding_plan"] == true && offer["funding_plan_top_up"] == true {
@@ -1220,15 +1243,13 @@ pub async fn chain_says_after_receipt(
     chain_says_with_code(provider, state, seed, chain, &code, None, receipt).await
 }
 
-/// The Safe proxy factory's `proxyCreationCode()`, read live (see [`chain_says`]).
-/// One status call reads it once and hands it to every step's
-/// [`chain_says_with_code`]; it is never kept past that call.
+/// The Safe proxy factory's `proxyCreationCode()` (see [`chain_says`]). One status call takes it
+/// once and hands it to every step's [`chain_says_with_code`]; between calls only the pinned code
+/// is kept.
 pub async fn factory_creation_code(
     provider: &crate::chain::provider::RootProvider,
 ) -> Result<alloy::primitives::Bytes, String> {
-    ISafeProxyFactoryRead::new(crate::onboard::deploy::SAFE_PROXY_FACTORY, provider)
-        .proxyCreationCode()
-        .call()
+    creation_code(provider)
         .await
         .map_err(|e| format!("could not read proxyCreationCode() from the Safe proxy factory: {e}"))
 }
@@ -5120,5 +5141,41 @@ mod carried_keys_tests {
             "A's markers never reach B"
         );
         assert_eq!(carried_replan_keys(&r, a).len(), 2, "A keeps its own");
+    }
+}
+
+/// Before a Safe is created the agent's wallet must hold what its sends really cost: base fee and
+/// tip. `eth_gasPrice` alone let a wallet pass that couldn't pay once people paid tips.
+#[cfg(test)]
+mod operator_funding_tip_tests {
+    use super::{OperatorFunding, operator_funding};
+    use alloy::primitives::{Address, U256};
+    use alloy::providers::{Provider as _, ProviderBuilder, mock::Asserter};
+
+    async fn judged(balance: U256, tip: u64) -> OperatorFunding {
+        let a = Asserter::new();
+        a.push_success(&balance);
+        a.push_success(&U256::from(100_000_000u64));
+        a.push_success(
+            &serde_json::json!({"oldestBlock": "0x1", "gasUsedRatio": [0.5],
+            "baseFeePerGas": ["0x5f5e100", "0x5f5e100"], "reward": [[format!("{tip:#x}")]]}),
+        );
+        let p = ProviderBuilder::default().connect_mocked_client(a).erased();
+        operator_funding(&p, Address::repeat_byte(1)).await
+    }
+
+    #[tokio::test]
+    async fn a_wallet_that_only_covers_the_base_fee_is_short_when_tips_are_paid() {
+        let (enough, _) = crate::onboard::funding::reserves(100_000_000).unwrap();
+        assert_eq!(judged(enough, 0).await, OperatorFunding::Funded(enough));
+        assert_eq!(
+            judged(enough, 2_000_000_000).await,
+            OperatorFunding::Unfunded
+        );
+        let (more, _) = crate::onboard::funding::reserves(2_100_000_000).unwrap();
+        assert_eq!(
+            judged(more, 2_000_000_000).await,
+            OperatorFunding::Funded(more)
+        );
     }
 }

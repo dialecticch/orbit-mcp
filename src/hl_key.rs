@@ -50,6 +50,32 @@ fn numbers(state_dir: &Path, safe: Address) -> Vec<u32> {
     out
 }
 
+/// Whether there is a key file for this Safe, usable or not: a copy may trade for it. The
+/// install-wide key isn't asked about: it says nothing about one Safe. An error when the Safe's
+/// folder can't be read.
+#[cfg(feature = "write")]
+pub fn has_key_file(state_dir: &Path, safe: Address) -> std::io::Result<bool> {
+    let absent = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    let entries = match std::fs::read_dir(safe_dir(state_dir, safe)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        match std::fs::symlink_metadata(entry?.path().join("hyperliquid.json")) {
+            Ok(_) => return Ok(true),
+            Err(e) if absent(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// The public address a key file records, read without its passphrase. `None` before it exists, and
 /// for one whose passphrase file is missing (it can't sign).
 fn usable(path: &Path) -> Option<Address> {

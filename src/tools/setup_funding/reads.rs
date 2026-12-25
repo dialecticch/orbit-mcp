@@ -376,7 +376,9 @@ impl<'a> Reading<'a> {
     pub async fn chain_id(&mut self, until: Instant) -> Result<u64, Unread> {
         let p = self.provider;
         self.insist(until, || async move {
-            p.get_chain_id().await.map_err(|e| why_rpc(&e))
+            crate::chain::read_cache::chain_id(p)
+                .await
+                .map_err(|e| why_rpc(&e))
         })
         .await
     }

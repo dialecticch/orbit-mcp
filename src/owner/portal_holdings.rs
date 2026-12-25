@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 
 use alloy::primitives::Address;
 
-use crate::portal::snapshot::{Holding, HoldingKind, Holdings, NotRead, Priced};
+use crate::bridges::transfer_check::TransferCheck;
+use crate::portal::snapshot::{Holding, HoldingKind, Holdings, NotRead, Priced, WalletCheck};
+use crate::portfolio::left_out::LeftOut;
 use crate::portfolio::{
     ORACLE_REFERENCE_CURRENCY, PortfolioDoc, PositionEntry, Signed, TRANSFERS_UNREADABLE,
     VALUATION_ACCOUNTING, VALUATION_RECEIPT_TOKEN, VALUATION_UNPRICED,
@@ -34,10 +36,15 @@ pub(crate) struct WalletReading {
     pub hyperliquid: Option<HlReading>,
     /// When Orbit last moved money between Hyperliquid and this wallet.
     pub moved: Option<i64>,
+    /// Not set up with Orbit: named beside the total, never a missing reading.
+    pub left_out: Option<LeftOut>,
+    pub transfer_check: Option<TransferCheck>,
 }
 
 pub(crate) async fn gather(service: &Service, owned: &[String], now: i64) -> Holdings {
     let machines = service.settings().machines.clone();
+    let left_out = service.left_out_wallets();
+    let checks = service.transfer_checks();
     let mut seen = BTreeSet::new();
     let mut wallets = Vec::new();
     // An owned name first, so a second name for the same wallet can't hide it.
@@ -61,6 +68,8 @@ pub(crate) async fn gather(service: &Service, owned: &[String], now: i64) -> Hol
             moved: on_hyperevm
                 .then(|| last_move(&service.pipeline().indexer, cfg.safe))
                 .flatten(),
+            left_out: left_out.iter().find(|l| l.safe == *name).cloned(),
+            transfer_check: checks.get(name).copied(),
         });
     }
     holdings(&wallets, now)
@@ -201,6 +210,8 @@ pub(crate) fn holdings(wallets: &[WalletReading], now: i64) -> Holdings {
         v: 1,
         rows: Vec::new(),
         not_read: Vec::new(),
+        left_out: Vec::new(),
+        transfer_checks: Vec::new(),
         more: 0,
         complete: true,
     };
@@ -217,6 +228,19 @@ pub(crate) fn holdings(wallets: &[WalletReading], now: i64) -> Holdings {
             account,
             what,
         };
+        if let Some(check) = w.transfer_check {
+            out.transfer_checks.push(WalletCheck {
+                chain,
+                safe: safe.clone(),
+                state: check,
+            });
+            out.complete = false;
+        }
+        if let Some(left_out) = &w.left_out {
+            out.complete &= !left_out.leaves_a_gap();
+            out.left_out.push(left_out.clone());
+            continue;
+        }
         let apart = apart(w, now);
         out.complete &= !apart.wallet_old && !apart.hyperliquid_old;
         match w.doc.as_ref().filter(|_| !apart.wallet_out) {
@@ -391,6 +415,17 @@ fn wallet_rows(
         out.rows.push(r);
     }
     for b in &doc.bridges_in_flight {
+        // Counted at the Safe that received it: no second line with 0. Only if the reading of
+        // that network on this page is older does the line stay, with the amount.
+        let there = b.counted_there.as_ref();
+        if there.is_some_and(|there| {
+            !wallets.iter().any(|w| {
+                w.chain == Some(b.dest_chain_id)
+                    && w.doc.as_ref().is_some_and(|d| d.block < there.block)
+            })
+        }) {
+            continue;
+        }
         let mut r = row(
             format!("transfer:{}", b.op_id.to_ascii_lowercase()),
             HoldingKind::InTransit,
@@ -400,7 +435,7 @@ fn wallet_rows(
             ),
         );
         r.counted = transit_counts(wallets, doc, &b.op_id, b.dest_chain_id);
-        valued(&mut r, b.value_raw, None);
+        valued(&mut r, there.map(|t| t.value).or(b.value_raw), None);
         out.rows.push(r);
     }
     // A reading that contradicts itself is shown, never added (web `displayEligible`).

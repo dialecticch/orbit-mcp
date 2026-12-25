@@ -344,7 +344,11 @@ pub(crate) async fn attach_with<F, Fut>(
             }
             None => (CollectState::None, None),
         };
-        p.display.collect = Some(super::status(state, &label, action.as_deref()));
+        let status = super::status(state, &label, action.as_deref());
+        p.display.collect = Some(super::with_lower_value_note(
+            status,
+            crate::pipeline::pays_the_lower_value(ctx, machine, &p.position_id),
+        ));
     }
 }
 

@@ -2,7 +2,8 @@
 #![cfg(feature = "write")]
 use alloy::primitives::Address;
 use orbit_mcp::watchdog_restart::{
-    DaemonControl, RestartArgs, acknowledged_stop, review, stop_and_refresh,
+    Asked, DaemonControl, RestartArgs, acknowledged_stop, ask_to_stop, has_stopped, review,
+    save_reviewed,
 };
 use orbit_mcp::{settings::Settings, watchdog_config as config, watchdog_runtime as runtime};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,27 @@ fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Result<Option<T>, String> {
 }
 fn write<T: Serialize>(p: &Path, v: &T) -> Result<(), String> {
     config::save(p, &serde_json::to_vec(v).unwrap())
+}
+/// The steps of a restart up to the start, as Orbit makes them.
+async fn stop_and_refresh(
+    settings: &Settings,
+    args: &RestartArgs,
+    current: impl Fn() -> Settings,
+) -> Result<bool, String> {
+    let state = settings.state_dir();
+    if ask_to_stop(settings, args, &current)? == Asked::Over {
+        return Ok(true);
+    }
+    for _ in 0..120 {
+        if has_stopped(&state) {
+            let startup = runtime::StartupLock::acquire(&state)?;
+            let lock = runtime::RuntimeLock::claim_for_start(&state)?;
+            save_reviewed(&current(), args, &startup, &lock)?;
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    Ok(false)
 }
 static PROCESS_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn fixture(state: &Path) -> (Settings, orbit_mcp::watchdog_settings::Identity, Vec<u8>) {

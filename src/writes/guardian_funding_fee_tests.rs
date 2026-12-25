@@ -332,31 +332,45 @@ fn foreign_send_at(f: &Fixture, nonce: u64) {
         .unwrap();
 }
 
-/// The network dropped our transfer: the node no longer holds any saved attempt, so nothing
-/// proves the pending transaction at that nonce is ours. The last signed bytes go out again;
-/// nothing is signed again.
+/// The network dropped our transfer, or never took it, and today's fees have priced it out: while
+/// nothing else waits at its nonce it is signed again there, within the approved ceiling. While
+/// something else waits, or that can't be read, nothing is signed again.
 #[tokio::test]
-async fn a_dropped_transfer_is_sent_again_never_signed_again() {
-    let f = fixture().await;
-    set_fees(&f, GWEI, GWEI / 2, GWEI / 2);
-    let id = quote(&f).await;
-    execute(f.ctx.clone(), id, &f.identity, || true)
-        .await
-        .unwrap();
-    set_fees(&f, 17 * GWEI / 10, 16 * GWEI / 10, GWEI / 10);
-    f.rpc.lock().unwrap().pool.clear();
-    execute(f.ctx.clone(), id, &f.identity, || true)
-        .await
-        .unwrap();
-    let txs = sent(&f);
-    assert_eq!(txs.len(), 2);
-    assert_eq!(txs[1], txs[0], "the same bytes, no new signature");
-    assert!(
-        load(&f.ctx.settings.state_dir(), id)
-            .unwrap()
-            .replaced
-            .is_empty()
-    );
+async fn a_dropped_transfer_is_signed_again_only_while_its_nonce_is_free() {
+    for (pending, failing) in [
+        (None, None),
+        (Some(8), None),
+        (None, Some("eth_getTransactionByHash")),
+    ] {
+        let f = fixture().await;
+        set_fees(&f, GWEI, GWEI / 2, GWEI / 2);
+        let id = quote(&f).await;
+        execute(f.ctx.clone(), id, &f.identity, || true)
+            .await
+            .unwrap();
+        set_fees(&f, 17 * GWEI / 10, 16 * GWEI / 10, GWEI / 10);
+        {
+            let mut rpc = f.rpc.lock().unwrap();
+            rpc.pool.clear();
+            rpc.pending_nonce = pending;
+            rpc.failing = failing;
+        }
+        let answer = execute(f.ctx.clone(), id, &f.identity, || true).await;
+        let txs = sent(&f);
+        let record = load(&f.ctx.settings.state_dir(), id).unwrap();
+        if pending.is_none() && failing.is_none() {
+            assert_eq!(txs.len(), 2);
+            assert_eq!((txs[1].nonce(), txs[1].to()), (txs[0].nonce(), txs[0].to()));
+            assert_eq!(txs[1].value(), txs[0].value());
+            assert!(fees(&txs[1]).0 > fees(&txs[0]).0);
+            assert!(fees(&txs[1]).0 <= record.plan.gas_price);
+            assert_eq!(record.replaced.len(), 1);
+        } else {
+            assert_eq!(answer.is_err(), failing.is_some());
+            assert!(txs.iter().all(|tx| *tx == txs[0]), "no new signature");
+            assert!(record.replaced.is_empty());
+        }
+    }
 }
 
 /// Another Orbit send that saved our nonce is never replaced or overtaken: our transfer waits,

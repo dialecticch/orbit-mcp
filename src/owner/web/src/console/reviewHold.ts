@@ -3,7 +3,7 @@
 // approval answers (an unconfirmed send answers after about two minutes). Without this the card and its line
 // would go at the next list read. Held for this page's life; a settled success drops it.
 import {useSyncExternalStore} from 'react';
-import type {NeedItem} from '../api';
+import {getNeedsYou,type NeedItem} from '../api';
 
 export type ReviewHold={item:NeedItem;phase:'approving'|'said'|'error';line:string|null;ended:boolean;sending:boolean};
 const holds=new Map<string,ReviewHold>();
@@ -20,8 +20,23 @@ export function holdSending(id:string){const h=holds.get(id);if(h&&h.phase==='ap
 /** The approval answered with something to say: keep the item with that line. */
 export function holdAnswer(id:string,a:{phase:'said'|'error';line:string|null;ended?:boolean}){const h=holds.get(id);if(h){holds.set(id,{...h,phase:a.phase,line:a.line,ended:!!a.ended,sending:false});emit();}}
 export function dropHold(id:string){if(holds.delete(id))emit();}
+
+/** After an approval whose outcome isn't known, Approve stays away until Orbit has said again that the action still waits.
+ *  `reading`: being asked; `failed`: the read failed; `gone`: Orbit answered and doesn't list it. Rejecting is never held back. */
+export type ReviewCheck='reading'|'failed'|'gone';
+const checks=new Map<string,ReviewCheck>();
+/** Reads the waiting list again. It approves nothing; still waiting gives Approve back, with `line`. */
+export function checkReview(id:string,line:string):Promise<void>{
+ if(checks.get(id)==='reading')return Promise.resolve();
+ checks.set(id,'reading');emit();
+ return Promise.resolve().then(getNeedsYou).then(r=>{
+  if(!r.items.some(i=>i.review?.id===id)){checks.set(id,'gone');emit();return;}
+  checks.delete(id);const h=holds.get(id);if(h)holds.set(id,{...h,phase:'error',line,ended:false,sending:false});emit();
+ }).catch(()=>{checks.set(id,'failed');emit();});
+}
+export function useReviewCheck(id:string):ReviewCheck|undefined{useSyncExternalStore(subscribe,snap,snap);return checks.get(id);}
 /** Tests only. */
-export function clearReviewHolds(){holds.clear();emit();}
+export function clearReviewHolds(){holds.clear();checks.clear();emit();}
 
 export function useReviewHold(id:string):ReviewHold|undefined{useSyncExternalStore(subscribe,snap,snap);return holds.get(id);}
 /** The held reviews the server no longer lists. */

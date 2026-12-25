@@ -7,6 +7,9 @@ metadata:
   author: Dialectic Atelier AG
 ---
 # Orbit Billing
+<!-- write-build-only -->
+If a tool named here isn't in your list, call `open_tools` with `group` "owner" (packages, limits and what the owner signs), "plan" (plans, payments and funding) or "first_setup" (access, terms and recovery), then use it. Once setup is done, Orbit lists fewer tools.
+<!-- /write-build-only -->
 Plain words for the owner: "your plan", "next payment due". A plan's end is the end of the period paid for, which is the next payment date; never give the owner a later date. Tool names are for you only.
 ## Read it first
 `get_billing_status` gives, per curator, a `plan` block: `state`, tier, `next_payment_due` (the end of the period paid for), and a `status_line` to relay as it stands. Reading billing saves nothing and spends nothing.

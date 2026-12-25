@@ -106,3 +106,45 @@ async fn the_route_needs_the_owner_token_the_owner_origin_and_the_shown_plan() {
             .exists()
     );
 }
+
+/// Who sends the gas on another network is decided on the owner page alone: owner token and
+/// owner origin, exact fields, and neither call is a tool or a console action.
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_and_handing_back_a_gas_transfer_need_the_owner_page() {
+    const END: &str = owner::END_PLAN_GAS_TRANSFER;
+    const PLAN: &str = "/api/console/get_funding_plan";
+    assert_eq!(ConsoleAction::from_name("end_plan_gas_transfer"), None);
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::new_cli(settings(dir.path())).await.unwrap();
+    let port = owner::spawn(owner::Substrate::Orbit(service), 0)
+        .await
+        .unwrap();
+    let token = std::fs::read_to_string(dir.path().join("owner-token")).unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::new();
+    let post = |path: &str, origin: Option<&str>, auth: bool, body: serde_json::Value| {
+        let mut r = client.post(format!("{base}{path}")).json(&body);
+        if let Some(o) = origin {
+            r = r.header("origin", o);
+        }
+        if auth {
+            r = r.bearer_auth(token.trim());
+        }
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    for (path, body) in [
+        (END, serde_json::json!({"chain": "hyperevm"})),
+        (PLAN, serde_json::json!({"hand_back": "hyperevm"})),
+    ] {
+        assert_eq!(post(path, Some(&base), false, body.clone()).await, 401);
+        assert_eq!(post(path, None, true, body.clone()).await, 403, "{path}");
+        assert_eq!(
+            post(path, Some("http://evil.example"), true, body.clone()).await,
+            403,
+            "{path}"
+        );
+        let mut more = body;
+        more["refresh"] = true.into();
+        assert_eq!(post(path, Some(&base), true, more).await, 400, "{path}");
+    }
+}

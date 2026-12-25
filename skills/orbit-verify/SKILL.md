@@ -8,6 +8,10 @@ author: Dialectic Atelier AG
 
 # Rootfile Verification
 
+<!-- write-build-only -->
+If a tool named here isn't in your list, call `open_tools` with `group` "owner" (packages, limits and what the owner signs), then use it. Once setup is done, Orbit lists fewer tools.
+<!-- /write-build-only -->
+
 The merkle root makes the whitelist *tamper-proof*, not *correct*. This
 skill is the correctness check: before a rootfile is adopted (and pinned),
 verify that what it whitelists is what the user thinks it is. The E2E's

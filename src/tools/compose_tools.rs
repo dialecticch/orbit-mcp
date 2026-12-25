@@ -982,7 +982,7 @@ impl Service {
         if let Some(refusal) = &plan.module_refusal {
             return Err(McpError::invalid_params(
                 refusal.clone(),
-                Some(plan.refusal_data()),
+                Some(plan.refusal_data(crate::indexer::event_sync::is_failed_connection)),
             ));
         }
         if let Some(e) = super::aggregator_conflict_refusal(&plan.aggregator_conflicts) {
@@ -2575,7 +2575,7 @@ impl Service {
             if let Some(refusal) = &planned.module_refusal {
                 return Err(McpError::invalid_params(
                     refusal.clone(),
-                    Some(planned.refusal_data()),
+                    Some(planned.refusal_data(crate::indexer::event_sync::is_failed_connection)),
                 ));
             }
             if let Some(e) = super::aggregator_conflict_refusal(&planned.aggregator_conflicts) {
@@ -2876,7 +2876,7 @@ impl Service {
             if let Some(refusal) = &plan.module_refusal {
                 return Err(audit_error(McpError::invalid_params(
                     refusal.clone(),
-                    Some(plan.refusal_data()),
+                    Some(plan.refusal_data(crate::indexer::event_sync::is_failed_connection)),
                 )));
             }
             if let Some(e) = super::aggregator_conflict_refusal(&plan.aggregator_conflicts) {
@@ -3440,6 +3440,7 @@ impl Service {
             super::cooldown_tools::with_settings(
                 &state_dir,
                 &machine,
+                &cfg.chain,
                 settings_snapshot,
                 &combined_calls,
                 cfg.module,

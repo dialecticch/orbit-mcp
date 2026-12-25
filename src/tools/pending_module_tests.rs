@@ -6,7 +6,7 @@ use crate::onboard::quick_setup::{
     QuickSetupState, Receipt, Store, module_in_owner_batch, module_in_owner_batch_receipt,
     module_pending_in_owner_batch,
 };
-use crate::tools::{EmptyArgs, Service};
+use crate::tools::{EmptyArgs, GetPortfolioArgs, Service};
 use alloy::primitives::Address;
 use alloy::providers::{ProviderBuilder, mock::Asserter};
 use rmcp::handler::server::wrapper::Parameters;
@@ -405,6 +405,7 @@ async fn the_working_safes_send(dir: &std::path::Path) -> crate::Result<Option<S
         &[PENDING_SAFE, DEPLOYED_SAFE],
         Default::default(),
         true,
+        false,
     )
     .await
 }
@@ -621,4 +622,213 @@ async fn the_status_reads_no_operator_yet_on_a_module_in_the_owner_batch() {
     )
     .await;
     assert!(answer.is_err());
+}
+
+/// list_safes says a wallet is not set up only after its own list of modules was read and none
+/// was there: a wallet set up on another computer has no module and no records here either.
+#[tokio::test]
+async fn list_safes_says_which_wallet_is_not_set_up() {
+    let old_safe = Address::repeat_byte(0x77);
+    let dir = tempfile::tempdir().unwrap();
+    // Only on the other network: one here that names no Safe would count as this wallet's.
+    record_deployed(dir.path());
+    let mut settings = service(dir.path()).await.settings();
+    let mut old = settings.machines["qwen"].clone();
+    old.safe = old_safe;
+    old.module = Address::ZERO;
+    let mut placeholder = old.clone();
+    placeholder.safe = Address::ZERO;
+    settings.machines.insert("old-wallet".into(), old);
+    settings.machines.insert("placeholder".into(), placeholder);
+    let svc = Service::new(settings).await.unwrap();
+    let said = || {
+        [true, false].map(|for_agent| {
+            let rows = serde_json::to_value(svc.safe_list(for_agent)).unwrap();
+            let rows = rows.as_array().unwrap().iter();
+            rows.filter(|r| r.get("not_set_up").is_some())
+                .map(|r| r["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    let found = |fact: Option<(&str, Address)>| {
+        for name in ["qwen", "older", "old-wallet", "placeholder"] {
+            let mut statuses = svc.inner.poll_status.lock().unwrap();
+            statuses.entry(name.into()).or_default().no_module = fact.map(|(c, s)| (c.into(), s));
+        }
+    };
+    let nobody: [Vec<String>; 2] = Default::default();
+    // Not read yet, or the reading failed.
+    assert_eq!(said(), nobody);
+    found(None);
+    assert_eq!(said(), nobody);
+    // Read for another wallet that had this name, or on another network.
+    found(Some(("base", Address::repeat_byte(0x78))));
+    assert_eq!(said(), nobody);
+    found(Some(("mainnet", old_safe)));
+    assert_eq!(said(), nobody);
+    found(Some(("base", old_safe)));
+    assert_eq!(said(), [["old-wallet"], ["old-wallet"]]);
+    // A setup record that can't be read: whose module it names isn't known.
+    let records = std::fs::read_dir(dir.path().join("quick-setup")).unwrap();
+    for record in records {
+        let file = record
+            .unwrap()
+            .path()
+            .join(format!("{}.json", QuickSetupState::ModuleDeployed.label()));
+        assert!(file.exists());
+        std::fs::write(file, "{").unwrap();
+    }
+    assert_eq!(said(), nobody);
+}
+
+/// In the whole portfolio such a wallet is named beside the total. Before Orbit has read that it
+/// isn't set up, it is a failed read, and the total says so.
+#[tokio::test]
+async fn the_total_names_a_wallet_that_is_not_set_up_instead_of_failing() {
+    let old_safe = Address::repeat_byte(0x77);
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = service(dir.path()).await.settings();
+    let mut old = settings.machines["qwen"].clone();
+    (old.safe, old.module) = (old_safe, Address::ZERO);
+    let chain = old.chain.clone();
+    settings.machines = [("old-wallet".to_string(), old)].into();
+    let svc = Service::new(settings).await.unwrap();
+    let read = || async {
+        let args = GetPortfolioArgs {
+            machine: Some("*".into()),
+            fresh: false,
+            tokens: None,
+            saved_only: true,
+            detail: None,
+        };
+        let limit = std::time::Duration::from_secs(10);
+        let out = svc.get_portfolio_within(args, limit).await.unwrap();
+        let rmcp::model::RawContent::Text(t) = &out.content[0].raw else {
+            panic!("expected text")
+        };
+        serde_json::from_str::<serde_json::Value>(&t.text).unwrap()
+    };
+    let v = read().await;
+    assert!(v["global"].get("left_out").is_none(), "{v}");
+    assert!(v["safes"][0]["error"].is_string(), "{v}");
+
+    use crate::portfolio::left_out::{Holds, Look, NO_TOTAL};
+    let known = |look: Option<(Address, Holds)>| {
+        let mut statuses = svc.inner.poll_status.lock().unwrap();
+        let status = statuses.entry("old-wallet".into()).or_default();
+        status.no_module = Some((chain.clone(), old_safe));
+        status.left_out_look = look.map(|(safe, holds)| Look {
+            chain: chain.clone(),
+            safe,
+            at: 1,
+            holds,
+        });
+    };
+    // Not looked at yet, or looked at when the name stood for another wallet.
+    let other = Address::repeat_byte(0x78);
+    for (look, holds) in [
+        (None, "unknown"),
+        (Some((other, Holds::NothingFound)), "unknown"),
+        (Some((old_safe, Holds::Something)), "something"),
+        (Some((old_safe, Holds::NothingFound)), "nothing_found"),
+    ] {
+        known(look);
+        let v = read().await;
+        let global = &v["global"];
+        assert_eq!(
+            global["left_out"],
+            serde_json::json!([{"safe": "old-wallet", "display_name": null,
+                "address": format!("{old_safe:#x}"), "chain": chain,
+                "reason": "not_set_up", "holds": holds}]),
+            "{v}"
+        );
+        assert_eq!(v["safes"], serde_json::json!([]), "{v}");
+        // The only wallet is left out: no figure, and the reason, never zero.
+        assert_eq!(global["nav"]["amount"], "unverifiable", "{v}");
+        assert_eq!(global["value_note"], NO_TOTAL, "{v}");
+        assert!(global["sleeves"].is_null(), "{v}");
+        let summary = global["summary"].as_array().unwrap();
+        assert_eq!(summary[0], NO_TOTAL);
+        assert!(!global["summary"].to_string().contains('$'), "{v}");
+        let gap = holds != "nothing_found";
+        assert_eq!(global["partial"] == true, gap, "{v}");
+        assert_eq!(summary.len(), if gap { 2 } else { 1 }, "{v}");
+        if gap {
+            let said = summary[1].as_str().unwrap();
+            assert!(said.starts_with("old-wallet isn't set up"), "{said}");
+        }
+    }
+}
+
+/// A transfer without a known outcome is said on the wallet's own row, whether it could be read
+/// or not.
+#[tokio::test]
+async fn a_transfer_without_an_outcome_is_said_on_the_wallets_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path()).await;
+    let row = |status: &str| crate::indexer::store::OperationRow {
+        id: "sent".into(),
+        machine: "qwen".into(),
+        kind: "bridge".into(),
+        status: status.into(),
+        reason_code: None,
+        reason: None,
+        remediation: None,
+        tx_hash: None,
+        detail_json: match status {
+            "pending" => "{".into(),
+            _ => crate::bridges::transfer_check::sent_without_an_answer("mainnet", "base"),
+        },
+        created_unix: 1,
+        updated_unix: 1,
+    };
+    let args = || GetPortfolioArgs {
+        machine: Some("*".into()),
+        fresh: false,
+        tokens: None,
+        saved_only: true,
+        detail: None,
+    };
+    let sentence = |status: &str| match status {
+        "send_unconfirmed" => "Orbit is still checking a transfer from or to qwen,",
+        // Its record can't be read (below): nothing is said about a transfer.
+        "pending" => "Orbit couldn't read all its records of transfers for qwen,",
+        _ => "Orbit couldn't confirm what happened to a transfer from or to qwen,",
+    };
+    for (status, said) in [
+        ("send_unconfirmed", serde_json::json!("checking")),
+        ("manual_check_required", serde_json::json!("not_found")),
+        ("pending", serde_json::json!("unknown")),
+        ("executed", serde_json::Value::Null),
+    ] {
+        let _ = svc
+            .inner
+            .indexer
+            .lock()
+            .unwrap()
+            .record_operation(&row(status));
+        let limit = std::time::Duration::from_secs(10);
+        let out = svc.get_portfolio_within(args(), limit).await.unwrap();
+        let rmcp::model::RawContent::Text(t) = &out.content[0].raw else {
+            panic!("expected text")
+        };
+        let v: serde_json::Value = serde_json::from_str(&t.text).unwrap();
+        let rows = v["safes"].as_array().unwrap();
+        let of = rows
+            .iter()
+            .find(|r| r["aliases"].as_array().unwrap().contains(&"qwen".into()));
+        assert_eq!(of.unwrap()["transfer_check"], said, "{status}: {v}");
+        // The total says so too, and isn't marked as partly read for it.
+        let summary = v["global"]["summary"].as_array().unwrap();
+        let lines = summary.iter().map(|l| l.as_str().unwrap());
+        let lines: Vec<&str> = lines
+            .filter(|l| l.contains("transfer") && l.contains("the total may be off"))
+            .collect();
+        assert_eq!(lines.len(), usize::from(!said.is_null()), "{v}");
+        assert!(lines.iter().all(|l| l.starts_with(sentence(status))), "{v}");
+        let again = lines.iter().any(|l| l.ends_with("Don't send it again."));
+        let known = status == "send_unconfirmed" || status == "manual_check_required";
+        assert_eq!(again, known, "{v}");
+        assert!(v["global"].get("partial").is_none(), "{v}");
+    }
 }

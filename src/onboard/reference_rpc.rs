@@ -164,7 +164,7 @@ const SETTLED_TRIES: usize = 3;
 /// callers have for the others.
 const SETTLED_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn is_recent(timestamp: u64, now: u64) -> bool {
+pub(crate) fn is_recent(timestamp: u64, now: u64) -> bool {
     now.saturating_sub(timestamp) <= SETTLED_BLOCK_MAX_AGE_S
 }
 
@@ -365,6 +365,124 @@ pub async fn agreed_owner_set_quick(
     tokio::time::timeout(deadline, read)
         .await
         .unwrap_or_else(|_| Err(NO_REFERENCE.to_string()))
+}
+
+/// The oldest newest block [`new_wallet_owners`] reads at.
+const NEWEST_BLOCK_MAX_AGE_S: u64 = 120;
+/// The most one [`new_wallet_owners`] takes.
+const NEW_WALLET_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What the references say about a wallet their settled block may not have yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewWallet {
+    /// The settled block has the wallet, or no reference could say: only the settled block counts.
+    NotNew,
+    /// The settled block has no contract at the address.
+    New {
+        /// The owners and approvals at one recent block, when two references or more answered
+        /// there and all of them agree. The caller compares them with Orbit's own record.
+        owners: Option<(Vec<Address>, u64)>,
+        /// How old the settled block is.
+        settled_age_s: Option<u64>,
+    },
+}
+
+/// The owners of a wallet that is newer than the references' settled block. Only for the browser
+/// connection (`browser_owners`), and only beside Orbit's own setup record: every other approval
+/// reads [`agreed_owner_set`].
+pub async fn new_wallet_owners(chain: &str, safe: Address) -> NewWallet {
+    tokio::time::timeout(
+        NEW_WALLET_READ_TIMEOUT,
+        read_new_wallet(endpoints(chain), safe),
+    )
+    .await
+    .unwrap_or(NewWallet::NotNew)
+}
+
+async fn read_new_wallet(urls: Vec<String>, safe: Address) -> NewWallet {
+    let refs = settled_references(urls).await;
+    // The height `agreed_owner_set` reads at.
+    let Some(settled) = refs.iter().map(|(_, h)| *h).min() else {
+        return NewWallet::NotNew;
+    };
+    let codes: Vec<Option<Bytes>> =
+        futures::future::join_all(refs.iter().map(|(p, _)| code_at(p, safe, settled))).await;
+    // A read that failed is not "no contract"; one reference that has the wallet settles it.
+    if codes.iter().all(Option::is_none) || codes.iter().flatten().any(|c| !c.is_empty()) {
+        return NewWallet::NotNew;
+    }
+    let (owners, settled_age_s) = tokio::join!(
+        owners_at_a_recent_block(&refs, safe),
+        settled_age(&refs, settled)
+    );
+    NewWallet::New {
+        owners,
+        settled_age_s,
+    }
+}
+
+/// The owners and approvals at the lowest of the references' newest blocks. A reference whose
+/// newest block is old is no answer; fewer than two answers, or two that differ, give `None`.
+async fn owners_at_a_recent_block(
+    refs: &[(RootProvider, u64)],
+    safe: Address,
+) -> Option<(Vec<Address>, u64)> {
+    let newest = futures::future::join_all(refs.iter().map(|(p, _)| recent_head(p))).await;
+    let at = newest.iter().flatten().min().copied()?;
+    let asked = refs
+        .iter()
+        .zip(&newest)
+        .filter(|(_, n)| n.is_some())
+        .map(|((p, _), _)| owners_at(p, safe, at));
+    let mut answers: Vec<(Vec<Address>, u64)> = futures::future::join_all(asked)
+        .await
+        .into_iter()
+        .flatten()
+        .map(|(mut owners, t)| {
+            owners.sort();
+            (owners, t)
+        })
+        .collect();
+    if answers.len() < 2 || answers.windows(2).any(|w| w[0] != w[1]) {
+        return None;
+    }
+    answers.pop()
+}
+
+/// The endpoint's newest block, when it is at most [`NEWEST_BLOCK_MAX_AGE_S`] old.
+async fn recent_head(p: &RootProvider) -> Option<u64> {
+    let block = bounded(|| async {
+        p.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+            .await
+            .ok()
+            .flatten()
+    })
+    .await?;
+    (age_s(block.header.timestamp)? <= NEWEST_BLOCK_MAX_AGE_S).then_some(block.header.number)
+}
+
+async fn settled_age(refs: &[(RootProvider, u64)], settled: u64) -> Option<u64> {
+    let asked = refs.iter().map(|(p, _)| {
+        bounded(move || async move {
+            p.get_block_by_number(settled.into())
+                .await
+                .ok()
+                .flatten()
+                .filter(|b| b.header.number == settled)
+                .map(|b| b.header.timestamp)
+        })
+    });
+    let made = futures::future::join_all(asked)
+        .await
+        .into_iter()
+        .flatten()
+        .next()?;
+    age_s(made).filter(|age| *age <= SETTLED_BLOCK_MAX_AGE_S)
+}
+
+fn age_s(timestamp: u64) -> Option<u64> {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).ok()?;
+    Some(now.saturating_sub(timestamp))
 }
 
 /// Said when no reference endpoint answered (or too few for agreement).
@@ -609,6 +727,45 @@ pub async fn check_adoption_tuned(
     Ok(())
 }
 
+/// A network with no Safe to compare: every endpoint must show the block Orbit's reference
+/// connections have at their settled height.
+pub async fn check_history(
+    urls: &[String],
+    chain: &str,
+    tuning: super::reference_reads::Tuning,
+) -> Result<(), AdoptionRefusal> {
+    let Some((reference, h)) = first_reference(chain).await else {
+        return Err(AdoptionRefusal::NoReference);
+    };
+    let Some(expected_hash) = block_hash(&reference, h).await else {
+        return Err(AdoptionRefusal::NoReference);
+    };
+    for url in urls {
+        connect(url).ok_or(AdoptionRefusal::CandidateUnreadable)?;
+        let candidate = super::reference_reads::RefClient::new(url, tuning);
+        let newest = candidate.head().await.map_err(candidate_failed)?;
+        history_agrees(&candidate, newest, h, expected_hash).await?;
+    }
+    Ok(())
+}
+
+/// The candidate shows the reference's block at height `h`.
+async fn history_agrees(
+    candidate: &super::reference_reads::RefClient,
+    newest: u64,
+    h: u64,
+    expected_hash: B256,
+) -> Result<(), AdoptionRefusal> {
+    if newest < h {
+        return Err(AdoptionRefusal::CandidateUnreadable);
+    }
+    match candidate.block_hash(h).await {
+        Ok(hash) if hash == expected_hash => Ok(()),
+        Ok(_) => Err(AdoptionRefusal::DifferentChain),
+        Err(f) => Err(candidate_failed(f)),
+    }
+}
+
 /// A Safe with no owner record: the candidate must show Orbit's references'
 /// block at their settled height `h`, and the same wallets, approvals and
 /// wallet code there.
@@ -620,14 +777,7 @@ async fn unpinned_agrees(
     expected_hash: B256,
     safe: Address,
 ) -> Result<(), AdoptionRefusal> {
-    if newest < h {
-        return Err(AdoptionRefusal::CandidateUnreadable);
-    }
-    match candidate.block_hash(h).await {
-        Ok(hash) if hash == expected_hash => {}
-        Ok(_) => return Err(AdoptionRefusal::DifferentChain),
-        Err(f) => return Err(candidate_failed(f)),
-    }
+    history_agrees(candidate, newest, h, expected_hash).await?;
     let (owners, threshold) = candidate_owners(candidate, safe, h).await?;
     let Some((mut want, t)) = owners_at(reference, safe, h).await else {
         return Err(AdoptionRefusal::NoReference);
@@ -1093,6 +1243,30 @@ pub async fn knows_transaction(reference: &RootProvider, hash: B256) -> Option<b
             .map(|tx| tx.is_some())
     })
     .await
+}
+
+/// The sender and nonce of the mined transaction `hash`, bounded like every reference read:
+/// `Some(None)` when `reference` answered that it has no such mined transaction, `None` when the
+/// read went unanswered.
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+pub(crate) async fn mined_slot(
+    reference: &RootProvider,
+    hash: B256,
+) -> Option<Option<(Address, u64)>> {
+    let tx = bounded(|| async {
+        reference
+            .raw_request::<_, Option<serde_json::Value>>("eth_getTransactionByHash".into(), (hash,))
+            .await
+            .ok()
+    })
+    .await?;
+    Some(tx.filter(|t| t["blockHash"].is_string()).and_then(|t| {
+        let nonce = t["nonce"].as_str()?.strip_prefix("0x")?;
+        Some((
+            t["from"].as_str()?.parse().ok()?,
+            u64::from_str_radix(nonce, 16).ok()?,
+        ))
+    }))
 }
 
 /// The connection a live action's in-flight source receipts (`hashes`) and
@@ -4345,7 +4519,8 @@ pub const ON_DEMAND_DEADLINE: std::time::Duration =
 /// the failed read's words, for the audit trail.
 ///
 /// With no pause standing the send goes on at once: it never waits on a
-/// reference.
+/// reference. So does a call that only closes a HyperCore position while
+/// nothing but position reads differed; the pause stays for everything else.
 #[allow(clippy::too_many_arguments)]
 pub async fn confirm_unless_checked_clearing(
     state_dir: &Path,
@@ -4357,6 +4532,8 @@ pub async fn confirm_unless_checked_clearing(
     configured_safes: &[Address],
     tuning: super::reference_reads::Tuning,
     record: bool,
+    // The simulated transaction only closes a HyperCore position (`core_perp::only_closes`).
+    only_closes: bool,
 ) -> crate::Result<Option<String>> {
     let check = || refuse_if_paused_among(state_dir, chain, Some(configured_safes));
     match check() {
@@ -4435,6 +4612,28 @@ pub async fn confirm_unless_checked_clearing(
             )
             .await?;
             check().map(|_| None)
+        }
+        Err(crate::Error::NetworkPaused { .. })
+            if only_closes && paused_only_by_position_reads(state_dir, chain, configured_safes) =>
+        {
+            first_use_check(
+                state_dir,
+                chain,
+                configured,
+                safe,
+                module,
+                balances_json,
+                tuning,
+                record,
+            )
+            .await?;
+            // Again: another reason may have been recorded meanwhile.
+            match check() {
+                Err(_) if paused_only_by_position_reads(state_dir, chain, configured_safes) => {
+                    Ok(None)
+                }
+                now => now.map(|_| None),
+            }
         }
         Err(e) => Err(e),
     }
@@ -4533,7 +4732,7 @@ async fn first_use_check(
             .await;
         }
         return Err(crate::Error::NetworkPaused {
-            sentence: paused_sentence(what),
+            sentence: paused_sentence(what, Some(chrono::Utc::now().timestamp())),
             failed_read: None,
         });
     }
@@ -4604,6 +4803,35 @@ fn paused_only_by_failed_reads(
     chain: &str,
     configured: Option<&[Address]>,
 ) -> bool {
+    every_pause(state_dir, chain, configured, failed_read_only)
+}
+
+/// Whether every pause standing on `chain` for the Safes set up here is about
+/// nothing but [`POSITION`](crate::reads::pinned_call::POSITION) reads of
+/// those Safes, and at least one is.
+fn paused_only_by_position_reads(state_dir: &Path, chain: &str, configured: &[Address]) -> bool {
+    use alloy::sol_types::SolValue;
+    let position = |fact: &String| {
+        fact.starts_with("core:")
+            && parse_call_fact(fact).is_some_and(|(to, input)| {
+                to == crate::reads::pinned_call::POSITION
+                    && <(Address, u32)>::abi_decode(&input)
+                        .is_ok_and(|(safe, _)| configured.contains(&safe))
+            })
+    };
+    every_pause(state_dir, chain, Some(configured), |v| {
+        v["failed_read"].is_null() && entry_facts_closed(v).iter().all(position)
+    })
+}
+
+/// Whether a pause stands on `chain` (for the Safes counted) and every one
+/// that does fits `test`. An unreadable record fits nothing.
+fn every_pause(
+    state_dir: &Path,
+    chain: &str,
+    configured: Option<&[Address]>,
+    test: impl Fn(&serde_json::Value) -> bool,
+) -> bool {
     let counts = |safe: Address| configured.is_none_or(|c| c.contains(&safe));
     let mut any = false;
     for marker in pause_markers(state_dir, chain) {
@@ -4617,11 +4845,11 @@ fn paused_only_by_failed_reads(
         if !counts(safe) {
             continue;
         }
-        let failed = std::fs::read(&marker)
+        let fits = std::fs::read(&marker)
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|v| failed_read_only(&v));
-        if !failed {
+            .is_some_and(|v| test(&v));
+        if !fits {
             return false;
         }
         any = true;
@@ -4640,7 +4868,7 @@ fn paused_only_by_failed_reads(
             if !k.starts_with(&prefix) || keys.as_ref().is_some_and(|keys| !keys.contains(k)) {
                 continue;
             }
-            if !failed_read_only(v) {
+            if !test(v) {
                 return false;
             }
             any = true;
@@ -4707,7 +4935,11 @@ pub(crate) fn divergence_record_among(
             .as_ref()
             .and_then(|v| v["what"].as_str().map(str::to_string))
             .unwrap_or_else(|| "its record could not be read".into());
-        return Some((paused_sentence(&what), v.as_ref().and_then(failed_read)));
+        let seen = v.as_ref().and_then(|v| v["since"].as_i64());
+        return Some((
+            paused_sentence(&what, seen),
+            v.as_ref().and_then(failed_read),
+        ));
     }
     let path = divergence_path(state_dir);
     if !path.exists() {
@@ -4726,7 +4958,7 @@ pub(crate) fn divergence_record_among(
         .find(|(k, _)| k.starts_with(&prefix) && keys.as_ref().is_none_or(|keys| keys.contains(k)))
         .map(|(_, v)| {
             (
-                paused_sentence(v["what"].as_str().unwrap_or("a value")),
+                paused_sentence(v["what"].as_str().unwrap_or("a value"), v["since"].as_i64()),
                 failed_read(v),
             )
         })
@@ -4815,9 +5047,14 @@ pub fn refuse_if_diverged(state_dir: &Path, chain: &str) -> crate::Result<()> {
 /// what fixes it.
 pub const UNREADABLE_RECORD: &str = "Orbit can't read its saved network checks, so sends on this network are paused until Orbit checks again.";
 
-fn paused_sentence(what: &str) -> String {
+/// `seen`: when a check last found it (each one that does moves the record's `since`).
+fn paused_sentence(what: &str, seen: Option<i64>) -> String {
+    let seen = seen
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .map(|t| t.format(" Last found on %-d %b, %H:%M UTC.").to_string())
+        .unwrap_or_default();
     format!(
-        "Actions on this network are paused: {what}. Orbit checks again on its next reading \
+        "Actions on this network are paused: {what}.{seen} Orbit checks again on its next reading \
          and resumes by itself when they agree. Changing to a network connection from a \
          provider you trust also helps."
     )

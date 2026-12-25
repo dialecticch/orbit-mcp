@@ -44,11 +44,13 @@ pub const FAILED_STEP_REFUSED: &str = "failed_step_refused";
 ///   declaration scoped to the contract that failed names the position
 ///   ("Vault A refused your withdrawal: …"). A chain-wide one does not say
 ///   which contract refused ("This step was refused: …").
-/// - A custom error nothing declares: the position refused, and Orbit
+/// - A custom error nothing declares: a few common ones are said in Orbit's own words
+///   ([`crate::step_reason::StepReason::KnownError`]). For any other, the position refused, and Orbit
 ///   couldn't read the reason it gave. The selector stays in the technical
 ///   details only.
 /// - A string reason, a panic or another error Orbit reads: refused
-///   plainly, the text not quoted.
+///   plainly, the text not quoted. A few common token texts are said in
+///   Orbit's own words ([`crate::step_reason::StepReason::Known`]).
 /// - The same when the failing call could not be traced (the network
 ///   connection refuses traces) and the batch VM saw no string: its report
 ///   cannot tell an empty revert from a custom error.
@@ -73,6 +75,7 @@ pub fn for_failed_step(
         Some(l) => format!("{l} refused {what}"),
         None => "This change was refused".to_string(),
     };
+    let short = short_of(err);
     let status_for_the_user = match reason {
         StepReason::Declared {
             name,
@@ -90,6 +93,18 @@ pub fn for_failed_step(
                 format!("This step was refused: {words}.")
             }
         }
+        StepReason::Known { words } | StepReason::KnownError { words, .. } => {
+            format!("{refused}: {words}.")
+        }
+        // The balance below is the reason then, not an error Orbit couldn't read.
+        StepReason::Unrecognized { .. }
+        | StepReason::Unreadable
+        | StepReason::Empty
+        | StepReason::Untraced { .. }
+            if short.is_some() =>
+        {
+            format!("{refused}.")
+        }
         StepReason::Unrecognized { .. } | StepReason::Unreadable => match label.as_deref() {
             Some(l) => format!("{refused}. Orbit couldn't read the reason {l} gave."),
             None => format!("{refused}. Orbit couldn't read the reason given."),
@@ -103,6 +118,10 @@ pub fn for_failed_step(
         | StepReason::Other
         | StepReason::Untraced { reason_given: true } => format!("{refused}."),
     };
+    let status_for_the_user = match short {
+        Some(short) => format!("{status_for_the_user} {short}"),
+        None => status_for_the_user,
+    };
     Some(Refusal {
         code: FAILED_STEP_REFUSED,
         status_for_the_user,
@@ -110,6 +129,25 @@ pub fn for_failed_step(
                Do not retry the same request unchanged: it is refused the same way.",
         limit: None,
     })
+}
+
+/// The balance the simulator found too small for the failed step (`insufficient_balance` in the
+/// details), as a sentence. A fact beside the reason. `None` when it found none or a figure
+/// doesn't read.
+fn short_of(err: &makinax::ext::DecodedError) -> Option<String> {
+    let row = err.details.as_ref()?["insufficient_balance"].get(0)?;
+    let amount = |key: &str| row[key].as_str()?.parse::<alloy::primitives::U256>().ok();
+    let decimals = u8::try_from(row["decimals"].as_u64()?).ok()?;
+    let units = |v| crate::onboard::swap_exec::units(v, decimals);
+    let symbol = row["symbol"]
+        .as_str()
+        .and_then(crate::onboard::swap_exec::safe_symbol)
+        .unwrap_or_else(|| "of the token".into());
+    Some(format!(
+        "The Safe holds {} {symbol} and this needs {}.",
+        units(amount("held_base_units")?),
+        units(amount("needed_base_units")?),
+    ))
 }
 
 /// Words that start a clause and read lowercase after a colon. Anything

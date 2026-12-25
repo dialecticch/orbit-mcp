@@ -21,7 +21,10 @@
 use alloy::primitives::U256;
 
 use crate::{
-    policy::global::{ChainOverlay, GlobalMandate, effective_pct},
+    policy::{
+        global::{ChainOverlay, GlobalMandate, effective_pct},
+        room,
+    },
     portfolio::{
         Signed,
         exposure::{ExposureGroup, GLOBAL_SCALE, LEVERAGE_ONE, UNKNOWN_PROTOCOL, UNVERIFIABLE},
@@ -471,7 +474,7 @@ fn share_pct(value: U256, nav: U256) -> U256 {
 /// `value ÷ nav > pct/100`, in integer arithmetic. Callers must have
 /// established `nav.is_positive()`.
 fn exceeds(value: U256, nav: U256, pct: u8) -> bool {
-    value * U256::from(100u64) > nav * U256::from(pct as u64)
+    !room::fits(value, Some(room::share(nav, u64::from(pct))))
 }
 
 /// The deployment a position belongs to: its `(protocol, chain)` group.
@@ -649,6 +652,28 @@ pub fn position_concentration(
         ));
     }
     None
+}
+
+/// The largest value a position measured on its own may have under rule 1, at `GLOBAL_SCALE`: the
+/// same share the check compares with. `None`: no such limit, a total that isn't known, or a
+/// position measured by its group, where the size of the action doesn't decide.
+pub fn position_limit(
+    m: &GlobalMandate,
+    overlay: Option<&ChainOverlay>,
+    f: &GlobalFacts<'_>,
+) -> Option<U256> {
+    if !f.is_increase || f.position_id.is_none() || f.is_debt_position {
+        return None;
+    }
+    let pct = effective_pct(
+        m.global.caps.max_position_concentration_pct,
+        overlay.and_then(|o| o.max_position_concentration_pct),
+    )?;
+    let nav = f.global_nav.filter(|n| n.is_positive())?;
+    if group_of(f).is_some_and(|g| g.is_unverifiable() || g.gross_debt != "0.00") {
+        return None;
+    }
+    Some(room::share(nav.abs(), u64::from(pct)))
 }
 
 /// Rule 2 — protocol concentration: `Σ_chains max(0, deployment_net)` ÷ global
@@ -1635,6 +1660,38 @@ above_daily = "200"
                 .abs(),
             50
         ));
+    }
+
+    /// Half of a total of 10, which passes, and one smallest unit more, which doesn't.
+    fn half_and_one_more() -> [(U256, bool); 2] {
+        let half = U256::from(5u64) * U256::from(10u64).pow(U256::from(18u64));
+        [(half, true), (half + U256::from(1u64), false)]
+    }
+
+    #[test]
+    fn a_protocol_share_passes_exactly_at_its_limit_and_not_one_unit_above() {
+        let m = mandate("max_protocol_concentration_pct = 50\n");
+        for (value, passes) in half_and_one_more() {
+            let mut held = pos("a", Some("aavev3"), 5.0);
+            held.exposure_raw = Some(Signed::credit(value));
+            let groups = group_positions(&[held], "base", 18);
+            let f = facts(&groups, "base", Some("aavev3"), nav(10.0));
+            let denied = protocol_concentration(&m, None, &f).map(|d| d.rule);
+            let rule = "global.caps.protocol_concentration";
+            assert_eq!(denied.as_deref(), (!passes).then_some(rule), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_network_share_passes_exactly_at_its_limit_and_not_one_unit_above() {
+        let overlay: ChainOverlay = toml::from_str("max_nav_allocation_pct = 50\n").unwrap();
+        for (value, passes) in half_and_one_more() {
+            let mut f = facts(&[], "base", None, nav(10.0));
+            f.chain_nav = Some(Signed::credit(value));
+            let denied = chain_allocation(Some(&overlay), &f).map(|d| d.rule);
+            let rule = "chains.max_nav_allocation_pct";
+            assert_eq!(denied.as_deref(), (!passes).then_some(rule), "{value}");
+        }
     }
 
     // ───────────────────────── unknown group ─────────────────────────

@@ -21,7 +21,7 @@ describe('the limits form shows whenever the owner still has to answer',()=>{
 // "This page updates by itself" after a network error is cleared.
 describe('a connection error clears itself once Orbit reads the network again',()=>{
  it('clears runError for rpc_unreachable when the status says the network answers',()=>{
-  expect(src('./Wizard.tsx')).toContain("if (runError && (rail?.complete || runErrorCode === 'rpc_unreachable') && !connectionStillDown(runErrorCode, setupStatus.data, chain)) setRunError(null);");
+  expect(src('./Wizard.tsx')).toContain("if (runError && readSinceLost && (rail?.complete || runErrorCode === 'rpc_unreachable') && !connectionStillDown(runErrorCode, setupStatus.data, chain)) setRunError(null);");
  });
 });
 // A setup opened without a wallet adopts the single deployed Safe, not only the recorded setup target.

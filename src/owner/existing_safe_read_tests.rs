@@ -236,6 +236,13 @@ async fn a_wallet_never_set_up_does_not_block_a_new_setup() {
     let e = crate::onboard::setup_scope::validate_detailed(&taken, "base", None).unwrap_err();
     assert_eq!(e.data.unwrap()["code"], "setup_name_taken");
     assert!(e.message.contains("created nothing"), "{}", e.message);
+    // It names the step that frees the name, never the settings file.
+    assert!(
+        e.message.contains("safe=\"base-safe\" and disconnect=true")
+            && !e.message.contains("settings"),
+        "{}",
+        e.message
+    );
     assert!(validate(&taken, "mainnet", None).is_ok());
     // Its own setup actions are still refused by name.
     let named: crate::onboard::setup_scope::Scope =

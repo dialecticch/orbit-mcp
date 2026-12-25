@@ -1,5 +1,5 @@
 // Only explicit API calls carry the bearer; it is never a host-wide cookie.
-import {askOrbit, callOrbit, readLimitMs} from './transport';
+import {askOrbit, callOrbit, patientKey, patientRead, readLimitMs} from './transport';
 import {captureOwnerToken} from './ownerSession';
 import {READ_TOOLS,forgetReads,keepForPath,sharedRead} from './sharedReads';
 export const TOKEN = captureOwnerToken();
@@ -13,8 +13,10 @@ function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 async function send<T>(path: string, init?: RequestInit): Promise<T> {
-  const { res, text } = await askOrbit(path, {
+  const patient = patientKey(path, init?.body);
+  const ask = (signal?: AbortSignal) => askOrbit(path, {
     ...init,
+    ...(signal ? { signal } : {}),
     headers: {
       ...(init?.headers ?? {}),
       Authorization: `Bearer ${TOKEN}`,
@@ -25,6 +27,7 @@ async function send<T>(path: string, init?: RequestInit): Promise<T> {
         : {}),
     },
   }, readLimitMs(path, init?.method ?? 'GET'));
+  const { res, text } = await (patient ? patientRead(patient, ask) : ask());
   const body = text ? JSON.parse(text) : {};
   if (!res.ok) {
     // The endpoint's error bodies are structured; surface them verbatim.
@@ -199,13 +202,19 @@ export const consoleCall = <T>(tool: string, input: unknown = {}, opts?: { fresh
  * would make the downloaded file a second producer of the batch.
  */
 export async function consoleCallRaw(tool: string, input: unknown = {}): Promise<{ text: string; body: any }> {
-  const res = await callOrbit(`/api/console/${tool}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
-    body: JSON.stringify(input ?? {}),
-  });
-  const text = await res.text();
-  const body = text ? JSON.parse(text) : {};
+  let res: Response, text: string, body: any;
+  try {
+    res = await callOrbit(`/api/console/${tool}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify(input ?? {}),
+    });
+    text = await res.text();
+    body = text ? JSON.parse(text) : {};
+  } catch (e) {
+    // No answer, or half of one: whether Orbit did it isn't known (see noAnswer).
+    throw Object.assign(e instanceof Error ? e : new Error("Orbit didn’t answer."), { noAnswer: true });
+  }
   if (!res.ok) {
     const err = new Error(body.error || body.explanation || `HTTP ${res.status}`) as Error & { status: number; data?: unknown };
     err.status = res.status;
@@ -336,7 +345,7 @@ export interface BatchPrerequisites {
   /** `uncovered` — signed limits exist and don't name this wallet (add-network); the page drafts a carry-over. */
   mandate?: {required:boolean;drafted:boolean|null;pending_proposal:boolean|null;answers_needed:boolean|null;uncovered?:boolean|null};
   /** The owner's wait between the agent's actions; null `chosen_seconds` = not chosen yet (no default). */
-  module_wait?: {chosen_seconds:number|null;question:string;options_seconds:number[]};
+  module_wait?: {chosen_seconds:number|null;question:string;options_seconds:number[];/** Whether the page can save the choice for this network; missing = yes. */can_save?:boolean};
   /** The credential fact for THIS Safe; another Safe's key only ever reads wrong_safe_only. */
   credential?: {state:'available'|'missing'|'wrong_safe_only'|'pending_settlement'|'legacy_unscoped'|'unreadable';scope?:'exact'|'legacy_unscoped'|null;checked_safe:string;curator:string;issuance_unavailable?:string|null;unreadable_reason?:string|null};
   /** Ownership handoff from receipts, the typed broadcast record and a live owner read. */
@@ -738,8 +747,12 @@ export const getWatchdogSettings=(identity:WatchdogIdentity)=>api<WatchdogSettin
 export const applyWatchdogSettings=(identity:WatchdogIdentity,revision:string,settings:WatchdogLocalSettings)=>api<WatchdogSettings>('/api/settings/watchdog',{method:'POST',cache:'no-store',body:JSON.stringify({identity,revision,settings})});
 
 export interface ReviewedBatchIdentity {safe:string;expected_safe:string;expected_chain_id:number;safe_tx_hash:string}
+/** Orbit's own comparison of the setup that is active now with the one signed after it. `same` null: it couldn't compare. */
+export interface SetupsCompared {same:boolean|null;owner_words:string;active_review:ReviewedBatchIdentity|null;only_in_active?:string[];only_in_just_signed?:string[];permissions_differ?:boolean;calls_differ?:boolean}
 export interface ReviewedSimulation {status:'verified'|'unverified'|'failed';safe?:string;safe_address?:string;chain_id?:number;safe_tx_hash?:string;historical?:boolean;block_number?:number|null;block_hash?:string|null;reason?:string|null;checks_passed?:number;checks_total?:number;scope?:string;checks?:unknown[]}
 export interface ReviewedBatchStatus {safe:string;safe_address:string;module:string;chain:string;chain_id:number;safe_tx_hash:string;reviewed_nonce:number;nonce_matches?:boolean;simulation?:ReviewedSimulation|null;reviewed_root:string;execution_status:'pending'|'not_observed'|'confirmed'|'superseded';superseded?:boolean;execution:{transaction_hash:string;block_number:number;block_hash:string}|null;postconditions:{root_matches:boolean;module_enabled:boolean;operator_active:boolean};local_root_active:boolean;execution_postconditions_met:boolean;next:string;
+ /** An earlier approval ran instead of this review, and setup isn't finished with it yet. */
+ earlier_setup?:SetupsCompared|null;
  /** The owner already downloaded this change's file. */
  owner_exported?:boolean;
  /** The proposal engine's last answer for this change, kept server-side. */

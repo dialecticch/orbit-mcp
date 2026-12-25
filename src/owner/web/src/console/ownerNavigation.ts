@@ -54,7 +54,8 @@ export const RULE_ROUTE_KEYS = ['caps.per_tx','caps.daily_deployment','caps.per_
   'scope.denied_position_ids','cadence.max_actions_per_hour','cadence.max_actions_per_day','perp-markets'] as const;
 export type RuleRouteKey = typeof RULE_ROUTE_KEYS[number];
 export interface SafeScope { safe: string; chain: string; chainId: number; address: string;
-  /** Connected, and Orbit can't confirm it is the user's: no address to copy, no request for money. */ notConfirmed?: true }
+  /** Connected, and Orbit can't confirm it is the user's: no address to copy, no request for money. */ notConfirmed?: true;
+  /** Connected, and Orbit read that it has no Orbit module: nothing of it is watched or waiting to be finished. */ notSetUp?: true }
 export interface Destination { chain: string; chainId: number; scope?: SafeScope }
 export interface LocationIntent {
   page: Page;

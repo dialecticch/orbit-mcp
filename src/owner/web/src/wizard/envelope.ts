@@ -297,7 +297,7 @@ export function preparationCause(report: SetupReport): PreparationCause | null {
  * sentence and one next step. Service faults belong to the proposer card, and
  * waits (no code) are not refusals, so both give null. */
 /** When trying again right away can't help, the user's own next step (never "ask your agent"). */
-export const UNCHECKED_LATER = "Nothing is lost. Check again in a few minutes.";
+export const UNCHECKED_LATER = "Nothing is lost. You can check again now.";
 /** Stages before anything exists on chain; a run that reached a later one has created the wallet (or more). */
 const NOTHING_CREATED_YET = ["access_code", "collect_inputs", "routing", "operator_ready"];
 export function setupStop(report: SetupReport, network: string): { code: string; sentence: string; note: string; /** false: trying again can't help (Orbit said so, or didn't say); the page offers the plain next step. */ retry?: boolean } | null {
@@ -321,6 +321,23 @@ export function setupStop(report: SetupReport, network: string): { code: string;
       return null;
   }
 }
+
+/** Orbit's own sentences for a run that couldn't check the network before creating anything (NETWORK_UNCHECKED in
+ * src/onboard/executor.rs, PROVIDER_UNCHECKED in src/chain/module_factory.rs). What follows them in a report is for the agent. */
+export const ORBIT_WAIT_SENTENCES = [
+  "Orbit couldn't check the network just now, so nothing was created. Try again in a moment.",
+  "Orbit couldn't check this network just now, so nothing was created. Nothing is wrong with your wallet; try again in a moment.",
+] as const;
+/** The same wait where Orbit's own text is written for the agent (a step whose read got no answer). */
+export const WAIT_UNREAD = "Orbit couldn’t reach the network just now. Nothing is lost.";
+/** A run that ended without doing its step only because the network gave no answer: the sentence to show next to the button.
+ * Null for every other stop without a code (a confirmation, a person's step, missing gas): those have their own screens. */
+export function setupWait(report: Pick<SetupReport, "stopped" | "stopped_code" | "retry">): string | null {
+  if (report.stopped_code || !report.stopped) return null;
+  return ORBIT_WAIT_SENTENCES.find(s => report.stopped!.startsWith(s)) ?? (report.retry === true ? WAIT_UNREAD : null);
+}
+/** How long after a run a reloaded page still says "just now". */
+export const SAVED_WAIT_MS = 10 * 60_000;
 
 type RailStages = { complete?: boolean; stages: { id: string; status: { kind: string } }[] };
 
@@ -405,13 +422,23 @@ export function connectionStillDown(code: string | null | undefined, status: obj
   return !(reach?.chain === chain && reach.reachable === true);
 }
 
+/** Said when the request that starts setup got no answer: Orbit may have started or not. */
+export const START_LOST = "The connection dropped before Orbit could confirm that setup started.";
+export const START_LOST_AGAIN = `${START_LOST} Press the button again.`;
+
 export async function runSetup(chain: string, token: string, revisions: { gas_top_up_revision?: string; erc20_allowlist_revision?: string; perp_market_revision?: string; owner_started?: boolean } = {}): Promise<SetupReport> {
-  const res = await callOrbit("/api/console/run_quick_setup", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ chain, ...revisions }),
-  });
-  const body = await res.json();
+  let res: Response, body: any;
+  try {
+    res = await callOrbit("/api/console/run_quick_setup", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ chain, ...revisions }),
+    });
+    body = await res.json();
+  } catch (e) {
+    // No answer, or half of one. It only chooses the sentence; nothing is sent again by itself.
+    throw Object.assign(e instanceof Error ? e : new Error("Orbit didn’t answer."), { noAnswer: true });
+  }
   if (!res.ok) throw Object.assign(new Error(body.error || body.explanation || `HTTP ${res.status}`), { data: body.data });
   return body;
 }

@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::policy::{
     mandate::{Mandate, parse_amount},
     matrix::MatrixOutcome,
+    room,
     sources::{Severity, StalenessTier},
 };
 use crate::writes::{BuiltCall, CallSpec, SimulationResult};
@@ -431,7 +432,7 @@ pub fn classify(facts: &ActionFacts) -> &'static str {
 }
 
 /// The entry a per-address cap table has for `to`, whatever the letter case of its key.
-fn per_address(
+pub(super) fn per_address(
     caps: &std::collections::BTreeMap<String, String>,
     to: alloy::primitives::Address,
 ) -> Option<String> {
@@ -515,6 +516,23 @@ fn age_and_limit(age_s: Option<u64>, limit_s: u64) -> String {
             age_words(limit_s)
         ),
     }
+}
+
+/// The limit for one action: the signed one, or the one of its own a token going out has.
+pub(super) fn per_tx_limit(mandate: &Mandate, facts: &ActionFacts) -> Option<U256> {
+    let d = facts.ccy_decimals;
+    let mut limit = parse_amount(&mandate.caps.per_tx, d).ok();
+    for (token, amount) in &mandate.caps.per_token {
+        let outflow_token = facts
+            .sim
+            .balance_diffs
+            .iter()
+            .any(|bd| bd.delta.starts_with('-') && bd.token.eq_ignore_ascii_case(token));
+        if outflow_token {
+            limit = parse_amount(amount, d).ok();
+        }
+    }
+    limit
 }
 
 /// The per-action cap refusal, with the value and the limit, both in the Safe's
@@ -711,7 +729,6 @@ pub fn evaluate_with_reasons(
     // never an absent cap. The shared detector (`policy::mandate::cap_parse_failure`)
     // is the one the reporting surface calls.
     let cap_parse_error = crate::policy::mandate::cap_parse_failure(mandate, d);
-    let per_tx_cap = parse_amount(&mandate.caps.per_tx, d).ok();
     let daily_cap = parse_amount(&mandate.caps.daily_deployment, d).ok();
     let remaining_daily = daily_cap.map(|cap| cap.saturating_sub(counters.spent_24h_raw));
 
@@ -975,8 +992,8 @@ pub fn evaluate_with_reasons(
                 (feed.exit_capacity_raw, facts.position_value_after_raw)
         {
             // post-increase position ≤ pct% × 24h exit capacity
-            let limit = cap * U256::from(mandate.caps.exit_capacity_pct) / U256::from(100u64);
-            if after > limit {
+            let limit = room::share(cap, u64::from(mandate.caps.exit_capacity_pct));
+            if !room::fits(after, Some(limit)) {
                 return base(
                     deny(
                         "feed.exit_capacity",
@@ -1152,19 +1169,8 @@ pub fn evaluate_with_reasons(
 
         // 6. per-tx cap (with per-token override on the outflow token)
         rules.push("caps.per_tx".into());
-        let mut effective_cap = per_tx_cap;
-        for (token, amount) in &mandate.caps.per_token {
-            let outflow_token = facts
-                .sim
-                .balance_diffs
-                .iter()
-                .any(|bd| bd.delta.starts_with('-') && bd.token.eq_ignore_ascii_case(token));
-            if outflow_token {
-                effective_cap = parse_amount(amount, d).ok();
-            }
-        }
-        if let Some(cap) = effective_cap
-            && notional > cap
+        if let Some(cap) = per_tx_limit(mandate, facts)
+            && !room::fits(notional, room::left(cap, U256::ZERO))
         {
             let mut draft = base(
                 deny(
@@ -1226,7 +1232,7 @@ pub fn evaluate_with_reasons(
                         );
                     }
                 };
-                if notional > cap {
+                if !room::fits(notional, room::left(cap, U256::ZERO)) {
                     return base(
                         deny(
                             "caps.per_target",
@@ -1288,7 +1294,7 @@ pub fn evaluate_with_reasons(
                         remaining_daily,
                     );
                 }
-                if sent + notional > daily {
+                if !room::fits(notional, room::left(daily, sent)) {
                     let mut draft = base(
                         deny(
                             "caps.per_target_daily",
@@ -1363,7 +1369,7 @@ pub fn evaluate_with_reasons(
             );
         }
         if let Some(cap) = daily_cap
-            && counters.spent_24h_raw + notional > cap
+            && !room::fits(notional, room::left(cap, counters.spent_24h_raw))
         {
             let remaining = cap.saturating_sub(counters.spent_24h_raw);
             return base(
@@ -1406,7 +1412,7 @@ pub fn evaluate_with_reasons(
                 match (facts.nav_raw, facts.position_value_after_raw) {
                     (Some(nav), Some(after)) if nav.is_positive() => {
                         // after / nav > pct/100  ⟺  after * 100 > nav * pct
-                        if after * U256::from(100u64) > nav.abs() * U256::from(max_pct as u64) {
+                        if !room::fits(after, Some(room::share(nav.abs(), u64::from(max_pct)))) {
                             return base(
                                 deny(
                                     "caps.concentration",
@@ -2676,6 +2682,82 @@ allow_debt_positions = false
             Severity::Normal,
             "OPEN",
         )
+    }
+
+    /// For every amount limit of a Safe's own rules: the room named for it is what the check allows,
+    /// to the smallest unit.
+    #[test]
+    fn the_room_named_passes_the_check_and_one_unit_more_is_refused() {
+        use crate::{instructions::direction::Direction, policy::what_fits};
+        let units = |n: u64| U256::from(n) * U256::from(1_000_000u64);
+        let to = RECIPIENT.to_checksum(None);
+        let m = mandate_with_targets(
+            &format!("per_target = {{ \"{to}\" = \"120\" }}"),
+            &format!("per_target_daily = {{ \"{to}\" = \"200\" }}"),
+        );
+        for (rule, room) in [
+            ("caps.per_tx", 500),
+            ("caps.daily_deployment", 100),
+            ("caps.concentration", 110),
+            ("feed.exit_capacity", 110),
+            ("caps.per_target", 120),
+            ("caps.per_target_daily", 50),
+        ] {
+            let leaf = rule.starts_with("caps.per_target");
+            let h = if leaf { owner_leaf(10) } else { f(10) };
+            let mut hf = facts(&h, Some(10));
+            hf.manifest_direction = Some(Direction::Increase);
+            hf.leaf_recipient = leaf.then_some(RECIPIENT);
+            let mut counters = zero_counters();
+            counters.spent_24h_to_recipient = leaf.then_some(U256::ZERO);
+            match rule {
+                "caps.daily_deployment" => counters.spent_24h_raw = units(1_900),
+                "caps.concentration" => hf.position_value_after_raw = Some(units(900)),
+                "feed.exit_capacity" => hf.feed = Some(feed_facts(Some(true), Some(2_400))),
+                "caps.per_target_daily" => {
+                    counters.spent_24h_to_recipient = Some(units(150));
+                }
+                _ => {}
+            }
+            let rooms = what_fits::rooms(&m, &hf, &counters, None).unwrap();
+            let tight = what_fits::Room {
+                rule,
+                left: units(room),
+            };
+            assert_eq!(rooms[0], tight, "{rooms:?}");
+            let mut run = |amount| {
+                hf.position_value_after_raw = what_fits::position_after(&hf, amount);
+                hf.notional_raw = Some(amount);
+                evaluate(
+                    &m,
+                    &hf,
+                    &counters,
+                    StalenessTier::Fresh,
+                    Severity::Normal,
+                    "OPEN",
+                )
+            };
+            let over = run(units(room) + U256::from(1u64));
+            assert_eq!(verdict_rule(&over), Some(rule));
+            assert_eq!(verdict_rule(&run(units(room))), None, "{rule}");
+        }
+    }
+
+    /// A figure that is missing gives no amount at all.
+    #[test]
+    fn a_missing_figure_names_no_room() {
+        use crate::policy::what_fits::rooms;
+        let (m, h) = (mandate(), f(10));
+        assert!(rooms(&m, &facts(&h, Some(10)), &zero_counters(), None).is_some());
+        let mut unread = zero_counters();
+        unread.spend_incomplete = Some("unread".into());
+        assert_eq!(rooms(&m, &facts(&h, Some(10)), &unread, None), None);
+        let mut no_value = facts(&h, Some(10));
+        no_value.position_value_after_raw = None;
+        assert_eq!(rooms(&m, &no_value, &zero_counters(), None), None);
+        let mut no_total = facts(&h, Some(10));
+        no_total.nav_raw = None;
+        assert_eq!(rooms(&m, &no_total, &zero_counters(), None), None);
     }
 
     /// An owner-composed egress leaf whose recipient the mandate does not name under
@@ -4277,6 +4359,40 @@ allow_debt_positions = false
             delta: "50".into(),
         }];
         h
+    }
+
+    /// A position that is left through a withdrawal queue has no exit figure, and a deposit into it
+    /// goes through. As a figure of zero it would be refused, so it must stay absent.
+    #[test]
+    fn a_deposit_into_a_position_with_a_withdrawal_queue_is_not_refused() {
+        let m = mandate();
+        let h = increase_h();
+        let judged = |exit_cap: Option<u64>| {
+            let mut inc = facts(&h, Some(1));
+            inc.position_value_after_raw = Some(U256::from(1_000_000u64));
+            inc.feed = Some(feed_facts(None, exit_cap));
+            evaluate(
+                &m,
+                &inc,
+                &zero_counters(),
+                StalenessTier::Fresh,
+                Severity::Normal,
+                "OPEN",
+            )
+        };
+        let queue = judged(None);
+        assert!(
+            matches!(queue.verdict, Verdict::Allow),
+            "{:?}",
+            queue.verdict
+        );
+        assert!(
+            queue
+                .rules_evaluated
+                .iter()
+                .any(|x| x == "feed.exit_capacity")
+        );
+        assert_eq!(verdict_rule(&judged(Some(0))), Some("feed.exit_capacity"));
     }
 
     /// `deposit_open: false` is advisory: vaults can report maxDeposit(safe)=0 while

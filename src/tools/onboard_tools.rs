@@ -194,12 +194,7 @@ impl Service {
         cfg: crate::settings::MachineConfig,
     ) -> Result<crate::settings::MachineConfig, McpError> {
         use crate::onboard::quick_setup as qs;
-        let refuse = |why: String, code: &str| {
-            McpError::invalid_params(
-                crate::redact::scrub(&why),
-                Some(serde_json::json!({"code": code})),
-            )
-        };
+        let refuse = |why: String, code: &str| module_step_refusal(&why, code);
         let state_dir = self.settings().state_dir();
         let store = qs::Store::new(state_dir.join("quick-setup"));
         // A re-plan whose config rewrite didn't finish is finished first (acting process only).
@@ -273,15 +268,20 @@ impl Service {
                 (Ok(true), _) | (_, Ok(true)) => return Ok(cfg),
                 (Ok(false), Ok(false)) => {}
                 _ => {
+                    let why = code_empty.as_ref().err().or(enabled.as_ref().err());
                     return Err(refuse(
-                        qs::MODULE_REPLAN_UNREAD.into(),
+                        format!(
+                            "{} ({})",
+                            qs::MODULE_REPLAN_UNREAD,
+                            why.map(String::as_str).unwrap_or_default()
+                        ),
                         "module_creation_unverified",
                     ));
                 }
             }
         }
         qs::replan_decision(in_owner_batch, code_empty, enabled)
-            .map_err(|why| refuse(why, "module_updated"))?;
+            .map_err(|why| module_step_refusal(&why, replan_refusal_code(&why)))?;
         // An address planned before that a replaced batch switched on must be switched off first.
         let earlier =
             qs::replanned_from(&receipt).map_err(|why| refuse(why, "module_receipt_unreadable"))?;
@@ -326,12 +326,7 @@ impl Service {
         prior: Option<crate::onboard::quick_setup::Receipt>,
     ) -> Result<crate::settings::MachineConfig, McpError> {
         use crate::onboard::quick_setup as qs;
-        let refuse = |why: String, code: &str| {
-            McpError::invalid_params(
-                crate::redact::scrub(&why),
-                Some(serde_json::json!({"code": code})),
-            )
-        };
+        let refuse = |why: String, code: &str| module_step_refusal(&why, code);
         if cfg.module == alloy::primitives::Address::ZERO {
             return Ok(cfg);
         }
@@ -741,7 +736,6 @@ impl Service {
         machine: &str,
         tier: &str,
     ) -> Result<crate::onboard::subscription_consent::Quote, McpError> {
-        use alloy::providers::Provider;
         let payer = self.subscription_payer(machine)?;
         let settings = self.settings();
         let configured = settings.packages.catalog_url.as_deref().ok_or_else(|| {
@@ -759,8 +753,7 @@ impl Service {
         let provider = providers
             .get("base")
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e.to_string()), None))?;
-        let chain_id = provider
-            .get_chain_id()
+        let chain_id = crate::chain::read_cache::chain_id(provider)
             .await
             .map_err(|_| McpError::internal_error("Base billing RPC unavailable", None))?;
         let decimals = crate::chain::module::IERC20::new(crate::onboard::subscribe::USDC, provider)
@@ -934,6 +927,45 @@ async fn fork_lacks_the_safe(
     alloy::providers::Provider::get_code_at(p, safe)
         .await
         .is_ok_and(|code| code.is_empty())
+}
+
+/// A refusal of the module checks before the setup approval. A check the connection cut short says
+/// that trying again can help (see [`crate::onboard::setup_batch::module_unverified_data`]).
+fn module_step_refusal(why: &str, code: &str) -> McpError {
+    let data = if code == "module_creation_unverified" {
+        crate::onboard::setup_batch::module_unverified_data(
+            crate::indexer::event_sync::is_failed_connection(why),
+        )
+    } else {
+        serde_json::json!({"code": code})
+    };
+    McpError::invalid_params(crate::redact::scrub(why), Some(data))
+}
+
+/// The setup approval's last reads (the wallet's number and permissions, the newest block) come before
+/// anything of it is saved: when the connection cut one short, trying again can help. A typed refusal
+/// and any other cause stay as they are.
+#[cfg(any(feature = "write", test))]
+fn cut_read_says_retry(mut e: McpError) -> McpError {
+    if e.data.is_none() {
+        let data = crate::onboard::setup_batch::module_unverified_data(
+            crate::indexer::event_sync::is_failed_connection(&e.message),
+        );
+        if data["retry"] == true {
+            e.data = Some(data);
+        }
+    }
+    e
+}
+
+/// The code for [`crate::onboard::quick_setup::replan_decision`]'s refusal: a fact it couldn't read
+/// is an unfinished check, not an updated module.
+fn replan_refusal_code(why: &str) -> &'static str {
+    if why.starts_with(crate::onboard::quick_setup::MODULE_REPLAN_UNREAD) {
+        "module_creation_unverified"
+    } else {
+        "module_updated"
+    }
 }
 
 /// A batch that creates the module is delivered only when the fork proved it. When the check could
@@ -1178,6 +1210,18 @@ fn connection_address_invalid(message: impl Into<std::borrow::Cow<'static, str>>
 
 /// `record_rpc_profile`'s refusal when a connection did not answer, could not be read, or answered as
 /// another network (`connection_wrong_network`). The owner's sentence names the network, never the address.
+/// A connection Orbit's reference check refused; the page shows `owner_words`.
+fn adoption_refused(r: crate::onboard::reference_rpc::AdoptionRefusal) -> McpError {
+    McpError::invalid_params(
+        r.sentence(),
+        Some(serde_json::json!({
+            "code": r.code(),
+            "retry": r.retry(),
+            "owner_words": r.sentence(),
+        })),
+    )
+}
+
 fn connection_probe_failed(chain: &str, error: &str) -> McpError {
     let code = if crate::onboard::rpc_choice::is_wrong_network_identity_error(error) {
         "connection_wrong_network"
@@ -1756,7 +1800,7 @@ impl Service {
         if let Some(refusal) = &plan.module_refusal {
             return Err(McpError::invalid_params(
                 refusal.clone(),
-                Some(plan.refusal_data()),
+                Some(plan.refusal_data(crate::indexer::event_sync::is_failed_connection)),
             ));
         }
         // On an OrbitProvider Safe, enableModule only for the module this same batch creates.
@@ -1876,13 +1920,19 @@ impl Service {
             super::cooldown_tools::with_settings(
                 &settings.state_dir(),
                 &machine,
+                &cfg.chain,
                 settings_snapshot,
                 &plan.calls,
                 cfg.module,
                 composed_root,
             )?
         } else {
-            super::cooldown_tools::configuration_only_settings(&plan.calls, cfg.module)?
+            super::cooldown_tools::configuration_only_settings(
+                &settings.state_dir(),
+                &cfg.chain,
+                &plan.calls,
+                cfg.module,
+            )?
         };
         let now_ms = chrono::Utc::now().timestamp_millis() as u64;
         let (batch, call_summary) = crate::owner_tx::build_batch(
@@ -2080,10 +2130,7 @@ impl Service {
                 } else {
                     "module_creation_unverified"
                 };
-                McpError::invalid_params(
-                    crate::redact::scrub(&why),
-                    Some(serde_json::json!({"code": code})),
-                )
+                module_step_refusal(&why, code)
             })?;
         }
 
@@ -2098,7 +2145,8 @@ impl Service {
                 })?,
                 false,
             )
-            .await?
+            .await
+            .map_err(cut_read_says_retry)?
         } else {
             serde_json::Value::Null
         };
@@ -2309,12 +2357,13 @@ impl Service {
         settings: &Settings,
         chain: &str,
         scope: Option<&crate::onboard::setup_scope::Scope>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, crate::setup::cooldowns::CopiedFrom)> {
         let target = crate::kit_chain::canonicalize(chain);
         if crate::setup::cooldowns::chosen_seconds(&settings.state_dir(), chain).is_some()
-            || settings.machines.values().any(|m| {
+            || settings.machines.iter().any(|(name, m)| {
                 crate::kit_chain::canonicalize(&m.chain) == target
                     && crate::onboard::setup_scope::counts_as_set_up(settings, m)
+                    && self.first_setup_complete(name, m)
             })
         {
             return None;
@@ -2329,7 +2378,41 @@ impl Service {
         let cfg = settings.machines.get(&name)?;
         let providers = self.providers();
         let provider = providers.get(&cfg.chain).ok()?;
-        super::cooldown_tools::source_wait(provider, cfg.module).await
+        let seconds = super::cooldown_tools::source_wait(provider, cfg.module).await?;
+        let chain = crate::kit_chain::canonicalize(&cfg.chain);
+        Some((
+            seconds,
+            crate::setup::cooldowns::CopiedFrom { safe: name, chain },
+        ))
+    }
+
+    /// While `machine`'s setup goes on without a saved wait: the wait of the Safe its network is added
+    /// from is read again. Nothing for a wallet that isn't added from another one.
+    async fn copy_source_wait_later(&self, settings: &Settings, machine: &str, chain: &str) {
+        let Some(chain_id) = crate::chain::chain_id_for(chain) else {
+            return;
+        };
+        if crate::setup::cooldowns::load(&settings.state_dir(), chain_id).is_some() {
+            return;
+        }
+        let Some((name, source)) =
+            crate::onboard::setup_scope::resume_for_configured(settings, machine)
+                .ok()
+                .flatten()
+                .and_then(|id| settings.machines.get_key_value(&id.source_safe?))
+        else {
+            return;
+        };
+        let providers = self.providers();
+        if let Ok(provider) = providers.get(&source.chain) {
+            let state = settings.state_dir();
+            let from = crate::setup::cooldowns::CopiedFrom {
+                safe: name.clone(),
+                chain: crate::kit_chain::canonicalize(&source.chain),
+            };
+            super::cooldown_tools::copy_wait_later(&state, chain_id, provider, source.module, from)
+                .await;
+        }
     }
 
     /// `{active, uncovered}`: `uncovered` is true when signed limits are active and no configured Safe
@@ -2434,8 +2517,16 @@ impl Service {
                 .any(|m| live(m) && machine_chain(m) == *f)
         });
         let source_name = if let Some(focus) = focus_key.as_deref().filter(|_| !has_focus_safe) {
-            crate::onboard::add_chain_context::source_name(settings, focus, requested_source)
-                .map_err(|e| source_safe_error(settings, focus, requested_source, &e))?
+            // A wallet on this network that can't be used isn't one to add the network from: the
+            // status is about the new wallet beside it.
+            let source = requested_source.filter(|name| {
+                settings
+                    .machines
+                    .get(*name)
+                    .is_none_or(|m| m.safe.is_zero() || live(m) || machine_chain(m) != focus)
+            });
+            crate::onboard::add_chain_context::source_name(settings, focus, source)
+                .map_err(|e| source_safe_error(settings, focus, source, &e))?
         } else {
             // This selects the status focus only; no cross-chain owner inheritance.
             requested_source
@@ -4369,6 +4460,12 @@ impl Service {
             // (one copy), and only while the first setup is still in progress. Read from the installed packages
             // too when the plan names none, so a Safe that owes limits always gets its reason.
             let first_done = self.first_setup_complete(machine, cfg);
+            if !first_done {
+                self.copy_source_wait_later(&settings, machine, &cfg.chain).await;
+            }
+            // Read once, so the wait and where it came from belong together.
+            let saved_wait = crate::chain::chain_id_for(&cfg.chain)
+                .and_then(|id| crate::setup::cooldowns::load_with_source(&settings.state_dir(), id));
             let mandate_why = setup_plan
                 .as_ref()
                 .and_then(|p| crate::onboard::optional_packages::why_while_setting_up(first_done, &p.package_ids))
@@ -4404,7 +4501,13 @@ impl Service {
                     crate::perp_markets::list_step(plan, &installed, draft.as_ref())
                 }).flatten(),
                 "module_wait": (!first_done).then(|| serde_json::json!({
-                    "chosen_seconds": crate::setup::cooldowns::chosen_seconds(&settings.state_dir(), &cfg.chain),
+                    "chosen_seconds": saved_wait.as_ref().map(|(seconds, _, _)| seconds),
+                    // Where it came from: `owner`, `care_level` or `source_safe` (copied, perhaps only just now).
+                    "source": saved_wait.as_ref().map(|(_, source, _)| source),
+                    // With `source_safe`: that Safe's name and network, as they were when it was copied.
+                    "copied_from": saved_wait.as_ref().and_then(|(_, _, from)| from.as_ref()),
+                    // Whether the page's own request can save a choice for this network.
+                    "can_save": crate::chain::chain_id_for(&cfg.chain).is_some_and(crate::setup::cooldowns::can_save),
                     "question": crate::setup::cooldowns::QUESTION,
                     "options_seconds": crate::setup::cooldowns::OPTIONS_SECONDS,
                     "record_route": crate::setup::cooldowns::ROUTE,
@@ -4769,6 +4872,28 @@ impl Service {
         // wallets read is only a wait: `next` names prepare_watchdog, never "Nothing needs doing"
         // or the setup page.
         protection_restart_next(&mut body, protection_is_the_step);
+        // A wallet that can't be used holds the name a new one needs: no setup step on that network
+        // can go ahead, so its packages aren't offered.
+        // A status about a wallet that is set up keeps its own steps, except for another network.
+        let about = body["safe"].as_str().and_then(|name| settings.machines.get(name));
+        let target = args
+            .chain
+            .clone()
+            .or_else(|| crate::onboard::surface::load_chain(&settings.state_dir()))
+            .or_else(|| about.map(|cfg| cfg.chain.clone()));
+        let working = about.is_some_and(|cfg| {
+            crate::onboard::setup_scope::counts_as_set_up(&settings, cfg)
+                && args.chain.as_deref().is_none_or(|c| {
+                    crate::chain::chain_id_for(c) == crate::chain::chain_id_for(&cfg.chain)
+                })
+        });
+        if let Some(words) = target
+            .as_deref()
+            .filter(|_| !working)
+            .and_then(|chain| crate::onboard::setup_scope::name_taken(&settings, chain))
+        {
+            crate::onboard::setup_scope::hold_status(&mut body, &words);
+        }
         // The access code comes before everything else.
         crate::access_code::apply_status(&settings, &mut body);
         // The tier the stored access code's perk includes, as the Curator's code check reported it when the
@@ -4783,7 +4908,10 @@ impl Service {
             .as_str()
             .is_some_and(|name| crate::onboard::connected_safe::not_confirmed(&settings, name))
         {
-            crate::onboard::connected_safe::hold_status(&mut body);
+            crate::onboard::connected_safe::hold_status(
+                &mut body,
+                self.wallets_can_be_taken_out(),
+            );
         }
         // What still stands between this wallet and working, in the words already behind each verdict.
         #[cfg(feature = "write")]
@@ -4895,8 +5023,17 @@ impl Service {
         ))]))
     }
 
+    /// Whether this Orbit takes a connected wallet out again: before any limits, and never in the
+    /// read-only build.
+    pub(super) fn wallets_can_be_taken_out(&self) -> bool {
+        #[cfg(feature = "write")]
+        return self.never_governed();
+        #[cfg(not(feature = "write"))]
+        false
+    }
+
     #[tool(
-        description = "LOCAL-CONFIG WRITE + chain reads. Configure an EXISTING Safe into Orbit (Options 2/3): probes each chain for a Safe-shaped contract at the address (unreachable is reported as could-not-check, never as absent), enumerates the Safe's ENABLED modules on each chain and adopts the ONE that answers the makinaX interface (a supplied `module` is verified the same way; reachable + wrong ⇒ not written), then writes one `[safes.<chain>-safe]` block per chain into the config — appended to the existing file after a timestamped backup, or replacing `orbit-mcp init`'s zero-address placeholder in place — and hot-reloads. Refuses a safe already configured on that chain (names the block). Every probe and identification sentence is returned verbatim. Writes NO chain state and no secrets; `apply_config=false` reports without writing. Only a Safe that answers on the network is connected: anything else, or a network that can't be read, is refused and nothing is saved. The answer lists the wallet's approval keys (approval_keys): ask the user to check that they are their own. If Orbit already knows the user's approval key and it doesn't control the wallet, it is refused. If Orbit can't confirm the wallet is the user's (ownership not_confirmed), never give its address for sending money and never ask the user to fund it. BEFORE CONNECTING, tell the user: a connected wallet can be looked at, but Orbit can't be set up on it in this version (one this installation has Orbit's setup records for, set up here or with the state folder copied over, works as before); Quick Setup creates a new wallet that works with everything. Connect only if they still want it. A Safe without Orbit's module enabled is refused and nothing is saved: what works today is a new wallet from setup. Orbit's setup status will still list setup steps (keystores, owner batch) that can't be completed for it in this version, so don't start them."
+        description = "LOCAL-CONFIG WRITE + chain reads. Configure an EXISTING Safe into Orbit (Options 2/3): probes each chain for a Safe-shaped contract at the address (unreachable is reported as could-not-check, never as absent), enumerates the Safe's ENABLED modules on each chain and adopts the ONE that answers the makinaX interface (a supplied `module` is verified the same way; reachable + wrong ⇒ not written), then writes one `[safes.<chain>-safe]` block per chain into the config — appended to the existing file after a timestamped backup, or replacing `orbit-mcp init`'s zero-address placeholder in place — and hot-reloads. Refuses a safe already configured on that chain (names the block). Every probe and identification sentence is returned verbatim. Writes NO chain state and no secrets; `apply_config=false` reports without writing. Only a Safe that answers on the network is connected: anything else, or a network that can't be read, is refused and nothing is saved. The answer lists the wallet's approval keys (approval_keys): ask the user to check that they are their own. If Orbit already knows the user's approval key and it doesn't control the wallet, it is refused. If Orbit can't confirm the wallet is the user's (ownership not_confirmed), never give its address for sending money and never ask the user to fund it. BEFORE CONNECTING, tell the user: a connected wallet can be looked at, but Orbit can't be set up on it in this version (one this installation has Orbit's setup records for, set up here or with the state folder copied over, works as before); Quick Setup creates a new wallet that works with everything. Connect only if they still want it. A Safe without Orbit's module enabled is refused and nothing is saved: what works today is a new wallet from setup. Orbit's setup status will still list setup steps (keystores, owner batch) that can't be completed for it in this version, so don't start them. `disconnect=true` does the reverse for one wallet: read that parameter first, ask the user and name the wallet."
     )]
     pub(crate) async fn configure_safe(
         &self,
@@ -4904,6 +5041,15 @@ impl Service {
     ) -> Result<CallToolResult, McpError> {
         // No first-setup step runs before the access code.
         crate::access_code::gate(&self.settings())?;
+        if args.disconnect == Some(true) {
+            #[cfg(feature = "write")]
+            return self.disconnect_wallet(args).await;
+            #[cfg(not(feature = "write"))]
+            return Err(McpError::invalid_params(
+                "This read-only Orbit can't take a wallet out of its list. Nothing was changed.",
+                Some(serde_json::json!({"code": "read_only"})),
+            ));
+        }
         use crate::safe_config::{self as sc, ProbeOutcome};
         let safe = crate::owner_targets::parse_checksummed("safe", &args.safe)
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e.to_string()), None))?;
@@ -5491,7 +5637,10 @@ impl Service {
             );
         }
         if apply && !marks.is_empty() {
-            next = format!("{next} {}", cs::NOT_CONFIRMED_NEXT);
+            next = format!(
+                "{next} {}",
+                cs::not_confirmed_next(self.wallets_can_be_taken_out())
+            );
         }
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &serde_json::json!({
@@ -5610,6 +5759,25 @@ impl Service {
         &self,
         Parameters(args): Parameters<RecordRpcProfileArgs>,
     ) -> Result<CallToolResult, McpError> {
+        crate::heap_future::on_heap(|| self.record_rpc_profile_by(args, false)).await
+    }
+
+    /// The setup page's "Save connection" (owner token, same origin). It may also save on a network
+    /// whose Safe left these settings, as after the wallet was taken out: there no one's signature
+    /// could be asked for. The network stays guarded, so the agent's route stays closed.
+    #[cfg(feature = "write")]
+    pub(crate) async fn record_rpc_profile_from_owner_page(
+        &self,
+        args: RecordRpcProfileArgs,
+    ) -> Result<CallToolResult, McpError> {
+        self.record_rpc_profile_by(args, true).await
+    }
+
+    async fn record_rpc_profile_by(
+        &self,
+        args: RecordRpcProfileArgs,
+        from_owner_page: bool,
+    ) -> Result<CallToolResult, McpError> {
         // No first-setup step runs before the access code.
         crate::access_code::gate(&self.settings())?;
         let kind = crate::onboard::rpc_choice::RpcKind::parse(&args.kind).ok_or_else(|| {
@@ -5659,7 +5827,9 @@ impl Service {
         // A network that had a Safe stays guarded even when the Safe is no longer in the settings (removing it
         // from the file must not turn this into the plain, unsigned route). With no Safe to name who signs,
         // only the owner page can change it.
-        if crate::connections_approved::guarded_without_safe(&settings, &chain) {
+        let guarded_without_safe =
+            crate::connections_approved::guarded_without_safe(&settings, &chain);
+        if guarded_without_safe && !from_owner_page {
             return Err(McpError::invalid_params(
                 format!(
                     "{}'s connections can't be changed from chat right now: its Safe is no \
@@ -5850,12 +6020,17 @@ impl Service {
             crate::onboard::reference_reads::Tuning::from_fork(&settings.fork),
         )
         .await
-        .map_err(|r| {
-            McpError::invalid_params(
-                r.sentence(),
-                Some(serde_json::json!({"code": r.code(), "retry": r.retry()})),
+        .map_err(adoption_refused)?;
+        // With no Safe the check above has nothing to compare, so the network's history is compared instead.
+        if guarded_without_safe {
+            crate::onboard::reference_rpc::check_history(
+                &answered,
+                &chain,
+                crate::onboard::reference_reads::Tuning::from_fork(&settings.fork),
             )
-        })?;
+            .await
+            .map_err(adoption_refused)?;
+        }
         // What the send gate reads is this network's ordered [rpc_urls] list; the reference endpoints it is
         // checked against are compiled in and cannot change here. On a network with a configured Safe, ANY change
         // to that list, an appended fallback included, needs the signature of a wallet that controls every Safe on
@@ -5965,7 +6140,7 @@ impl Service {
         let refresh = self.apply_refresh().await;
         drop(config_write);
         if !matches!(refresh["config"].as_str(), Some("reloaded" | "unchanged"))
-            || refresh["signer"]["reloaded"] == false
+            || (refresh["signer"]["reloaded"] == false && refresh["signer"]["tried_again"] != true)
         {
             return Err(McpError::invalid_params(
                 "RPC configuration was saved but the running Orbit could not reload it; reconnect the wallet or repair configuration before continuing",
@@ -6291,6 +6466,41 @@ impl Service {
         ) {
             return Err(McpError::invalid_params(refusal, None));
         }
+        // A creation that was sent and isn't settled yet keeps the wallets it was made from, also when the network
+        // shows nothing of it. The same answers go on without a read.
+        #[cfg(feature = "write")]
+        {
+            use crate::onboard::creation_sent as sent;
+            let refuse = |code: &str, words: &str, first: Option<&sent::Sent>| {
+                let first = first
+                    .map(|s| serde_json::json!({"signers": s.keys(), "threshold": s.threshold}));
+                Err(McpError::invalid_params(
+                    words.to_owned(),
+                    Some(
+                        serde_json::json!({"code": code, "owner_words": words, "first_choice": first}),
+                    ),
+                ))
+            };
+            let provider = self.providers();
+            // A wallet that has arrived is left to the check on its address below, and to the next run.
+            match sent::others(
+                &settings.state_dir(),
+                &args.chain,
+                chain_id,
+                provider.get(&args.chain).ok(),
+                None,
+                |s| s.has_answers(&signers, args.threshold),
+            )
+            .await
+            {
+                Ok(sent::Others::None | sent::Others::Arrived { .. }) => {}
+                Ok(sent::Others::MayArrive(first)) => {
+                    let words = sent::still_open(&first, &signers);
+                    return refuse(sent::STILL_OPEN_CODE, &words, Some(&first));
+                }
+                Err(_) => return refuse(sent::UNCHECKED_CODE, sent::UNCHECKED, None),
+            }
+        }
         // The Safe's address follows from the recorded wallets and threshold, and money may already have been sent
         // to it. Once a contract or any money is there, the set it was derived from can't change (the money would
         // be left at an address no new Safe would have). Unreadable refuses too.
@@ -6388,29 +6598,29 @@ impl Service {
                 None
             }
             None => {
-                use crate::setup::cooldowns::{WaitSource, care_level_may_set};
+                use crate::setup::cooldowns::{care_level_may_set, save_unless_chosen};
                 let care_ok = care_level_may_set(&settings.state_dir(), chain_id);
                 let copied = match self
                     .add_network_source_wait(&settings, &args.chain, args.setup_scope.as_ref())
                     .await
                 {
-                    Some(seconds) => Some((seconds, WaitSource::SourceSafe, "source_safe")),
+                    Some((seconds, from)) => Some((seconds, Some(from), "source_safe")),
                     None if care_ok => inputs
                         .preset
                         .as_deref()
                         .and_then(crate::setup::cooldowns::wait_for_care_level_name)
-                        .map(|seconds| (seconds, WaitSource::CareLevel, "care_level")),
+                        .map(|seconds| (seconds, None, "care_level")),
                     None => None,
                 };
-                if let Some((seconds, source, _)) = copied {
-                    super::cooldown_tools::record_choice_from(
-                        &settings.state_dir(),
-                        &args.chain,
-                        Some(seconds),
-                        source,
-                    )?;
+                match copied {
+                    // The person may have chosen on the page during the read above: that stays.
+                    Some((seconds, from, label)) => {
+                        save_unless_chosen(&settings.state_dir(), chain_id, seconds, from)
+                            .map_err(|e| McpError::internal_error(crate::redact::scrub(&e), None))?
+                            .then_some(label)
+                    }
+                    None => None,
                 }
-                copied.map(|(_, _, label)| label)
             }
         };
         store
@@ -6863,17 +7073,27 @@ impl Service {
         &self,
         Parameters(args): Parameters<PrepareWatchdogArgs>,
     ) -> Result<CallToolResult, McpError> {
+        self.prepare_watchdog_as(args, StartAs::ByName).await
+    }
+
+    pub(crate) async fn prepare_watchdog_as(
+        &self,
+        args: PrepareWatchdogArgs,
+        start: StartAs,
+    ) -> Result<CallToolResult, McpError> {
+        #[cfg(all(test, feature = "write"))]
+        super::restart_tools::StartsForTest::note(&self.state_dir(), &start);
         #[cfg(all(test, feature = "write"))]
         if super::protection_tools::watchdog_start_hangs_for_test(&self.state_dir()) {
             std::future::pending::<()>().await;
         }
         #[cfg(not(feature = "write"))]
         {
-            let _ = args;
-            return Err(McpError::invalid_params(
+            let _ = (args, start);
+            Err(McpError::invalid_params(
                 "Starting or changing the watchdog requires the write-enabled Orbit",
                 None,
-            ));
+            ))
         }
         #[cfg(feature = "write")]
         {
@@ -6985,12 +7205,28 @@ impl Service {
                 guardian,
                 &settings.rpc_urls,
                 &revalidate_scope,
+                !matches!(start, StartAs::ByName),
             )
             .await?
             {
                 StartGate::Answer(answer) => return Ok(answer),
                 StartGate::Start { startup, runtime } => (startup, runtime),
             };
+            // Under both locks, which are held up to the start.
+            if let StartAs::Restart(review) = &start {
+                crate::watchdog_restart::save_reviewed(
+                    &self.settings(),
+                    review,
+                    &_startup,
+                    &runtime,
+                )
+                .map_err(|e| {
+                    McpError::invalid_params(
+                        crate::redact::scrub(&e),
+                        Some(serde_json::json!({"code": REVIEW_CHANGED})),
+                    )
+                })?;
+            }
             // The separate daemon is stopped. Read current Orbit settings only now;
             // live extension above never replaces its existing RPC snapshots.
             revalidate_scope()?;
@@ -7104,6 +7340,22 @@ impl Service {
         }
     }
 }
+
+/// Why protection is started. Only asked for by name does it start while a person has it turned off:
+/// that is how it is turned on again.
+#[derive(Debug, Clone)]
+pub(crate) enum StartAs {
+    ByName,
+    /// A part of another step (a top-up, a setup run).
+    #[cfg(feature = "write")]
+    Along,
+    /// The end of a restart: exactly the reviewed settings.
+    #[cfg(feature = "write")]
+    Restart(Box<crate::watchdog_restart::RestartArgs>),
+}
+/// The code of a start refused because the reviewed settings don't fit any more.
+#[cfg(feature = "write")]
+pub(crate) const REVIEW_CHANGED: &str = "restart_review_changed";
 
 /// `prepare_watchdog`'s answer while the guardian needs gas: `status: needs_gas`, plain owner words, and the
 /// protection plan whose top-up the owner approves (its `plain` figures carry the amounts). The watchdog is
@@ -7294,9 +7546,14 @@ async fn watchdog_start_gate(
     guardian: alloy::primitives::Address,
     rpc_urls: &std::collections::BTreeMap<String, crate::settings::Endpoints>,
     revalidate_scope: &(dyn Fn() -> Result<(), McpError> + Sync),
+    along: bool,
 ) -> Result<StartGate, McpError> {
     let startup = crate::watchdog_runtime::StartupLock::acquire(state)
         .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
+    // Turning off takes the same lock, so from here on it can't happen before this start is done.
+    if along && let Some(off) = crate::watchdog_autostart::turned_off_words(state) {
+        return Err(McpError::invalid_params(off, None));
+    }
     if let Some(cycle) = crate::watchdog_runtime::load(state) {
         // It runs and the user wants it on, whatever it is asked to cover below.
         if cycle.live() {
@@ -9528,6 +9785,9 @@ mod watchdog_start_tests {
     use super::{StartGate, watchdog_start_gate};
 
     async fn gate(dir: &std::path::Path) -> Result<StartGate, rmcp::ErrorData> {
+        gate_as(dir, false).await
+    }
+    async fn gate_as(dir: &std::path::Path, along: bool) -> Result<StartGate, rmcp::ErrorData> {
         let svc = crate::tools::tests::offline_service(dir).await;
         let settings = svc.settings();
         let cfg = svc.machine_cfg("demo").unwrap();
@@ -9546,6 +9806,7 @@ mod watchdog_start_tests {
             scope.guardian,
             &settings.rpc_urls,
             &|| Ok(()),
+            along,
         )
         .await
     }
@@ -9630,6 +9891,9 @@ mod watchdog_start_tests {
         turn_off(state);
         assert!(matches!(gate(state).await, Ok(StartGate::Start { .. })));
         assert!(turned_off(state), "nothing runs yet");
+        // As a part of another step the start is refused, and it stays off.
+        assert!(gate_as(state, true).await.is_err());
+        assert!(turned_off(state));
         let toml = b"# fixture\n";
         let path = crate::watchdog_runtime::directory(state).join("watchdog.toml");
         crate::watchdog_config::save(&path, toml).unwrap();
@@ -9895,7 +10159,8 @@ async fn unrecorded_prior_refusal(
     let enabled = qs::replanned_enabled(p, safe, &watched).await;
     let prior_enabled = enabled.last().cloned().unwrap_or(Ok(false));
     if let Err(why) = qs::replan_decision(in_owner_batch, code_empty, prior_enabled) {
-        return Some((why, "module_updated"));
+        let code = replan_refusal_code(&why);
+        return Some((why, code));
     }
     match qs::replanned_landing(&enabled) {
         Some(qs::Landing::NotLanded) => Some((qs::MODULE_NOT_LANDED.into(), "module_not_landed")),
@@ -10150,6 +10415,77 @@ mod replan_recovery_tests {
                     "{log:?}"
                 );
             }
+        }
+    }
+
+    /// The connection drops while Orbit checks where the planned module lands: the refusal says that trying
+    /// again can help, and nothing is written.
+    #[tokio::test]
+    async fn a_cut_check_of_the_planned_module_says_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing answers at this service's connection.
+        let svc = service(dir.path()).await;
+        acting(&svc, dir.path());
+        let cfg = svc.machine_cfg("demo").unwrap();
+        let chain_id = crate::chain::chain_id_for(&cfg.chain).unwrap();
+        let creation = crate::onboard::setup_batch::ModuleCreation {
+            source: crate::chain::module_factory::module_source_for_chain(chain_id).unwrap(),
+            salt: crate::chain::module_factory::module_salt(0),
+        };
+        qs::Store::new(svc.settings().state_dir().join("quick-setup"))
+            .put(&qs::module_in_owner_batch_receipt_for(
+                &cfg.chain, cfg.module, None, &creation,
+            ))
+            .unwrap();
+        let receipt = module_receipt_bytes(&svc);
+        let config = std::fs::read(svc.settings().config_path()).unwrap();
+        let e = svc.replan_module_if_updated("demo", cfg).await.unwrap_err();
+        assert!(e.message.contains("could not read"), "{}", e.message);
+        assert_eq!(
+            e.data.unwrap(),
+            serde_json::json!({"code": "module_creation_unverified", "retry": true})
+        );
+        assert_eq!(module_receipt_bytes(&svc), receipt);
+        assert_eq!(std::fs::read(svc.settings().config_path()).unwrap(), config);
+    }
+
+    /// Of the module checks' refusals only one the connection caused says retry, and a fact that couldn't be
+    /// read is never called an updated module.
+    #[test]
+    fn only_a_connection_fault_makes_a_module_check_retryable() {
+        let data = |why: &str, code: &str| super::module_step_refusal(why, code).data.unwrap();
+        let cut = "error sending request for url (http://127.0.0.1:1/)";
+        let unread = qs::replan_decision(true, Err(cut.into()), Ok(false)).unwrap_err();
+        assert_eq!(
+            super::replan_refusal_code(&unread),
+            "module_creation_unverified"
+        );
+        assert_eq!(
+            data(&unread, super::replan_refusal_code(&unread))["retry"],
+            true
+        );
+        let ran = qs::replan_decision(true, Ok(false), Ok(true)).unwrap_err();
+        assert_eq!(super::replan_refusal_code(&ran), "module_updated");
+        // The approval's last reads: only an untyped connection fault gets the hint.
+        let last = |why: &str, data| {
+            super::cut_read_says_retry(rmcp::ErrorData::invalid_params(why.to_string(), data)).data
+        };
+        assert_eq!(last(cut, None).unwrap()["retry"], true);
+        assert_eq!(
+            last("Setup finalization: RPC chain identity changed", None),
+            None
+        );
+        let typed = serde_json::json!({"code": "review_exists"});
+        assert_eq!(last(cut, Some(typed.clone())), Some(typed));
+        for (why, code) in [
+            (cut, "module_receipt_unreadable"),
+            (cut, "module_not_landed"),
+            (
+                "no RPC endpoint is set for `base`",
+                "module_creation_unverified",
+            ),
+        ] {
+            assert_eq!(data(why, code), serde_json::json!({"code": code}), "{why}");
         }
     }
 

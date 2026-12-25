@@ -7,17 +7,23 @@
 //! reviewed sentence → approval → signed by Orbit's own wallet
 //! (`writes::operator_native`) → tracked in its own records and
 //! `operator_native` rows, never in the bridge ledger, so it never moves NAV.
-//! Relay's status is read until it says delivered, refunded or failed.
+//! Relay's status is read until it says delivered or refunded, or that neither
+//! can happen any more. "Failed" alone is not the end: Relay can still try
+//! again or refund, so Orbit keeps asking and waits a while
+//! ([`FAILED_WAIT_SECONDS`]) before it sends to that wallet again.
 //!
 //! A deposit without a confirmed outcome (no receipt yet, an unreadable
 //! receipt, Relay not yet final) keeps blocking further routes to that wallet
 //! and is never pruned; a missing receipt is never read as "nothing moved".
 //! Closing one positively (it can never land) follows `bridges::absence`
 //! observe/decide (every endpoint, positive nulls, a finalized nonce, two
-//! observations).
+//! observations). One the network dropped can be replaced by a new plan at its
+//! own number (`writes::replace_send`), so only one of the two can land.
 //!
 //! The Relay client is the one approved protocol-specific integration in
 //! Orbit.
+pub(crate) mod by_hand;
+pub(crate) mod finish;
 pub mod relay;
 pub(crate) mod relay_pace;
 
@@ -25,7 +31,10 @@ use crate::{
     packages::gas_routes::RelayRoutes,
     pipeline::PipelineCtx,
     setup::{GasRole, gas_floor_wei},
-    writes::operator_native::{self as native, Attempt, NativeTx},
+    writes::{
+        operator_native::{self as native, Attempt, NativeTx},
+        replace_send::{self, Replaces},
+    },
 };
 use alloy::{
     network::TransactionBuilder,
@@ -45,9 +54,34 @@ const QUOTE_SECONDS: i64 = 300;
 pub const UNCONFIRMED: &str = "We can't confirm yet whether this gas transfer went through.";
 /// The deposit was proven never to have reached the source network.
 pub const NOT_ON_CHAIN: &str = "This gas transfer never went through; nothing was moved. Prepare a new plan if gas is still needed.";
+/// Relay could neither deliver nor refund, so it does nothing more on its own.
+pub const FAILED_FOR_GOOD: &str = "Relay couldn't deliver this gas and couldn't refund it either. It needs Relay's support, who can look it up by its transaction hash. Prepare a new plan if gas is still needed.";
 /// Housekeeping only (not a safety bound): confirmed or never-sent plans this
 /// long past their review window are removed.
 pub const PRUNE_AFTER_SECONDS: i64 = 7 * 24 * 3600;
+/// How long a transfer Relay calls failed keeps another one to the same wallet
+/// and network back, from when Orbit first read that word: Relay can still
+/// deliver or refund it, and a second one meanwhile could arrive as well. Relay
+/// names no time, so this is Orbit's own; afterwards the wallet is free again.
+pub const FAILED_WAIT_SECONDS: i64 = 3600;
+/// The same for the guardian's wallet, far shorter: a second transfer there costs
+/// little and stays the user's, while protection without gas is worse.
+pub const GUARDIAN_FAILED_WAIT_SECONDS: i64 = 600;
+
+fn failed_wait(role: Role) -> i64 {
+    match role {
+        Role::Operator => FAILED_WAIT_SECONDS,
+        Role::Guardian => GUARDIAN_FAILED_WAIT_SECONDS,
+    }
+}
+
+/// [`failed_wait`] in words.
+fn failed_wait_words(role: Role) -> &'static str {
+    match role {
+        Role::Operator => "up to an hour",
+        Role::Guardian => "up to 10 minutes",
+    }
+}
 /// What the tools say when no curator-signed Relay route is installed. A route
 /// comes from an installed Gas Top Up package or, without one, from the
 /// pinned-curator-signed Gas Top Up package in the catalog.
@@ -117,7 +151,8 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stated_need: Option<U256>,
     /// The most the deposit may pay in network fees at the price it was planned
-    /// at (the send never pays above that price).
+    /// at. The send may pay more when gas rises, never above [`Plan::fee_budget`] or a line's
+    /// [`Plan::fee_ceiling`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee_now: Option<U256>,
     /// The most a spending-plan line may let this route deliver: the same amount
@@ -135,6 +170,10 @@ pub struct Plan {
     /// own tolerance, scaled to the delivery ceiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_fee: Option<U256>,
+    /// The earlier gas transfers from the payer that never went through and whose number this one
+    /// takes, so only one of them can go through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Replaces>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,7 +183,7 @@ pub struct Sent {
     pub tx: NativeTx,
     pub attempt: Attempt,
     /// Set once the route reached a terminal word (delivered, refunded,
-    /// failed, reverted or dropped), so later checks skip it.
+    /// failed for good, reverted or dropped), so later checks skip it.
     #[serde(default)]
     pub resolved: bool,
     /// Closed on positive evidence that the deposit can never be on the source
@@ -204,8 +243,9 @@ pub fn within_review(value: U256, amount_out: U256, max_value: U256, reviewed_ou
 
 /// One earlier route blocks a new plan while it is unresolved: same network,
 /// same wallet, and either its source transaction is not seen yet, or it
-/// succeeded and Relay has not said delivered, refunded or failed. A reverted
-/// source transaction moved nothing and resolves it.
+/// succeeded and Relay has not said delivered, refunded or failed for good.
+/// Relay's plain "failed" blocks until `failed_wait_over`. A reverted source
+/// transaction moved nothing and resolves it.
 pub fn blocks_new_plan(
     to_chain_id: u64,
     recipient: Address,
@@ -213,6 +253,7 @@ pub fn blocks_new_plan(
     earlier_recipient: Address,
     source_mined: Option<bool>,
     delivery: Delivery,
+    failed_wait_over: bool,
 ) -> bool {
     if to_chain_id != earlier_chain_id || recipient != earlier_recipient {
         return false;
@@ -222,7 +263,11 @@ pub fn blocks_new_plan(
         // Relay's "delivered" is positive evidence the deposit executed, even
         // while its receipt can't be read.
         None => delivery != Delivery::Delivered,
-        Some(true) => matches!(delivery, Delivery::Pending | Delivery::Unknown),
+        Some(true) => match delivery {
+            Delivery::Pending | Delivery::Waiting | Delivery::Unknown => true,
+            Delivery::Failed => !failed_wait_over,
+            Delivery::Delivered | Delivery::Refunded | Delivery::FailedForGood => false,
+        },
     }
 }
 
@@ -296,6 +341,14 @@ fn gas_short(chain: &str, balance: U256, value: U256, fee: U256, reserve: U256) 
 /// for that plan.
 pub const WINDOW_PASSED: &str = "This plan's review window has passed, so its saved deposit is not sent again. Check get_gas_send_status; prepare a new plan if gas is still needed.";
 
+/// The deposit signed for this route, as saved.
+pub(crate) fn saved_send(state: &std::path::Path, id: B256) -> Option<(NativeTx, Attempt)> {
+    let sent = native::load::<Plan, Sent>(&state.join(DIR), id)
+        .ok()?
+        .sent?;
+    Some((sent.tx, sent.attempt))
+}
+
 /// Whether anything was signed for this route (its deposit is saved before it
 /// is broadcast). `false` is a definite "nothing sent".
 pub fn was_signed(ctx: &PipelineCtx, id: B256) -> Result<bool> {
@@ -304,11 +357,14 @@ pub fn was_signed(ctx: &PipelineCtx, id: B256) -> Result<bool> {
 
 /// Whether this route is proven final: nothing was ever signed, or its deposit
 /// was proven absent (`not_on_chain`), or Relay's word or the receipt settled it
-/// (`resolved`). A signed deposit with no such proof is not final, whatever its
-/// window says.
+/// (`resolved`), or Relay called it failed and the wait for it is over. A signed
+/// deposit with no such proof is not final, whatever its window says.
 pub fn attempt_final(ctx: &PipelineCtx, id: B256) -> Result<bool> {
-    native::load::<Plan, Sent>(&dir(ctx), id)
-        .map(|r| r.sent.as_ref().is_none_or(|s| s.not_on_chain || s.resolved))
+    native::load::<Plan, Sent>(&dir(ctx), id).map(|r| {
+        r.sent
+            .as_ref()
+            .is_none_or(|s| s.not_on_chain || s.resolved || failed_wait_over(ctx, id, r.plan.role))
+    })
 }
 
 pub fn is_route(ctx: &PipelineCtx, id: B256) -> bool {
@@ -367,7 +423,7 @@ pub(crate) fn delivered_units(chain: &str, wei: U256) -> String {
 /// so. It names the amount, the fee cap, the reserve kept on the source and the
 /// receiving wallet: everything the one approval covers.
 fn sentence(p: &Plan) -> String {
-    format!(
+    let mut text = format!(
         "Move up to {} of the agent's gas on {} to deliver {} to {} {} on {}, through Relay. Network fees up to {}. The agent keeps at least {} on {} for its own gas. Relay carries out the delivery, so Orbit only sends what that wallet needs.",
         native_units(&p.from_chain, p.max_value),
         crate::kit_chain::display_name(&p.from_chain),
@@ -378,7 +434,11 @@ fn sentence(p: &Plan) -> String {
         native_units(&p.from_chain, p.fee_budget),
         native_units(&p.from_chain, p.payer_floor),
         crate::kit_chain::display_name(&p.from_chain),
-    )
+    );
+    if p.replaces.is_some() {
+        text.push_str(replace_send::SENTENCE);
+    }
+    text
 }
 
 /// The one approval, as fields: what it covers and nothing else.
@@ -528,12 +588,103 @@ fn terminal(mined: Option<bool>, delivery: Delivery) -> bool {
         || (mined == Some(true)
             && matches!(
                 delivery,
-                Delivery::Delivered | Delivery::Refunded | Delivery::Failed
+                Delivery::Delivered | Delivery::Refunded | Delivery::FailedForGood
             ))
 }
 
 fn route_op(id: B256) -> String {
     format!("gas_route:{id}")
+}
+
+/// `runtime_flags` key: when (unix seconds) Relay was first read calling this
+/// landed deposit failed. Beside the record and not in it, so an Orbit version
+/// that doesn't know it can still read the record.
+pub(crate) fn failed_key(id: B256) -> String {
+    format!("gas_route_failed_since:{id}")
+}
+
+fn failed_since(ctx: &PipelineCtx, id: B256) -> Option<i64> {
+    let store = ctx.indexer.lock().ok()?;
+    store.get_flag(&failed_key(id)).ok()??.parse().ok()
+}
+
+/// Relay called this landed deposit failed at least [`failed_wait`] ago
+/// and wasn't seen working on it since. Without a readable time it isn't over.
+fn failed_wait_over(ctx: &PipelineCtx, id: B256, role: Role) -> bool {
+    failed_since(ctx, id).is_some_and(|since| now().saturating_sub(since) >= failed_wait(role))
+}
+
+/// Relay called this sent transfer failed, can still deliver or refund it, and
+/// Orbit still waits for it. From what was last read; asks nobody.
+pub(crate) fn may_still_arrive(ctx: &PipelineCtx, id: B256) -> bool {
+    failed_since(ctx, id).is_some()
+        && native::load::<Plan, Sent>(&dir(ctx), id)
+            .is_ok_and(|r| !failed_wait_over(ctx, id, r.plan.role))
+}
+
+/// Relay could neither deliver nor refund this sent transfer. From its activity
+/// row; asks nobody.
+pub(crate) fn failed_for_good(ctx: &PipelineCtx, id: B256) -> bool {
+    written_delivery(ctx, id) == Some(json!(Delivery::FailedForGood))
+}
+
+/// Relay's word on the transfer's activity row.
+fn written_delivery(ctx: &PipelineCtx, id: B256) -> Option<Value> {
+    let row = ctx
+        .indexer
+        .lock()
+        .ok()?
+        .get_operation(&route_op(id))
+        .ok()??;
+    let detail: Value = serde_json::from_str(&row.detail_json).ok()?;
+    detail["detail"].get("delivery").cloned()
+}
+
+/// The source outcome, once Relay called this deposit failed: that was only
+/// kept for a receipt that said it landed, so a receipt that can't be read any
+/// more doesn't make the route wait for good.
+fn landed(ctx: &PipelineCtx, id: B256, mined: Option<bool>) -> Option<bool> {
+    mined.or_else(|| failed_since(ctx, id).map(|_| true))
+}
+
+/// Relay's word for a deposit whose receipt reads `mined`, with an earlier
+/// "failed" kept in mind:
+/// - the first "failed" for a landed deposit starts the wait, a later one never
+///   restarts it;
+/// - a word that shows Relay working on it again ends it;
+/// - no answer, or that Relay waits for a deposit it had already seen, changes
+///   nothing: the last word was "failed", so it stays that.
+async fn followed_delivery(
+    ctx: &PipelineCtx,
+    routes: Option<&RelayRoutes>,
+    id: B256,
+    sent: &Sent,
+    mined: Option<bool>,
+) -> Delivery {
+    let word = relay_delivery(routes, sent).await;
+    // A settled route waits for nothing.
+    if mined != Some(true) || sent.resolved {
+        return word;
+    }
+    let known = failed_since(ctx, id);
+    let written = match (word, known) {
+        (Delivery::Failed, None) => ctx.indexer.lock().map_err(|_| ()).and_then(|s| {
+            s.set_flag(&failed_key(id), &now().to_string())
+                .map_err(|_| ())
+        }),
+        (Delivery::Pending, Some(_)) => ctx
+            .indexer
+            .lock()
+            .map_err(|_| ())
+            .and_then(|s| s.clear_flag(&failed_key(id)).map_err(|_| ())),
+        (Delivery::Unknown | Delivery::Waiting, Some(_)) => return Delivery::Failed,
+        _ => Ok(()),
+    };
+    if written.is_err() {
+        // Without the time the route keeps blocking.
+        tracing::warn!(plan = %id, "could not record what Relay says about a gas transfer");
+    }
+    word
 }
 
 /// Relay's word that it delivered this deposit is a sighting: recorded so the
@@ -585,9 +736,9 @@ fn route_seen(ctx: &PipelineCtx, id: B256) -> std::result::Result<bool, ()> {
 /// network? Through the one shared helper (`bridges::absence::observe_detailed`
 /// + `decide`), and only when all hold:
 /// - the route is not resolved, and the deposit was never seen on the network
-///   (no receipt read, no lookup that found it, no mined ledger row, no final
-///   word from Relay for it). A seen deposit is treated as executed: it never
-///   closes and never frees the wallet;
+///   (no receipt read, no lookup that found it, no mined ledger row, no word
+///   from Relay that it was delivered, refunded or failed). A seen deposit is
+///   treated as executed: it never closes and never frees the wallet;
 /// - its saved slot (payer, nonce) is used at the finalized head on every
 ///   endpoint with both lookups null there (`Evidence::Slot`), in two passes
 ///   across a finalized advance (`decide`). A pass counts only while the
@@ -602,10 +753,8 @@ async fn source_absent(
     ctx: &PipelineCtx,
     routes: Option<&RelayRoutes>,
     id: B256,
-    p: &Plan,
     sent: &Sent,
 ) -> bool {
-    use crate::bridges::absence::{Evidence, SourceTx, Step, decide, observe_detailed};
     if sent.not_on_chain {
         return true;
     }
@@ -628,11 +777,11 @@ async fn source_absent(
     if !matches!(route_seen(ctx, id), Ok(false)) {
         return false;
     }
-    // Relay's final word for this deposit (delivered, refunded or failed) means
+    // Relay's word that this deposit was delivered, refunded or failed means
     // Relay saw it: a sighting, so it never closes.
     if matches!(
-        relay_delivery(routes, p, sent).await,
-        Delivery::Delivered | Delivery::Refunded | Delivery::Failed
+        relay_delivery(routes, sent).await,
+        Delivery::Delivered | Delivery::Refunded | Delivery::Failed | Delivery::FailedForGood
     ) {
         let recorded = ctx
             .indexer
@@ -644,50 +793,16 @@ async fn source_absent(
         }
         return false;
     }
-    let evidence = Evidence::Slot {
-        from: sent.tx.from,
-        nonce: sent.attempt.nonce,
-    };
-    let (obs, seen_block) = observe_detailed(
-        &ctx.settings,
-        &sent.tx.chain,
-        &sent.attempt.tx_hash.to_string(),
-        &evidence,
-    )
-    .await;
-    let at = now();
-    let Ok(store) = ctx.indexer.lock() else {
-        return false;
-    };
-    if obs == SourceTx::Present {
-        // Seen now: from here on it never closes.
-        if store.note_seen(&op, seen_block, at).is_err() {
-            tracing::warn!(plan = %id, "could not record that a gas deposit was seen");
-        }
-        return false;
-    }
-    let first = history
-        .as_ref()
-        .map(|h| h.first_finalized)
-        .filter(|f| *f > 0);
-    match decide(false, first, &obs) {
-        // Re-checked in SQL: never seen, a first pass held, not yet closed.
-        Step::Close => store.mark_absence_closed(&op, at).unwrap_or(false),
-        Step::Record { finalized } => {
-            // INSERT OR IGNORE: never onto a row a sighting created.
-            if store.record_absence(&op, finalized, at).is_err() {
-                tracing::warn!(plan = %id, "could not record a gas deposit absence pass");
-            }
-            false
-        }
-        _ => false,
-    }
+    replace_send::never_on_chain(ctx, &op, &sent.tx, &sent.attempt).await
 }
 
-/// Relay's word, read only from the installed signed route's API (never the
-/// saved file's).
-async fn relay_delivery(routes: Option<&RelayRoutes>, p: &Plan, sent: &Sent) -> Delivery {
-    let Some(routes) = routes.filter(|r| r.api_base == p.api_base) else {
+/// Relay's word, read only from the signed route's API of today, never from the
+/// saved file's. A transfer planned under another address is asked about there
+/// too: the request id is Relay's own, whichever address answers. An address that
+/// doesn't know it says nothing (`Unknown`), and whether the deposit landed is
+/// always the network's to say.
+async fn relay_delivery(routes: Option<&RelayRoutes>, sent: &Sent) -> Delivery {
+    let Some(routes) = routes else {
         return Delivery::Unknown;
     };
     match relay::status(&routes.api_base, sent.quote.request_id).await {
@@ -699,13 +814,15 @@ async fn relay_delivery(routes: Option<&RelayRoutes>, p: &Plan, sent: &Sent) -> 
 /// Refuse while an earlier route to the same wallet and network is
 /// unresolved. `except` is the plan being sent itself. Returns the routes
 /// found settled (a receipt, and Relay's final word when it mined), for the
-/// caller to remember under the send lock.
+/// caller to remember under the send lock. One that `replaces` names doesn't
+/// block: the new plan takes its number.
 async fn earlier_blocks(
     ctx: &PipelineCtx,
     routes: Option<&RelayRoutes>,
     to_chain_id: u64,
     recipient: Address,
     except: Option<B256>,
+    replaces: Option<&Replaces>,
 ) -> Result<Vec<B256>> {
     let mut settled = vec![];
     // A folder that can't be listed may hide an unsettled send to this very
@@ -729,14 +846,13 @@ async fn earlier_blocks(
         if p.to_chain_id != to_chain_id || p.recipient != recipient || sent.resolved {
             continue;
         }
-        // A route written under another Relay API than the installed one is
-        // still checked; only the Relay read is skipped (`Unknown`, which
-        // keeps blocking until its source is confirmed reverted).
-        let mined = source_outcome(ctx, id, p, sent).await;
+        // A route written under another Relay API than today's is checked like
+        // any other; an answer that doesn't know it keeps it blocking.
+        let mined = landed(ctx, id, source_outcome(ctx, id, p, sent).await);
         // Relay is asked whenever the deposit did not revert: without a
         // receipt its word can still settle the route (delivered).
         let delivery = if mined != Some(false) {
-            relay_delivery(routes, p, sent).await
+            followed_delivery(ctx, routes, id, sent, mined).await
         } else {
             Delivery::Unknown
         };
@@ -747,13 +863,22 @@ async fn earlier_blocks(
         // and it no longer blocks.
         if mined.is_none()
             && delivery != Delivery::Delivered
-            && source_absent(ctx, routes, id, p, sent).await
+            && source_absent(ctx, routes, id, sent).await
         {
             settled.push(id);
             continue;
         }
         if terminal(mined, delivery) {
             settled.push(id);
+        }
+        // The new plan takes this one's number, so only one of them can go through. Not one the
+        // network or Relay ever showed.
+        if mined.is_none()
+            && matches!(delivery, Delivery::Unknown | Delivery::Waiting)
+            && replaces.is_some_and(|r| r.hashes.contains(&sent.attempt.tx_hash))
+            && route_seen(ctx, id) == Ok(false)
+        {
+            continue;
         }
         if blocks_new_plan(
             to_chain_id,
@@ -762,7 +887,16 @@ async fn earlier_blocks(
             p.recipient,
             mined,
             delivery,
+            failed_wait_over(ctx, id, p.role),
         ) {
+            if mined == Some(true) && delivery == Delivery::Failed {
+                return Err(format!(
+                    "Relay couldn't deliver an earlier gas transfer to {} on {}, but it may still arrive or be refunded. To lower the risk of sending it twice, Orbit waits {} before planning another. Check it with get_gas_send_status.",
+                    p.role.words(),
+                    crate::kit_chain::display_name(&p.to_chain),
+                    failed_wait_words(p.role)
+                ));
+            }
             return Err(format!(
                 "An earlier gas transfer to {} on {} is still on its way. Check it with get_gas_send_status before planning another.",
                 p.role.words(),
@@ -826,7 +960,8 @@ pub fn route_pending_to(ctx: &PipelineCtx, chain_id: u64, recipient: Address) ->
 }
 
 /// The plan_id of a sent, unsettled route to `recipient` on `chain_id`, so a
-/// resumed setup checks it instead of planning another.
+/// resumed setup checks it instead of planning another. One that Relay called
+/// failed counts only while the wait for it lasts.
 pub fn pending_route_to(
     ctx: &PipelineCtx,
     chain_id: u64,
@@ -837,6 +972,7 @@ pub fn pending_route_to(
         if record.sent.as_ref().is_some_and(|s| !s.resolved)
             && record.plan.to_chain_id == chain_id
             && record.plan.recipient == recipient
+            && !failed_wait_over(ctx, id, record.plan.role)
         {
             return Ok(Some(id));
         }
@@ -872,6 +1008,7 @@ pub(crate) fn write_unsettled_route_for_test(ctx: &PipelineCtx, chain_id: u64, r
         deliver_cap: None,
         fee_ceiling: None,
         relay_fee: None,
+        replaces: None,
     };
     let (id, mut record) = native::create::<Plan, Sent>(&dir(ctx), plan).unwrap();
     record.sent = Some(Sent {
@@ -937,7 +1074,12 @@ fn mark_resolved(ctx: &PipelineCtx, id: B256) {
             .and_then(|s| s.absence(&route_op(id)).ok().flatten())
             .is_some_and(|a| a.closed_unix.is_some());
         sent.not_on_chain = absent;
-        if native::save(&dir(ctx), id, &record).is_ok()
+        let saved = native::save(&dir(ctx), id, &record).is_ok();
+        if saved && let Ok(store) = ctx.indexer.lock() {
+            // Nothing waits for it any more.
+            let _ = store.clear_flag(&failed_key(id));
+        }
+        if saved
             && absent
             && let Some(sent) = &record.sent
         {
@@ -1223,12 +1365,14 @@ pub async fn prepare_capped(
         stated_need,
         None,
         cap,
+        None,
     )
     .await
 }
 
 /// [`prepare_capped`], with the setup need at the ceiling for the line's
-/// delivery ceiling.
+/// delivery ceiling, and the destination's price the need was read at, so both
+/// are judged at one price (`None` reads it).
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_capped_within(
     ctx: &PipelineCtx,
@@ -1240,6 +1384,7 @@ pub async fn prepare_capped_within(
     stated_need: Option<U256>,
     need_ceiling: Option<U256>,
     cap: Option<SpendCap>,
+    dest_price: Option<u128>,
 ) -> std::result::Result<Value, PlanError> {
     let plan = plan_route(
         ctx,
@@ -1253,6 +1398,7 @@ pub async fn prepare_capped_within(
         true,
         cap,
         false,
+        dest_price,
     )
     .await?;
     let (id, record) = native::create::<Plan, Sent>(&dir(ctx), plan)?;
@@ -1276,9 +1422,13 @@ pub enum PlanError {
     NothingToSend(String),
     /// The fresh quote is above the approved funding-plan line.
     AboveCap(String),
+    /// What has to arrive is already above the approved line. Relay wasn't asked.
+    NeedAboveCap(String),
     /// The source can't pay Relay's deposit at all; the words say how much more
     /// it needs there.
     Underfunded(Short),
+    /// The person sends the gas there themselves ([`by_hand`]).
+    ByHand(String),
     /// A network read failed; trying again can help.
     Transient(String),
     Other(String),
@@ -1327,7 +1477,12 @@ impl PlanError {
     pub fn into_message(self) -> String {
         match self {
             Self::Reserve(s) | Self::Underfunded(s) => s.message,
-            Self::NothingToSend(m) | Self::AboveCap(m) | Self::Transient(m) | Self::Other(m) => m,
+            Self::NothingToSend(m)
+            | Self::AboveCap(m)
+            | Self::NeedAboveCap(m)
+            | Self::ByHand(m)
+            | Self::Transient(m)
+            | Self::Other(m) => m,
         }
     }
 }
@@ -1354,6 +1509,7 @@ pub async fn route_would_fit(
     from_chain: &str,
     to_chain: &str,
     stated_need: Option<U256>,
+    need_ceiling: Option<U256>,
 ) -> std::result::Result<(), PlanError> {
     plan_route(
         ctx,
@@ -1363,10 +1519,11 @@ pub async fn route_would_fit(
         Role::Operator,
         None,
         stated_need,
-        None,
+        need_ceiling,
         false,
         None,
         true,
+        None,
     )
     .await
     .map(|_| ())
@@ -1388,7 +1545,12 @@ async fn plan_route(
     settle: bool,
     cap: Option<SpendCap>,
     only_shown: bool,
+    dest_price: Option<u128>,
 ) -> std::result::Result<Plan, PlanError> {
+    // Only what could be sent: pricing a plan that hands it back stores nothing.
+    if role == Role::Operator && by_hand::current(ctx, to_chain).holds() {
+        return Err(PlanError::ByHand(by_hand::held_words(to_chain)));
+    }
     match plan_route_priced(
         ctx,
         routes,
@@ -1402,6 +1564,7 @@ async fn plan_route(
         cap,
         false,
         only_shown,
+        dest_price,
     )
     .await?
     {
@@ -1424,6 +1587,7 @@ pub async fn price_for_plan(
     to_chain: &str,
     stated_need: Option<U256>,
     need_ceiling: Option<U256>,
+    dest_price: Option<u128>,
 ) -> std::result::Result<(Value, Option<PlanError>), PlanError> {
     let (plan, short) = plan_route_priced(
         ctx,
@@ -1438,6 +1602,7 @@ pub async fn price_for_plan(
         None,
         true,
         false,
+        dest_price,
     )
     .await?;
     let record = Record { plan, sent: None };
@@ -1458,6 +1623,7 @@ async fn plan_route_priced(
     cap: Option<SpendCap>,
     price_only: bool,
     only_shown: bool,
+    dest_price: Option<u128>,
 ) -> std::result::Result<(Plan, Option<PlanError>), PlanError> {
     let stated_need = stated_need.filter(|_| role == Role::Operator);
     let need_ceiling = need_ceiling
@@ -1508,8 +1674,14 @@ async fn plan_route_priced(
     {
         return Err("A network RPC answers for another chain".into());
     }
+    let mut replaces = None;
     if settle {
-        let settled = earlier_blocks(ctx, Some(routes), to_id, recipient, None).await?;
+        // One that may still go through is refused at the send, or below for the same wallet.
+        replaces = replace_send::replaceable(ctx, from_chain, from_id, payer)
+            .await
+            .unwrap_or_default();
+        let settled =
+            earlier_blocks(ctx, Some(routes), to_id, recipient, None, replaces.as_ref()).await?;
         if let Some(_guards) = settle_guards(ctx).await {
             for id in settled {
                 mark_resolved(ctx, id);
@@ -1517,11 +1689,12 @@ async fn plan_route_priced(
             prune(ctx, now());
         }
     }
-    let dest_price = usable_price(
-        dest.get_gas_price()
+    let dest_price = usable_price(match dest_price {
+        Some(price) => price,
+        None => crate::setup::going_fee_per_gas(&dest)
             .await
             .map_err(|_| PlanError::Transient("Destination gas price unavailable".into()))?,
-    )?;
+    })?;
     let gas_floor = gas_floor_wei(role.gas_role(), dest_price);
     let recipient_balance = dest
         .get_balance(recipient)
@@ -1552,6 +1725,21 @@ async fn plan_route_priced(
             capitalized(role.words()),
             crate::kit_chain::display_name(to_chain)
         )));
+    }
+    // Known before Relay is asked: more has to arrive than the approved line allows.
+    if cap.is_some_and(|c| amount_out > c.deliver) {
+        let name = crate::kit_chain::display_name(to_chain);
+        return Err(PlanError::NeedAboveCap(
+            if crate::setup::fees_unusually_high(to_chain, dest_price) {
+                format!(
+                    "Network fees on {name} are unusually high right now, above the plan you approved."
+                )
+            } else {
+                format!(
+                    "The network fees needed on {name} are above the plan you approved right now."
+                )
+            },
+        ));
     }
     let request = QuoteRequest {
         user: payer,
@@ -1585,6 +1773,7 @@ async fn plan_route_priced(
             &routes.api_base,
             &contracts,
             &request,
+            need_ceiling.unwrap_or(amount_out),
             spare.saturating_sub(fee),
         )
         .await
@@ -1605,6 +1794,13 @@ async fn plan_route_priced(
             .map_err(|_| PlanError::Transient("Source gas price unavailable".into()))?,
     )?;
     let ceiling = price * 2;
+    // What it would be signed at today: above the transfer it replaces, within the ceiling.
+    let price = replaces
+        .as_ref()
+        .map_or(price, |r| price.max(r.least_price()));
+    if price > ceiling {
+        return Err(PlanError::Other(replace_send::FEE_TOO_LOW.into()));
+    }
     let (gas, mut short) =
         match simulate_and_estimate(&source, payer, &quoted, from_chain, to_chain).await {
             Ok(gas) => (gas, None),
@@ -1622,8 +1818,8 @@ async fn plan_route_priced(
     )
     .await
     .map_err(PlanError::Transient)?;
-    // What the deposit may pay at today's price; the send refuses a price above
-    // the one planned, so it never pays more.
+    // What the deposit may pay at today's price, held against a line's fee ceiling below; the send
+    // holds its own price against the same ceiling again.
     let fee_now = crate::writes::protection_budget::quote_budget(
         &source,
         from_id,
@@ -1718,6 +1914,7 @@ async fn plan_route_priced(
         deliver_cap: Some(deliver_cap),
         fee_ceiling: cap.and_then(|c| c.fee),
         relay_fee: quoted.relayer_fee,
+        replaces,
     };
     Ok((plan, short))
 }
@@ -1809,7 +2006,10 @@ fn sent_within_plan(p: &Plan, sent: &Sent) -> Result<()> {
         || !p.contracts.contains(&tx.to)
         || tx.value > p.max_value
         || !relay::deposit_binds(&tx.data, p.payer, q.order_id)
-        || tx.gas_price.checked_mul(2).is_none_or(|c| c > p.gas_price)
+        || tx.gas_price > p.gas_price
+        || p.replaces
+            .as_ref()
+            .is_some_and(|r| sent.attempt.nonce != r.nonce || tx.gas_price < r.least_price())
     {
         return Err(
             "The saved transaction differs from the reviewed plan; nothing was sent.".into(),
@@ -1882,6 +2082,7 @@ pub async fn send(
                 };
                 let mut value = public(id, &record, "sent");
                 value["source_confirmed"] = json!(mined);
+                note_failed(&ctx, id, &mut value);
                 return Ok(value);
             }
             Ok(false) => {}
@@ -1896,11 +2097,14 @@ pub async fn send(
             // known either way (`null`).
             let mut value = public(id, &record, "sent");
             value["source_confirmed"] = json!(mined);
+            note_failed(&ctx, id, &mut value);
             return Ok(value);
         }
         if expired {
             return Err(WINDOW_PASSED.into());
         }
+        // The same bytes don't go out again either.
+        by_hand::may_send(&ctx, &p)?;
         native::can_broadcast(&ctx)?;
     } else {
         if expired {
@@ -1909,10 +2113,19 @@ pub async fn send(
                     .into(),
             );
         }
+        // Under both send locks, like setting it: nothing is signed once it is set.
+        by_hand::may_send(&ctx, &p)?;
         native::can_broadcast(&ctx)?;
         // Under the send lock already.
         for settled in crate::heap_future::on_heap(|| {
-            earlier_blocks(&ctx, routes, p.to_chain_id, p.recipient, Some(id))
+            earlier_blocks(
+                &ctx,
+                routes,
+                p.to_chain_id,
+                p.recipient,
+                Some(id),
+                p.replaces.as_ref(),
+            )
         })
         .await?
         {
@@ -1931,7 +2144,7 @@ pub async fn send(
             return Err("The destination network RPC answers for another chain".into());
         }
         let dest_price = usable_price(
-            crate::heap_future::on_heap(|| dest.get_gas_price())
+            crate::heap_future::on_heap(|| crate::setup::going_fee_per_gas(&dest))
                 .await
                 .map_err(|_| "Destination gas price unavailable")?,
         )?;
@@ -1977,24 +2190,34 @@ pub async fn send(
                 .await
                 .map_err(|_| "Source gas price unavailable")?,
         )?;
-        if price * 2 > p.gas_price {
+        // The approved ceiling is twice the price at review: gas may rise up to it.
+        if price > p.gas_price {
             return Err(
                 "Network fees rose since the review; nothing was sent. Prepare the plan again."
                     .into(),
             );
+        }
+        let price = p
+            .replaces
+            .as_ref()
+            .map_or(price, |r| price.max(r.least_price()));
+        if price > p.gas_price {
+            return Err(replace_send::FEE_TOO_LOW.into());
         }
         let gas = crate::heap_future::on_heap(|| {
             simulate_and_estimate(&source, p.payer, &quoted, &p.from_chain, &p.to_chain)
         })
         .await
         .map_err(PlanError::into_message)?;
-        let fee = crate::heap_future::on_heap(|| {
-            crate::writes::protection_budget::quote_budget(
+        // One read, at the price this deposit is signed at.
+        let calldata = u64::try_from(quoted.data.len()).map_err(|_| "Relay's data is too long")?;
+        let fees = crate::heap_future::on_heap(|| {
+            crate::writes::protection_budget::fee_bounds(
                 &source,
                 p.from_chain_id,
                 gas,
-                quoted.data.len(),
-                p.gas_price,
+                price,
+                calldata,
             )
         })
         .await?;
@@ -2002,37 +2225,26 @@ pub async fn send(
             .get_balance(p.payer)
             .await
             .map_err(|_| "Source balance unavailable")?;
-        // An approved line's fee ceiling binds the signed deposit's worst case:
-        // its gas limit at the price it is signed at.
-        if let Some(ceiling) = p.fee_ceiling {
-            let worst = crate::heap_future::on_heap(|| {
-                crate::writes::protection_budget::quote_budget(
-                    &source,
-                    p.from_chain_id,
-                    gas,
-                    quoted.data.len(),
-                    price,
-                )
-            })
-            .await?;
-            if worst > ceiling {
-                return Err(FEE_ABOVE_PLAN.into());
-            }
+        // An approved line's fee ceiling binds the signed deposit's worst case.
+        if p.fee_ceiling.is_some_and(|ceiling| fees.buffered > ceiling) {
+            return Err(FEE_ABOVE_PLAN.into());
         }
         // Two different refusals, never joined: a fee that moved above the
         // reviewed budget (Base's data fee moves block to block) is not a
         // shortage, and saying it was would ask for gas that is not needed.
         let reserve = gas_floor_wei(GasRole::Operator, price);
-        if !fits_source(balance, quoted.value, fee, reserve) {
+        if !fits_source(balance, quoted.value, fees.buffered, reserve) {
             return Err(gas_short(
                 &p.from_chain,
                 balance,
                 quoted.value,
-                fee,
+                fees.buffered,
                 reserve,
             ));
         }
-        if fee > p.fee_budget {
+        // The budget was worked out with a buffer, so today's fee is held against it without one:
+        // compared with the buffer on both sides, any rise at all would refuse.
+        if fees.present > p.fee_budget {
             return Err(FEE_ROSE_SINCE_REVIEW.into());
         }
         let wallet = ctx
@@ -2045,24 +2257,18 @@ pub async fn send(
             .get(&p.from_chain)
             .and_then(|e| e.primary())
             .ok_or("Source RPC unavailable")?;
-        let nonce = source
-            .get_transaction_count(p.payer)
-            .pending()
-            .await
-            .map_err(|_| "Nonce unavailable")?;
-        // Never at a nonce another unresolved Orbit send still holds.
-        if let Some(holder) = crate::writes::nonce_slot::held_by_another(
-            &*ctx
-                .indexer
-                .lock()
-                .map_err(|_| "Activity store unavailable")?,
-            p.payer,
-            &p.from_chain,
-            nonce,
-            &format!("gas_route:{id}"),
-        )? {
-            return Err(holder.refusal());
-        }
+        let row = route_op(id);
+        let nonce = crate::heap_future::on_heap(|| {
+            replace_send::number_for(
+                &ctx,
+                &p.from_chain,
+                p.from_chain_id,
+                p.payer,
+                p.replaces.as_ref(),
+                &row,
+            )
+        })
+        .await?;
         let tx = NativeTx {
             chain: p.from_chain.clone(),
             chain_id: p.from_chain_id,
@@ -2156,6 +2362,21 @@ pub async fn send(
         .map_err(|_| "The send's outcome is unverified; check get_gas_send_status.".into())
 }
 
+/// The activity row already says this. Orbit looks by itself again and again,
+/// and a row written anew moves to the top of the activity.
+fn already_written(ctx: &PipelineCtx, id: B256, landed: bool, delivery: Delivery) -> bool {
+    ledger_outcome(ctx, id) == Some(landed) && written_delivery(ctx, id) == Some(json!(delivery))
+}
+
+/// A send that finds its deposit landed doesn't ask Relay again. If Relay called
+/// it failed the last time, the answer says so: landed alone would read as done.
+/// Whether the wait is over is only the status read's to say.
+fn note_failed(ctx: &PipelineCtx, id: B256, value: &mut Value) {
+    if value["source_confirmed"] == true && failed_since(ctx, id).is_some() {
+        value["delivery"] = json!(Delivery::Failed);
+    }
+}
+
 /// Plain status: prepared, sent, confirmed on the source and Relay's
 /// delivery. Each read polls Relay once; the ledger row follows the source
 /// receipt and records Relay's last word.
@@ -2174,12 +2395,14 @@ pub async fn status(ctx: &PipelineCtx, routes: Option<&RelayRoutes>, id: B256) -
         ));
     };
     sent_within_plan(p, sent)?;
-    let mined = source_outcome(ctx, id, p, sent).await;
+    let mined = landed(ctx, id, source_outcome(ctx, id, p, sent).await);
     let delivery = if mined != Some(false) && !sent.not_on_chain {
-        relay_delivery(routes, p, sent).await
+        followed_delivery(ctx, routes, id, sent, mined).await
     } else {
         Delivery::Unknown
     };
+    let wait_over =
+        delivery == Delivery::Failed && (sent.resolved || failed_wait_over(ctx, id, p.role));
     if mined.is_none() && delivery == Delivery::Delivered {
         note_relay_sighting(ctx, id);
     }
@@ -2188,7 +2411,7 @@ pub async fn status(ctx: &PipelineCtx, routes: Option<&RelayRoutes>, id: B256) -
     if mined.is_none()
         && delivery != Delivery::Delivered
         && (sent.not_on_chain || !sent.resolved)
-        && source_absent(ctx, routes, id, p, sent).await
+        && source_absent(ctx, routes, id, sent).await
     {
         if !sent.not_on_chain
             && let Some(_guards) = settle_guards(ctx).await
@@ -2200,11 +2423,39 @@ pub async fn status(ctx: &PipelineCtx, routes: Option<&RelayRoutes>, id: B256) -
         }
         let mut value = public(id, &record, "not_on_chain");
         value["source_confirmed"] = json!(false);
-        value["status_line"] = json!(NOT_ON_CHAIN);
+        value["status_line"] = json!(if replace_send::earlier_went_through(
+            ctx,
+            &record.plan.from_chain,
+            record.plan.replaces.as_ref()
+        )
+        .await
+        {
+            replace_send::EARLIER_WENT_THROUGH
+        } else {
+            NOT_ON_CHAIN
+        });
         value["next"] =
             json!("Tell the user the status_line. Nothing more to track for this plan.");
         return Ok(value);
     }
+    let waiting_line = format!(
+        "Relay couldn't deliver this yet. It may still arrive or be refunded to the agent's wallet. To lower the risk of sending it twice, Orbit waits {} before planning another; check again later.",
+        failed_wait_words(p.role)
+    );
+    // No sign of it: the transfer it replaces went through instead, or it can be replaced itself.
+    let unseen = mined.is_none()
+        && !sent.resolved
+        && matches!(delivery, Delivery::Unknown | Delivery::Waiting);
+    let replaced_in_turn =
+        unseen && replace_send::earlier_went_through(ctx, &p.from_chain, p.replaces.as_ref()).await;
+    let can_be_replaced = unseen
+        && !replaced_in_turn
+        && now() > p.expires_at
+        && route_seen(ctx, id) == Ok(false)
+        && replace_send::replaceable(ctx, &p.from_chain, p.from_chain_id, p.payer)
+            .await
+            .is_ok_and(|r| r.is_some_and(|r| r.hashes.contains(&sent.attempt.tx_hash)));
+    let unsure = replace_send::unseen_words(ctx, &format!("gas_route:{id}"), UNCONFIRMED);
     let line = match (mined, delivery) {
         (Some(false), _) => {
             "The deposit on the source network failed; nothing was moved. Prepare a new plan."
@@ -2215,21 +2466,27 @@ pub async fn status(ctx: &PipelineCtx, routes: Option<&RelayRoutes>, id: B256) -
         (None, Delivery::Refunded) => {
             "Relay reports it couldn't deliver this and refunded the agent's wallet. Orbit is still confirming the deposit; check again shortly."
         }
-        (None, Delivery::Failed) => {
+        (None, Delivery::Failed | Delivery::FailedForGood) => {
             "Relay reports this transfer failed. Orbit is still confirming the deposit; check again shortly."
         }
-        (None, _) => UNCONFIRMED,
+        (None, _) if replaced_in_turn => replace_send::EARLIER_WENT_THROUGH,
+        (None, _) if can_be_replaced => replace_send::CAN_BE_REPLACED,
+        (None, _) => unsure.0.as_str(),
         (Some(true), Delivery::Refunded) => {
             "Relay couldn't deliver it and refunded the agent's wallet on the source network."
         }
-        (Some(true), Delivery::Failed) => {
-            "Relay reports the transfer failed. Nothing more will arrive; prepare a new plan if gas is still needed."
+        (Some(true), Delivery::Failed) if wait_over => {
+            "Relay hasn't delivered this transfer or refunded it. It still can, but Orbit no longer waits for it: check both balances first, then prepare a new plan if gas is still needed."
         }
+        (Some(true), Delivery::Failed) => waiting_line.as_str(),
+        (Some(true), Delivery::FailedForGood) => FAILED_FOR_GOOD,
         (Some(true), _) => "Sent. Relay is still delivering it; check again shortly.",
     };
     // Relay's "delivered" without a receipt: executed.
     let executed = mined.or((delivery == Delivery::Delivered).then_some(true));
-    if let Some(ok) = executed {
+    if let Some(ok) = executed
+        && !already_written(ctx, id, ok, delivery)
+    {
         // Best effort: the row follows the receipt (or Relay's "delivered");
         // a failed write changes nothing the user sees here.
         let _ = native::ledger(
@@ -2261,12 +2518,25 @@ pub async fn status(ctx: &PipelineCtx, routes: Option<&RelayRoutes>, id: B256) -
     let mut value = public(id, &record, "sent");
     value["source_confirmed"] = json!(mined);
     value["delivery"] = json!(delivery);
+    if delivery == Delivery::Failed {
+        value["failed_wait_over"] = json!(wait_over);
+    }
     value["status_line"] = json!(line);
+    if can_be_replaced {
+        value["can_be_replaced"] = json!(true);
+    }
     value["next"] = json!(match (mined, delivery) {
+        (None, _) if can_be_replaced =>
+            "Tell the user the status_line. If they still want it, call prepare_gas_route from the same network again and show them the new plan; it needs their approval like any other.",
         (None, Delivery::Delivered) =>
             "Tell the user the status_line. Nothing more to track for this plan.",
-        (Some(true), Delivery::Pending | Delivery::Unknown) | (None, _) =>
-            "Tell the user the status_line. Call get_gas_send_status again later.",
+        (None, Delivery::Pending | Delivery::Waiting | Delivery::Unknown) if !replaced_in_turn =>
+            unsure.1,
+        (
+            Some(true),
+            Delivery::Pending | Delivery::Waiting | Delivery::Unknown | Delivery::Failed,
+        )
+        | (None, _) => "Tell the user the status_line. Call get_gas_send_status again later.",
         _ => "Tell the user the status_line. Nothing more to track for this plan.",
     });
     Ok(value)
@@ -2344,7 +2614,7 @@ pub(crate) mod tests {
     fn an_unresolved_route_to_the_same_wallet_blocks_a_new_plan() {
         let to = Address::repeat_byte(5);
         assert!(
-            !blocks_new_plan(999, to, 999, to, Some(false), Delivery::Unknown),
+            !blocks_new_plan(999, to, 999, to, Some(false), Delivery::Unknown, false),
             "a reverted deposit moved nothing and resolves the earlier route"
         );
         assert!(blocks_new_plan(
@@ -2353,7 +2623,8 @@ pub(crate) mod tests {
             999,
             to,
             Some(true),
-            Delivery::Pending
+            Delivery::Pending,
+            false
         ));
         assert!(blocks_new_plan(
             999,
@@ -2361,7 +2632,8 @@ pub(crate) mod tests {
             999,
             to,
             Some(true),
-            Delivery::Unknown
+            Delivery::Unknown,
+            false
         ));
         assert!(!blocks_new_plan(
             999,
@@ -2369,7 +2641,8 @@ pub(crate) mod tests {
             999,
             to,
             Some(true),
-            Delivery::Delivered
+            Delivery::Delivered,
+            false
         ));
         assert!(!blocks_new_plan(
             999,
@@ -2377,18 +2650,32 @@ pub(crate) mod tests {
             999,
             to,
             Some(true),
-            Delivery::Refunded
+            Delivery::Refunded,
+            false
         ));
+        // "Failed" can still turn into gas or a refund: it blocks until the wait is
+        // over and is never the end. Failed for good is.
+        let failed = |over| blocks_new_plan(999, to, 999, to, Some(true), Delivery::Failed, over);
+        assert!(failed(false) && !failed(true));
+        assert!(!terminal(Some(true), Delivery::Failed));
         assert!(!blocks_new_plan(
             999,
             to,
             999,
             to,
             Some(true),
-            Delivery::Failed
+            Delivery::FailedForGood,
+            false
         ));
+        assert!(terminal(Some(true), Delivery::FailedForGood));
+        for d in [Delivery::Pending, Delivery::Waiting, Delivery::Unknown] {
+            assert!(
+                blocks_new_plan(999, to, 999, to, Some(true), d, true),
+                "{d:?}: only a failed word ever stops waiting"
+            );
+        }
         assert!(
-            !blocks_new_plan(999, to, 1, to, None, Delivery::Pending),
+            !blocks_new_plan(999, to, 1, to, None, Delivery::Pending, false),
             "another network"
         );
         assert!(
@@ -2398,12 +2685,13 @@ pub(crate) mod tests {
                 999,
                 Address::repeat_byte(6),
                 None,
-                Delivery::Pending
+                Delivery::Pending,
+                false
             ),
             "another wallet"
         );
         assert!(
-            blocks_new_plan(999, to, 999, to, None, Delivery::Unknown),
+            blocks_new_plan(999, to, 999, to, None, Delivery::Unknown, false),
             "an unreadable receipt is not resolved"
         );
         // Relay's "delivered" is positive evidence the deposit executed, even
@@ -2414,12 +2702,18 @@ pub(crate) mod tests {
             999,
             to,
             None,
-            Delivery::Delivered
+            Delivery::Delivered,
+            false
         ));
         assert!(terminal(None, Delivery::Delivered));
         // Refunded or failed without the receipt: shown plainly, still waits.
-        for d in [Delivery::Refunded, Delivery::Failed, Delivery::Pending] {
-            assert!(blocks_new_plan(999, to, 999, to, None, d), "{d:?}");
+        for d in [
+            Delivery::Refunded,
+            Delivery::Failed,
+            Delivery::FailedForGood,
+            Delivery::Pending,
+        ] {
+            assert!(blocks_new_plan(999, to, 999, to, None, d, true), "{d:?}");
             assert!(!terminal(None, d), "{d:?}");
         }
     }
@@ -2451,6 +2745,7 @@ pub(crate) mod tests {
             deliver_cap: None,
             fee_ceiling: None,
             relay_fee: None,
+            replaces: None,
         };
         let mut value = serde_json::to_value(&plan).unwrap();
         assert_eq!(serde_json::from_value::<Plan>(value.clone()).unwrap(), plan);
@@ -2496,6 +2791,7 @@ pub(crate) mod tests {
         last_raw: Option<Bytes>,
         /// The gas estimate (0: the usual 40,000).
         gas_estimate: u128,
+        data_fee: u128,
         /// Relay's deposit simulation fails with this error.
         call_error: Option<String>,
         /// The simulation refuses a value above the payer's balance, as a node does.
@@ -2519,6 +2815,12 @@ pub(crate) mod tests {
         /// Relay's own fee inside the value, when the quote states it.
         relay_fee: Option<U256>,
         relay_status: String,
+        /// Why Relay says it couldn't refund, when its status names it.
+        relay_refund_reason: Value,
+        /// How often Relay was asked for a status.
+        status_reads: usize,
+        /// The Relay address (its first path part) that doesn't know our request.
+        unknown_at: Option<String>,
         quotes: usize,
         /// What each quote asked Relay to deliver.
         asked_out: Vec<String>,
@@ -2561,6 +2863,16 @@ pub(crate) mod tests {
         match req["method"].as_str().unwrap() {
             "eth_chainId" => word(chain.id as u128),
             "eth_gasPrice" => word(chain.price),
+            "eth_blockNumber" => word(chain.finalized_head.max(0x10)),
+            // No contract has code here.
+            "eth_getCode" => json!("0x"),
+            // Ten blocks whose base fee and tip add up to the gas price, as on Base.
+            "eth_feeHistory" => {
+                let tip = chain.price / 10;
+                json!({"oldestBlock": "0x1", "gasUsedRatio": vec![0.5; 10],
+                    "baseFeePerGas": vec![word(chain.price - tip); 11],
+                    "reward": vec![vec![word(tip)]; 10]})
+            }
             "eth_getBalance" => {
                 let who: Address = req["params"][0].as_str().unwrap().parse().unwrap();
                 let b = if which == "base" && who == payer {
@@ -2572,7 +2884,16 @@ pub(crate) mod tests {
             }
             "eth_call" => {
                 chain.calls += 1;
-                json!(format!("0x{}", "00".repeat(32)))
+                let tx = &req["params"][0];
+                let input = tx["input"].as_str().or_else(|| tx["data"].as_str());
+                let asks = alloy::primitives::keccak256("getL1FeeUpperBound(uint256)");
+                let data_fee = input
+                    .and_then(|i| i.parse::<Bytes>().ok())
+                    .is_some_and(|i| i.starts_with(&asks[..4]));
+                json!(format!(
+                    "0x{:064x}",
+                    if data_fee { chain.data_fee } else { 0 }
+                ))
             }
             "eth_estimateGas" => word(if chain.gas_estimate == 0 {
                 40_000
@@ -2674,6 +2995,24 @@ pub(crate) mod tests {
         pub(crate) fn set_relay_value(&self, value: U256) {
             self.stub.lock().unwrap().relay_value = value;
         }
+        /// Relay's word on every request, and the source's receipt.
+        pub(crate) fn set_relay_status(&self, word: &str, mined: Option<bool>) {
+            let mut s = self.stub.lock().unwrap();
+            s.relay_status = word.into();
+            s.base.mined = mined;
+        }
+        /// Why Relay says it couldn't refund.
+        pub(crate) fn set_relay_refund_reason(&self, why: &str) {
+            self.stub.lock().unwrap().relay_refund_reason = json!(why);
+        }
+        /// The Relay address (its path) that doesn't know any request.
+        pub(crate) fn unknown_at(&self, relay: Option<&str>) {
+            self.stub.lock().unwrap().unknown_at = relay.map(str::to_owned);
+        }
+        /// How often Relay was asked for a status.
+        pub(crate) fn status_reads(&self) -> usize {
+            self.stub.lock().unwrap().status_reads
+        }
         /// Relay's own fee inside its next quoted value.
         pub(crate) fn set_relay_fee(&self, fee: Option<U256>) {
             self.stub.lock().unwrap().relay_fee = fee;
@@ -2681,6 +3020,14 @@ pub(crate) mod tests {
         /// The source network's gas estimate.
         pub(crate) fn set_base_gas_estimate(&self, gas: u128) {
             self.stub.lock().unwrap().base.gas_estimate = gas;
+        }
+        /// The source network's gas price.
+        pub(crate) fn set_base_price(&self, price: u128) {
+            self.stub.lock().unwrap().base.price = price;
+        }
+        /// What Base's fee oracle says the deposit's data costs.
+        pub(crate) fn set_base_data_fee(&self, fee: u128) {
+            self.stub.lock().unwrap().base.data_fee = fee;
         }
         /// The agent's balance on the source network.
         pub(crate) fn set_base_payer_balance(&self, balance: U256) {
@@ -2748,6 +3095,9 @@ pub(crate) mod tests {
             relay_value: U256::from(10u128.pow(15)),
             relay_fee: None,
             relay_status: "waiting".into(),
+            relay_refund_reason: Value::Null,
+            status_reads: 0,
+            unknown_at: None,
             quotes: 0,
             asked_out: Vec::new(),
             on_quote: None,
@@ -2790,7 +3140,7 @@ pub(crate) mod tests {
                     ),
                 )
                 .route(
-                    "/relay/quote",
+                    "/{relay}/quote",
                     post(
                         |State(s): State<Shared>, Json(req): Json<Value>| async move {
                             let mut s = s.lock().unwrap();
@@ -2810,10 +3160,18 @@ pub(crate) mod tests {
                     ),
                 )
                 .route(
-                    "/relay/intents/status/v2",
-                    get(|State(s): State<Shared>| async move {
-                        Json(json!({"status": s.lock().unwrap().relay_status}))
-                    }),
+                    "/{relay}/intents/status/v2",
+                    get(
+                        |State(s): State<Shared>, Path(relay): Path<String>| async move {
+                            let mut s = s.lock().unwrap();
+                            s.status_reads += 1;
+                            if s.unknown_at.as_ref() == Some(&relay) {
+                                return Json(json!({"message": "Request not found"}));
+                            }
+                            Json(json!({"status": s.relay_status,
+                            "refundFailReason": s.relay_refund_reason}))
+                        },
+                    ),
                 )
                 .with_state(stub.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3142,6 +3500,7 @@ pub(crate) mod tests {
             deliver_cap: None,
             fee_ceiling: None,
             relay_fee: None,
+            replaces: None,
         };
         let line = sent_sentence(&p, U256::from(3 * 10u128.pow(14)), U256::from(4u64));
         assert!(line.contains("0.0003"), "{line}");
@@ -3602,13 +3961,16 @@ pub(crate) mod tests {
         for case in ["lagging null receipt", "receipt read error"] {
             f.stub.lock().unwrap().base.receipt_error = case == "receipt read error";
             assert!(
-                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                     .await
                     .is_err(),
                 "{case}: still blocks"
             );
             let st = status(&f.ctx, Some(&f.routes), id).await.unwrap();
-            assert_eq!(st["status_line"], UNCONFIRMED, "{case}");
+            assert!(
+                crate::writes::replace_send::tests::says(&st, UNCONFIRMED),
+                "{case}"
+            );
             let row = route_row(&f, id);
             assert_ne!(row.status, crate::reliability::status::REVERTED, "{case}");
             let mut open = row.clone();
@@ -3639,7 +4001,7 @@ pub(crate) mod tests {
         }
         let st = status(&f.ctx, Some(&f.routes), id).await.unwrap();
         assert_eq!(st["delivery"], "delivered", "{st}");
-        earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+        earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
             .await
             .unwrap();
     }
@@ -3665,12 +4027,12 @@ pub(crate) mod tests {
         }
         // First proof: recorded, still blocking (one sighting is not enough).
         assert!(
-            earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+            earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                 .await
                 .is_err()
         );
         let st = status(&f.ctx, Some(&f.routes), id).await.unwrap();
-        assert_eq!(st["status_line"], UNCONFIRMED);
+        assert!(crate::writes::replace_send::tests::says(&st, UNCONFIRMED));
         // Again after the finalized head moved on: closed.
         f.stub.lock().unwrap().base.finalized_head = 101;
         let st = status(&f.ctx, Some(&f.routes), id).await.unwrap();
@@ -3686,7 +4048,7 @@ pub(crate) mod tests {
         let saved = native::load::<Plan, Sent>(&dir(&f.ctx), id).unwrap();
         let sent = saved.sent.unwrap();
         assert!(sent.resolved && sent.not_on_chain);
-        earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+        earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
             .await
             .expect("no longer blocks");
         // No double gas send: the closed plan never broadcasts again.
@@ -3718,12 +4080,12 @@ pub(crate) mod tests {
         for head in [100, 101, 102] {
             f.stub.lock().unwrap().base.finalized_head = head;
             assert!(
-                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                     .await
                     .is_err()
             );
             let st = status(&f.ctx, Some(&f.routes), id).await.unwrap();
-            assert_eq!(st["status_line"], UNCONFIRMED);
+            assert!(crate::writes::replace_send::tests::says(&st, UNCONFIRMED));
         }
         assert!(
             f.ctx
@@ -3743,7 +4105,7 @@ pub(crate) mod tests {
         for head in [103, 104] {
             f.stub.lock().unwrap().base.finalized_head = head;
             assert!(
-                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                     .await
                     .is_err()
             );
@@ -3783,7 +4145,7 @@ pub(crate) mod tests {
             s.base.finalized_head = 100;
         }
         assert!(
-            earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+            earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                 .await
                 .is_err()
         );
@@ -3803,13 +4165,16 @@ pub(crate) mod tests {
                 s.base.finalized_nonce = Some(nonce);
             }
             assert!(
-                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                     .await
                     .is_err(),
                 "head {head}"
             );
             let st = status(&f.ctx, Some(&f.routes), id).await.unwrap();
-            assert_eq!(st["status_line"], UNCONFIRMED, "head {head}");
+            assert!(
+                crate::writes::replace_send::tests::says(&st, UNCONFIRMED),
+                "head {head}"
+            );
         }
         assert!(
             f.ctx
@@ -3867,7 +4232,7 @@ pub(crate) mod tests {
                 s.base.finalized_head = head;
             }
             assert!(
-                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                     .await
                     .is_err(),
                 "{case}"
@@ -3923,7 +4288,7 @@ pub(crate) mod tests {
                 s.base.finalized_head = head;
             }
             assert!(
-                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+                earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                     .await
                     .is_err()
             );
@@ -3952,7 +4317,7 @@ pub(crate) mod tests {
             }
             for head in [100, 101, 102] {
                 f.stub.lock().unwrap().base.finalized_head = head;
-                let blocked = earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+                let blocked = earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                     .await
                     .is_err();
                 let st = status(&f.ctx, Some(&f.routes), id).await.unwrap();
@@ -3969,7 +4334,10 @@ pub(crate) mod tests {
                     // Refunded / failed without the receipt: Relay's word is
                     // shown plainly and the route still waits.
                     assert!(blocked, "{word}");
-                    assert_ne!(st["status_line"], UNCONFIRMED, "{word}: say Relay's word");
+                    assert!(
+                        !crate::writes::replace_send::tests::says(&st, UNCONFIRMED),
+                        "{word}: say Relay's word"
+                    );
                 }
             }
             let row = f.ctx.indexer.lock().unwrap().absence(&op).unwrap().unwrap();
@@ -3998,7 +4366,7 @@ pub(crate) mod tests {
             s.base.finalized_head = 100;
         }
         assert!(
-            earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+            earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                 .await
                 .is_err()
         );
@@ -4025,10 +4393,13 @@ pub(crate) mod tests {
         for head in [101, 102] {
             f.stub.lock().unwrap().base.finalized_head = head;
             let st = status(&f.ctx, Some(&f.routes), id).await.unwrap();
-            assert_eq!(st["status_line"], UNCONFIRMED, "head {head}");
+            assert!(
+                crate::writes::replace_send::tests::says(&st, UNCONFIRMED),
+                "head {head}"
+            );
         }
         assert!(
-            earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+            earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
                 .await
                 .is_err()
         );
@@ -4049,8 +4420,15 @@ pub(crate) mod tests {
         let before = std::fs::metadata(&folder).unwrap().permissions();
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
         let listed = std::fs::read_dir(&folder).is_ok();
-        let result =
-            earlier_blocks(&f.ctx, Some(&f.routes), 999, f.ctx.operator.unwrap(), None).await;
+        let result = earlier_blocks(
+            &f.ctx,
+            Some(&f.routes),
+            999,
+            f.ctx.operator.unwrap(),
+            None,
+            None,
+        )
+        .await;
         std::fs::set_permissions(&folder, before).unwrap();
         if listed {
             return; // running as a user that ignores permissions: nothing to test
@@ -4108,8 +4486,8 @@ pub(crate) mod tests {
         assert_eq!(route_pending_to(&f.ctx, 1, recipient), Ok(false));
     }
 
-    /// A route written under another Relay API than the installed one still
-    /// blocks; only the Relay read is skipped.
+    /// A route written under another Relay API than today's blocks while today's
+    /// can't be read.
     #[tokio::test]
     async fn a_route_for_another_relay_api_still_blocks() {
         let f = fixture().await;
@@ -4126,7 +4504,7 @@ pub(crate) mod tests {
         other.api_base = "http://127.0.0.1:1/another-relay".into();
         let recipient = f.ctx.operator.unwrap();
         assert!(
-            earlier_blocks(&f.ctx, Some(&other), 999, recipient, None)
+            earlier_blocks(&f.ctx, Some(&other), 999, recipient, None, None)
                 .await
                 .is_err()
         );
@@ -4255,7 +4633,7 @@ pub(crate) mod tests {
         f.stub.lock().unwrap().base.mined = Some(true);
         f.stub.lock().unwrap().relay_status = "success".into();
         let recipient = f.ctx.operator.unwrap();
-        let settled = earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+        let settled = earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
             .await
             .unwrap();
         assert_eq!(settled, vec![id]);
@@ -4269,7 +4647,7 @@ pub(crate) mod tests {
         assert!(saved.sent.unwrap().resolved, "terminal word is kept");
         // Relay's answer is not asked again for a resolved route.
         f.stub.lock().unwrap().relay_status = "waiting".into();
-        earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None)
+        earlier_blocks(&f.ctx, Some(&f.routes), 999, recipient, None, None)
             .await
             .unwrap();
         // Old resolved plans are removed; recent ones stay.
@@ -4733,6 +5111,7 @@ pub(crate) mod tests {
             operator,
             Some("hyper"),
             Some(need),
+            None,
         )
         .await;
         assert_eq!(offer["available"], true, "{offer}");
@@ -4752,6 +5131,7 @@ pub(crate) mod tests {
             operator,
             None,
             Some(need),
+            None,
         )
         .await;
         assert_eq!(none["reason"], "no_signed_route");
@@ -4762,6 +5142,7 @@ pub(crate) mod tests {
             operator,
             None,
             Some(need),
+            None,
         )
         .await;
         assert_eq!(unread["reason"], "route_unreadable");
@@ -4775,11 +5156,11 @@ pub(crate) mod tests {
         .plan;
         f.stub.lock().unwrap().base.payer_balance =
             U256::from(10u128.pow(15)) + probe.fee_budget + probe.payer_floor - U256::from(1u64);
-        let short = route_offer(&f.ctx, &route, "hyperevm", operator, None, Some(need)).await;
+        let short = route_offer(&f.ctx, &route, "hyperevm", operator, None, Some(need), None).await;
         assert_eq!(short["available"], false, "{short}");
         assert_eq!(short["reason"], "no_spare_source_gas");
         f.stub.lock().unwrap().base.payer_balance = U256::ZERO;
-        let dry = route_offer(&f.ctx, &route, "hyperevm", operator, None, Some(need)).await;
+        let dry = route_offer(&f.ctx, &route, "hyperevm", operator, None, Some(need), None).await;
         assert_eq!(dry["reason"], "no_spare_source_gas");
         assert!(base_sends(&f).is_empty());
     }
@@ -4802,6 +5183,7 @@ pub(crate) mod tests {
             operator,
             None,
             None,
+            None,
         )
         .await;
         assert_eq!(offer["reason"], "route_in_flight", "{offer}");
@@ -4818,9 +5200,16 @@ pub(crate) mod tests {
             b"not a plan",
         )
         .unwrap();
-        let err = earlier_blocks(&f.ctx, Some(&f.routes), 999, f.ctx.operator.unwrap(), None)
-            .await
-            .unwrap_err();
+        let err = earlier_blocks(
+            &f.ctx,
+            Some(&f.routes),
+            999,
+            f.ctx.operator.unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("can't be read"), "{err}");
         assert!(plan(&f).await.is_err(), "no new plan beside it");
     }

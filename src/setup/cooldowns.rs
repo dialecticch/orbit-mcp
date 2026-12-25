@@ -145,6 +145,17 @@ struct SourceFile {
     seconds: u64,
     chosen_at: i64,
     source: WaitSource,
+    /// With [`WaitSource::SourceSafe`]: the Safe it was copied from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copied_from: Option<CopiedFrom>,
+}
+
+/// The Safe a wait was copied from, by the name and network it had then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopiedFrom {
+    pub safe: String,
+    pub chain: String,
 }
 
 fn path(state: &Path, chain_id: u64) -> PathBuf {
@@ -157,6 +168,12 @@ fn source_path(state: &Path, chain_id: u64) -> PathBuf {
     state
         .join("module-cooldowns")
         .join(format!("{chain_id}.source.json"))
+}
+
+/// Whether the page's request can save a wait for this network: the request itself asks here, and
+/// the setup status serves the answer (`module_wait.can_save`).
+pub fn can_save(chain_id: u64) -> bool {
+    crate::kit_chain::network_by_id(chain_id).is_some()
 }
 
 /// Refuse anything but one of [`OPTIONS_SECONDS`].
@@ -175,12 +192,51 @@ pub fn save(state: &Path, chain_id: u64, seconds: u64) -> Result<(), String> {
     save_from(state, chain_id, seconds, WaitSource::Owner)
 }
 
+/// One choice is written at a time, and [`save_unless_chosen`] looks and writes in one step.
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// [`save`] with where the value came from.
 pub fn save_from(
     state: &Path,
     chain_id: u64,
     seconds: u64,
     source: WaitSource,
+) -> Result<(), String> {
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    write_choice(state, chain_id, seconds, source, None)
+}
+
+/// Saves a wait nobody typed in: a copied one only when none is saved, a care level's also over an
+/// earlier care level's. `Ok(false)`: another one is there, and stays. `copied_from`: the Safe a
+/// copied one is from; without it, it is a care level's.
+pub fn save_unless_chosen(
+    state: &Path,
+    chain_id: u64,
+    seconds: u64,
+    copied_from: Option<CopiedFrom>,
+) -> Result<bool, String> {
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+    let free = match load_source(state, chain_id) {
+        None => true,
+        Some(WaitSource::CareLevel) => copied_from.is_none(),
+        Some(_) => false,
+    };
+    if free {
+        let source = match copied_from {
+            Some(_) => WaitSource::SourceSafe,
+            None => WaitSource::CareLevel,
+        };
+        write_choice(state, chain_id, seconds, source, copied_from)?;
+    }
+    Ok(free)
+}
+
+fn write_choice(
+    state: &Path,
+    chain_id: u64,
+    seconds: u64,
+    source: WaitSource,
+    copied_from: Option<CopiedFrom>,
 ) -> Result<(), String> {
     validate(seconds)?;
     let file = path(state, chain_id);
@@ -201,6 +257,7 @@ pub fn save_from(
             seconds,
             chosen_at,
             source,
+            copied_from,
         })
         .map_err(|e| e.to_string())?,
     )
@@ -226,6 +283,14 @@ pub fn load(state: &Path, chain_id: u64) -> Option<u64> {
 /// choice with no source beside it, or one the source does not match
 /// (written by an older build), is the owner's.
 pub fn load_source(state: &Path, chain_id: u64) -> Option<WaitSource> {
+    load_with_source(state, chain_id).map(|(_, source, _)| source)
+}
+
+/// The recorded choice, where it came from, and the Safe it was copied from.
+pub fn load_with_source(
+    state: &Path,
+    chain_id: u64,
+) -> Option<(u64, WaitSource, Option<CopiedFrom>)> {
     load(state, chain_id)?;
     let bytes = std::fs::read(path(state, chain_id)).ok()?;
     let file: ChoiceFile = serde_json::from_slice(&bytes).ok()?;
@@ -233,7 +298,9 @@ pub fn load_source(state: &Path, chain_id: u64) -> Option<WaitSource> {
         .ok()
         .and_then(|b| serde_json::from_slice::<SourceFile>(&b).ok())
         .filter(|s| s.seconds == file.seconds && s.chosen_at == file.chosen_at);
-    Some(recorded.map_or(WaitSource::Owner, |s| s.source))
+    let (source, copied_from) =
+        recorded.map_or((WaitSource::Owner, None), |s| (s.source, s.copied_from));
+    Some((file.seconds, source, copied_from))
 }
 
 /// Whether a care level may set the wait now. Only when no wait
@@ -332,8 +399,33 @@ pub fn planned_waits(
     Ok((planned.swap.is_some() || planned.instruction.is_some()).then_some(planned))
 }
 
+fn sets_a_wait(call: &crate::owner_tx::OwnerCall, module: Address) -> bool {
+    call.to == module
+        && [CooldownKind::Swap, CooldownKind::Instruction]
+            .iter()
+            .any(|kind| call.sig == kind.setter())
+}
+
+/// For a review with no settings snapshot: a copied wait's line goes under the summary of the call
+/// that sets it, so it is kept and sealed with the review in the form every build reads. Gives the call it changed.
+pub fn keep_copied_line(
+    state: &Path,
+    chain_id: u64,
+    module: Address,
+    calls: &mut [crate::owner_tx::OwnerCall],
+) -> Option<usize> {
+    let planned = planned_waits(calls, module).ok()??;
+    let line = Origin::of(state, Some(chain_id), &planned).copied_line?;
+    let index = calls.iter().position(|c| sets_a_wait(c, module))?;
+    calls[index].summary = format!("{}\n{line}", calls[index].summary);
+    Some(index)
+}
+
 /// The settings-review section for a batch that sets the waits.
-pub fn settings_section(planned: &PlannedWaits) -> crate::settings_consent::Section {
+pub fn settings_section(
+    planned: &PlannedWaits,
+    origin: Origin,
+) -> crate::settings_consent::Section {
     use crate::settings_consent::{Kind, Row, RowStatus, Section};
     Section {
         kind: Kind::ModuleCooldowns,
@@ -345,7 +437,60 @@ pub fn settings_section(planned: &PlannedWaits) -> crate::settings_consent::Sect
             token: None,
             detail: None,
         }],
-        note: Some("You chose this wait. Your signature turns it on.".into()),
+        // Two lines for a copied wait; the owner page shows the first one in plain view.
+        note: Some(match origin.copied_line {
+            Some(line) => format!("{line}\n{}", origin.note),
+            None => origin.note.into(),
+        }),
+    }
+}
+
+/// Under the waits an approval sets: where they came from, sealed with the text the owner approves,
+/// so a wait changed later can't change what an earlier approval says.
+pub struct Origin {
+    /// For a copied wait: from where, with the wait itself.
+    pub copied_line: Option<String>,
+    pub note: &'static str,
+}
+
+impl Origin {
+    const UNKNOWN: Self = Self::copied(None);
+
+    /// With the line that was kept when the approval was prepared, if there is one.
+    const fn copied(copied_line: Option<String>) -> Self {
+        Self {
+            copied_line,
+            note: "Your signature turns this on.",
+        }
+    }
+
+    /// Where the waits a batch sets came from. Known only while the saved wait is the one the batch
+    /// sets.
+    pub fn of(state: &Path, chain_id: Option<u64>, planned: &PlannedWaits) -> Self {
+        let set = [planned.swap, planned.instruction];
+        let saved = chain_id
+            .and_then(|id| load_with_source(state, id))
+            .filter(|(seconds, ..)| set.iter().flatten().all(|s| s == seconds));
+        match saved {
+            None => Self::UNKNOWN,
+            Some((seconds, WaitSource::SourceSafe, from)) => {
+                let wallet = match from {
+                    Some(from) => format!(
+                        "your wallet on {}",
+                        crate::kit_chain::display_name(&from.chain)
+                    ),
+                    None => "another wallet of yours".to_string(),
+                };
+                Self::copied(Some(format!(
+                    "Wait between actions of the same kind: {}, copied from {wallet}.",
+                    duration_words(seconds)
+                )))
+            }
+            Some((_, WaitSource::Owner | WaitSource::CareLevel, _)) => Self {
+                copied_line: None,
+                note: "You chose this wait. Your signature turns it on.",
+            },
+        }
     }
 }
 
@@ -357,6 +502,7 @@ pub fn settings_only_snapshot(
     calls: &[crate::owner_tx::OwnerCall],
     module: Address,
     root: Option<alloy::primitives::B256>,
+    origin: impl Fn(&PlannedWaits) -> Origin,
 ) -> Option<crate::Result<crate::settings_consent::Snapshot>> {
     let planned = match planned_waits(calls, module) {
         Ok(planned) => planned?,
@@ -365,19 +511,28 @@ pub fn settings_only_snapshot(
     Some(crate::settings_consent::with_section(
         None,
         root.unwrap_or_default(),
-        settings_section(&planned),
+        settings_section(&planned, origin(&planned)),
     ))
 }
 
 /// [`settings_only_snapshot`] as the wire review. A seal failure or a batch
 /// whose waits can't be read gives a review with no words, which the owner
-/// page refuses (fail closed).
+/// page refuses (fail closed). A copied wait's line comes from the call itself: [`keep_copied_line`].
 pub fn settings_only_review(
     calls: &[crate::owner_tx::OwnerCall],
     module: Address,
     root: Option<alloy::primitives::B256>,
 ) -> Option<serde_json::Value> {
-    settings_only_snapshot(calls, module, root).map(|r| {
+    settings_only_snapshot(calls, module, root, |_| {
+        Origin::copied(
+            calls
+                .iter()
+                .filter(|c| sets_a_wait(c, module))
+                .find_map(|c| c.summary.split_once('\n'))
+                .map(|(_, line)| line.to_owned()),
+        )
+    })
+    .map(|r| {
         r.map(|s| s.review())
             .unwrap_or_else(|_| serde_json::json!({"entries": [], "owner_text": null}))
     })

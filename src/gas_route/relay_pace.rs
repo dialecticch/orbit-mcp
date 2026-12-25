@@ -67,11 +67,25 @@ pub(super) fn note_refused(api_base: &str, retry_after: Option<Duration>) -> Dur
     pause
 }
 
-fn paused(api_base: &str) -> bool {
+pub(super) fn paused(api_base: &str) -> bool {
     let now = now(api_base);
     held(&PAUSED_UNTIL)
         .get(api_base)
         .is_some_and(|until| now < *until)
+}
+
+/// What is left of Relay's own wait after "too many requests", without the time the figure and the
+/// offer add to let a plan come first.
+pub(crate) fn relay_wait_left(api_base: &str) -> Duration {
+    let now = now(api_base);
+    held(&PAUSED_UNTIL)
+        .get(api_base)
+        .map(|until| {
+            until
+                .saturating_duration_since(now)
+                .saturating_sub(PLAN_FIRST)
+        })
+        .unwrap_or_default()
 }
 
 /// What Relay is asked to deliver for `need`: a tenth more. What a network needs moves with its gas
@@ -81,11 +95,9 @@ pub(super) fn amount_to_ask(need: U256) -> U256 {
     need.saturating_add(need / U256::from(10u8))
 }
 
-/// A recent price for the same route and wallets that delivers at least what `request` needs, and
-/// at most half more: neither too low, nor still counting gas that has arrived since.
-fn kept(key: &Key, need: U256) -> Option<VerifiedQuote> {
+/// The latest price for this route that delivers at least `need` and at most `most`.
+fn kept(key: &Key, need: U256, most: U256) -> Option<VerifiedQuote> {
     let now = now(&key.0);
-    let most = need.saturating_add(need / U256::from(2u8));
     held(&KEPT)
         .get(key)?
         .iter()
@@ -95,8 +107,14 @@ fn kept(key: &Key, need: U256) -> Option<VerifiedQuote> {
         .map(|k| k.quote.clone())
 }
 
-/// A recent price for more than is needed that the wallet can pay from `spare`: then it can pay
-/// for less too, so the offer needn't ask.
+/// For the figure: at most half more than it needs, so neither too low nor still counting gas that
+/// has arrived since.
+fn kept_for_figure(key: &Key, need: U256) -> Option<VerifiedQuote> {
+    kept(key, need, need.saturating_add(need / U256::from(2u8)))
+}
+
+/// A recent price for `need` or more that the wallet can pay from `spare`: then it can pay for
+/// `need` too.
 fn kept_within(key: &Key, need: U256, spare: U256) -> Option<VerifiedQuote> {
     let now = now(&key.0);
     held(&KEPT)
@@ -108,48 +126,26 @@ fn kept_within(key: &Key, need: U256, spare: U256) -> Option<VerifiedQuote> {
         .map(|k| k.quote.clone())
 }
 
-/// A price for the figure, whose `amount_out` is what is needed now: a kept one, else Relay's.
-/// [`relay::BUSY`] while Relay refuses. Never for a plan or a send.
-pub(crate) async fn price_to_show(
-    api_base: &str,
-    contracts: &[Address],
-    request: &QuoteRequest,
-) -> Result<VerifiedQuote, String> {
-    shown(api_base, contracts, request, None).await
-}
-
-/// The same for the offer, which only says whether the wallet can pay: a kept price for a larger
-/// amount answers that too when it fits into `spare`.
-pub(super) async fn price_to_offer(
-    api_base: &str,
-    contracts: &[Address],
-    request: &QuoteRequest,
-    spare: U256,
-) -> Result<VerifiedQuote, String> {
-    shown(api_base, contracts, request, Some(spare)).await
-}
-
-async fn shown(
-    api_base: &str,
-    contracts: &[Address],
-    request: &QuoteRequest,
-    spare: Option<U256>,
-) -> Result<VerifiedQuote, String> {
-    let need = request.amount_out;
-    let key: Key = (
+fn key_of(api_base: &str, contracts: &[Address], request: &QuoteRequest) -> Key {
+    (
         api_base.to_owned(),
         contracts.to_vec(),
         request.user,
         request.recipient,
         request.origin_chain_id,
         request.destination_chain_id,
-    );
-    let asking = held(&ASKING).entry(key.clone()).or_default().clone();
-    let _one = asking.lock().await;
-    if let Some(quote) = kept(&key, need).or_else(|| spare.and_then(|s| kept_within(&key, need, s)))
-    {
-        return Ok(quote);
-    }
+    )
+}
+
+/// Asks Relay for `need` and a tenth, and keeps the answer beside the other recent ones.
+/// [`relay::BUSY`] while Relay refuses.
+async fn ask(
+    key: &Key,
+    contracts: &[Address],
+    request: &QuoteRequest,
+    need: U256,
+) -> Result<VerifiedQuote, String> {
+    let api_base = &key.0;
     if paused(api_base) {
         return Err(relay::BUSY.into());
     }
@@ -161,7 +157,7 @@ async fn shown(
     let quote = relay::verify_quote(&body, &request, contracts)?;
     let at = now(api_base);
     let mut all = held(&KEPT);
-    let prices = all.entry(key).or_default();
+    let prices = all.entry(key.clone()).or_default();
     prices.retain(|k| at.saturating_duration_since(k.at) < PRICE_KEPT);
     prices.push(Kept {
         at,
@@ -169,6 +165,50 @@ async fn shown(
         quote: quote.clone(),
     });
     Ok(quote)
+}
+
+/// A price for the figure, whose `amount_out` is what is needed now: a kept one, else Relay's.
+/// [`relay::BUSY`] while Relay refuses. Never for a plan or a send.
+pub(crate) async fn price_to_show(
+    api_base: &str,
+    contracts: &[Address],
+    request: &QuoteRequest,
+) -> Result<VerifiedQuote, String> {
+    let need = request.amount_out;
+    let key = key_of(api_base, contracts, request);
+    let asking = held(&ASKING).entry(key.clone()).or_default().clone();
+    let _one = asking.lock().await;
+    match kept_for_figure(&key, need) {
+        Some(quote) => Ok(quote),
+        None => ask(&key, contracts, request, need).await,
+    }
+}
+
+/// The same for the offer, which only says whether the wallet can pay from `spare`. `figure` is
+/// what the figure counts for this network. A price for that amount serves both, so it is asked
+/// for first; the offer's own amount is priced only when the wallet can't pay the larger one.
+pub(super) async fn price_to_offer(
+    api_base: &str,
+    contracts: &[Address],
+    request: &QuoteRequest,
+    figure: U256,
+    spare: U256,
+) -> Result<VerifiedQuote, String> {
+    let need = request.amount_out;
+    let key = key_of(api_base, contracts, request);
+    let asking = held(&ASKING).entry(key.clone()).or_default().clone();
+    let _one = asking.lock().await;
+    let own = need.saturating_add(need / U256::from(4u8));
+    if let Some(quote) = kept_within(&key, need, spare).or_else(|| kept(&key, need, own)) {
+        return Ok(quote);
+    }
+    if figure > need && kept_for_figure(&key, figure).is_none() {
+        let quote = ask(&key, contracts, request, figure).await?;
+        if quote.value <= spare {
+            return Ok(quote);
+        }
+    }
+    ask(&key, contracts, request, need).await
 }
 
 #[cfg(test)]

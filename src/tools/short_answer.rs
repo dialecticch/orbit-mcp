@@ -1,7 +1,7 @@
-//! Short default answers for the four largest reads, on the MCP wire only.
+//! Short default answers for the largest reads, on the MCP wire only.
 //!
-//! `get_portfolio`, `get_market_context`, `list_actions` and `health_check`
-//! answer short unless the call passes `detail: true`. The owner page and
+//! `get_portfolio`, `get_market_context`, `list_actions`, `health_check` and
+//! `package_health` answer short unless the call passes `detail: true`. The owner page and
 //! Orbit's own internal calls call the tools directly and keep the full
 //! answers.
 //!
@@ -20,15 +20,18 @@ pub(crate) const SHORT_TOOLS: &[&str] = &[
     "get_market_context",
     "list_actions",
     "health_check",
+    "package_health",
 ];
 
 pub(crate) const PORTFOLIO_LEFT_OUT: &str = "Short answer. Left out: positions read at zero (counted with their ids in zero_positions), evidence blocks, internal labels, package ids, the usual valuation source, who signed the rules, and exposure groups. Pass detail=true for the full answer.";
 
-pub(crate) const MARKET_LEFT_OUT: &str = "Short answer. Left out: APR percentiles, sample counts, the 24h low and high, timestamps, the method text of the APR statistics, and feed endpoints and keys. Pass detail=true for the full answer.";
+pub(crate) const MARKET_LEFT_OUT: &str = "Short answer. Left out: APR percentiles, sample counts, the 24h low and high, timestamps, the method text of the APR statistics, the figures behind exit_words, and feed endpoints and keys. Pass detail=true for the full answer.";
 
 pub(crate) const ACTIONS_LEFT_OUT: &str = "Short answer. Actions are grouped by position in actions_by_position. Left out: accounting actions (counted in accounting_actions; pass kind=\"accounting\" to list them), parameter types and indexes, and the fixed explanations of kind and of what this list doesn't cover. Pass detail=true for the full answer.";
 
 pub(crate) const HEALTH_LEFT_OUT: &str = "Short answer: what needs attention, and each wallet's root, module and gas state. Left out: permission details, contract addresses, build, fork and path details, fresh feeds and services that run normally; anything wrong found in them is listed in problems. Pass detail=true for the full answer.";
+
+pub(crate) const PACKAGES_LEFT_OUT: &str = "Short answer: each package's state and everything found wrong. Left out: notes that aren't findings (named in notes_left_out), and the lists of evidence and of checks that weren't run, or can't run on this Orbit, which are counted. Pass detail=true for the full reports.";
 
 /// The short form of `tool`'s full answer; `None` keeps the full answer (another
 /// tool, or an answer that isn't the expected object).
@@ -46,6 +49,7 @@ pub(crate) fn shorten(
             list_actions(full, kind)
         }
         "health_check" => health(full),
+        "package_health" => packages(full),
         _ => None,
     }
 }
@@ -183,8 +187,11 @@ fn portfolio(full: &Value) -> Option<Value> {
         }
         if let Some(global) = o.get_mut("global").and_then(Value::as_object_mut) {
             global.remove("deployments");
+            // For what_changed; what wasn't read stays.
+            global.remove("perp_positions_read");
         }
     } else if o.contains_key("positions") {
+        o.remove("perp_positions_read");
         portfolio_doc(o);
     } else {
         return None;
@@ -210,6 +217,14 @@ fn market_position(p: &mut Map<String, Value>) {
     // Deposits closed stays; open or unknown capacity is the usual case.
     if p.get("capacity").map(|c| &c["deposit_open"]) != Some(&Value::Bool(false)) {
         p.remove("capacity");
+    }
+    // The sentence says the same as these figures.
+    p.remove("exit_queue");
+    p.remove("exit_mix");
+    for key in ["exit_words", "exit_minimum_note"] {
+        if p.get(key).is_some_and(Value::is_null) {
+            p.remove(key);
+        }
     }
     if let Some(apr) = p.get_mut("apr").and_then(Value::as_object_mut) {
         apr.remove("methodology_url");
@@ -315,6 +330,57 @@ fn list_actions(full: &Value, kind_filter: Option<&str>) -> Option<Value> {
     o.remove("not_listed_here");
     o.insert("left_out".into(), json!(ACTIONS_LEFT_OUT));
     Some(short)
+}
+
+// ─────────────────────────────── package_health ──────────────────────────────
+
+/// The lists of a layer that say nothing about what was found or couldn't be checked.
+const COUNTED: &[&str] = &["not_run", "not_checked_here", "evidence"];
+
+/// Each package's report as it is, except: the lists in [`COUNTED`] are counted, and issues that
+/// are notes, not findings, are named by their code. A list nobody named here stays.
+fn packages(full: &Value) -> Option<Value> {
+    let mut short = full.clone();
+    let o = short.as_object_mut()?;
+    for package in o.get_mut("packages")?.as_array_mut()? {
+        let Some(layers) = package["report"]["layers"].as_object_mut() else {
+            continue;
+        };
+        for layer in layers.values_mut() {
+            let Some(layer) = layer.as_object_mut() else {
+                continue;
+            };
+            for key in COUNTED {
+                if let Some(value) = layer.get_mut(*key)
+                    && let Some(n) = value.as_array().map(Vec::len)
+                {
+                    *value = json!({ "count": n });
+                }
+            }
+            let Some(issues) = layer.get_mut("issues").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let notes: std::collections::BTreeSet<String> = issues
+                .iter()
+                .filter(|i| is_note(i))
+                .filter_map(|i| i["code"].as_str().map(str::to_owned))
+                .collect();
+            issues.retain(|i| !is_note(i));
+            if !notes.is_empty() {
+                layer.insert("notes_left_out".into(), json!(notes));
+            }
+        }
+    }
+    o.insert("left_out".into(), json!(PACKAGES_LEFT_OUT));
+    Some(short)
+}
+
+/// An issue that only informs. Anything hard, a warning, or an unknown code stays.
+fn is_note(issue: &Value) -> bool {
+    issue["severity"] == "info"
+        && issue["code"].as_str().is_some_and(|c| {
+            c != "coverage_missing" && crate::packages::audit::INFORMATIONAL_INFO_CODES.contains(&c)
+        })
 }
 
 // ──────────────────────────────── health_check ───────────────────────────────
@@ -514,6 +580,7 @@ const MACHINE_KEEP: &[&str] = &[
     "guardian_move",
     "past_activity_stuck",
     "past_activity_catch_up",
+    "older_transfers",
     "past_balances",
     "history_start",
     "history_start_check",
@@ -601,6 +668,7 @@ fn health(full: &Value) -> Option<Value> {
                             "version_note",
                             "supervisor_note",
                             "restart_pending_note",
+                            "restart_not_finished_note",
                             "fix",
                         ]
                         .iter()

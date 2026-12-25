@@ -28,6 +28,74 @@ pub struct PollStatus {
     /// unanswered poll), not, say, a valuation.
     #[serde(default)]
     pub rpc_unreachable: bool,
+    /// The Safe, and its network, whose own list of modules this process read at the last poll and
+    /// found without Orbit's module ([`has_no_module`]). Names the Safe, since a name can pass to
+    /// another wallet.
+    #[serde(skip)]
+    pub no_module: Option<(String, alloy::primitives::Address)>,
+    /// What a wallet that isn't set up holds, looked at now and then ([`super::left_out`]).
+    #[serde(skip)]
+    pub left_out_look: Option<super::left_out::Look>,
+}
+
+/// Whether `safe`'s list of enabled modules answered in full and holds nothing that could be
+/// Orbit's module. A read without an answer, a list that may go on, and a module that answers only
+/// some of the questions all say no.
+async fn has_no_module(
+    provider: &alloy::providers::DynProvider,
+    safe: alloy::primitives::Address,
+) -> bool {
+    use crate::onboard::discover;
+    let read = async {
+        let modules = discover::enabled_modules(provider, safe).await.ok()?;
+        if modules.len() >= discover::MODULE_PAGE {
+            return None;
+        }
+        for m in modules {
+            let c = discover::probe(provider, m).await;
+            if c.unread || !c.matched.is_empty() {
+                return None;
+            }
+        }
+        Some(())
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(15), read).await,
+        Ok(Some(()))
+    )
+}
+
+/// Whether a reading failed because the connection was busy or never answered. A wallet without a
+/// module fails with "no code at …", which is an answer.
+fn failed_on_the_connection(why: &str) -> bool {
+    crate::indexer::event_sync::is_transient_connection_error(why)
+}
+
+/// [`PollStatus::no_module`] after a poll of `cfg`. The Safe isn't asked when this poll's reading
+/// already failed on the connection: that would hold up the other wallets for no answer.
+async fn read_no_module(
+    provider: &alloy::providers::DynProvider,
+    cfg: &crate::settings::MachineConfig,
+    connection_failed: bool,
+) -> Option<(String, alloy::primitives::Address)> {
+    let ask = cfg.module.is_zero() && !cfg.safe.is_zero() && !connection_failed;
+    (ask && has_no_module(provider, cfg.safe).await).then(|| (cfg.chain.clone(), cfg.safe))
+}
+
+/// Whether the configured Safe is connected and not set up with Orbit: no module in the settings,
+/// none on the Safe itself at the last poll, and no setup recorded here. Without that reading it
+/// isn't said: a wallet set up on another computer also has no records here.
+pub(crate) fn not_set_up(
+    settings: &Settings,
+    status: Option<&PollStatus>,
+    cfg: &crate::settings::MachineConfig,
+) -> bool {
+    cfg.module.is_zero()
+        && !cfg.safe.is_zero()
+        && status
+            .and_then(|s| s.no_module.as_ref())
+            .is_some_and(|(chain, safe)| *chain == cfg.chain && *safe == cfg.safe)
+        && !crate::onboard::setup_scope::counts_as_set_up(settings, cfg)
 }
 
 pub type PollStatusMap = Arc<Mutex<BTreeMap<String, PollStatus>>>;
@@ -91,7 +159,8 @@ impl LiveSigner {
 /// Whether a chain's network connection answered at the last health read (the
 /// poller's last poll of each Safe on it): `Some(false)` while a Safe on the chain
 /// fails on the connection itself, `Some(true)` once one has succeeded, `None`
-/// before any read. The owner page never says "Connected" on `Some(false)`.
+/// before any read. The owner page never says "Connected" on `Some(false)`. A wallet without a module
+/// that isn't set up says nothing about the connection: its reading fails on a working one.
 pub fn chain_reachability(
     settings: &Settings,
     statuses: &BTreeMap<String, PollStatus>,
@@ -101,7 +170,11 @@ pub fn chain_reachability(
         .machines
         .iter()
         .filter(|(_, m)| m.chain == chain)
-        .filter_map(|(name, _)| statuses.get(name))
+        .filter_map(|(name, m)| Some((statuses.get(name)?, m)))
+        .filter(|(_, m)| {
+            !m.module.is_zero() || crate::onboard::setup_scope::counts_as_set_up(settings, m)
+        })
+        .map(|(status, _)| status)
         .collect();
     if on_chain
         .iter()
@@ -176,6 +249,42 @@ pub(crate) fn gates(
 /// page's "since yesterday" needs a point from about a day ago, so one reading an
 /// hour keeps both; everything else is read on demand.
 pub(crate) const HISTORY_SAMPLE_S: u64 = 3_600;
+
+/// The least time between two readings taken early for a transfer.
+const TRANSFER_REREAD_MIN_S: i64 = 15;
+
+/// The readings of one Safe taken early in a row for a transfer the saved one can't count.
+/// Each doubles the wait before the next: an endpoint stuck at an old block gives readings
+/// that can't count the transfer either.
+#[derive(Default)]
+struct EarlyReads(u32);
+
+impl EarlyReads {
+    /// Whether to read now for a transfer: not right after the last reading, and never while
+    /// readings fail (those keep their backoff). `misses` looks at the saved reading; once that
+    /// counts every transfer, whoever took it, the waits start over.
+    fn due(
+        &mut self,
+        now: i64,
+        last_refresh: Option<i64>,
+        failures: u32,
+        misses: impl FnOnce() -> bool,
+    ) -> bool {
+        let wait = TRANSFER_REREAD_MIN_S << self.0.min(16);
+        let allowed = failures == 0 && last_refresh.is_none_or(|t| now - t >= wait);
+        if !allowed && self.0 == 0 {
+            return false;
+        }
+        if !misses() {
+            self.0 = 0;
+            return false;
+        }
+        if allowed {
+            self.0 += 1;
+        }
+        allowed
+    }
+}
 
 /// Whether the poller takes a reading of a Safe nobody asked about. A Safe
 /// whose saved reading another Safe's limit is evaluated against
@@ -269,7 +378,7 @@ fn sweep_stranded_at_start(
 /// Log each review a stranded sweep changed, and hand the executed ones to the stop clean-up.
 fn note_recovered(rows: &[crate::indexer::store::PendingConfirmation]) {
     for p in rows {
-        tracing::warn!(pending_id = %p.id, machine = %p.machine, status = %p.status, "review was stranded `executing` by a dead claimer — recovered");
+        tracing::warn!(pending_id = %p.id, machine = %p.machine, status = %p.status, "a review left open got its status from the ledger");
         #[cfg(feature = "write")]
         if p.status == "executed" {
             crate::pipeline::note_recovered_execution(p);
@@ -362,6 +471,7 @@ pub fn spawn(
             // When each Safe's spot check / refresh last ran.
             let mut last_spot: BTreeMap<String, i64> = BTreeMap::new();
             let mut last_refresh: BTreeMap<String, i64> = BTreeMap::new();
+            let mut early_reads: BTreeMap<String, EarlyReads> = BTreeMap::new();
             loop {
                 let settings = snapshot_settings.read().unwrap().clone();
                 let providers = snapshot_providers.read().unwrap().clone();
@@ -409,7 +519,26 @@ pub fn spawn(
                         .get(name)
                         .map(|s| s.next_poll_unix <= now)
                         .unwrap_or(true);
-                    if !due {
+                    // Another Safe's limit counts this reading: a transfer it can't count is read
+                    // for now, not at the next regular reading.
+                    let misses_a_transfer = feeding.contains(name)
+                        && {
+                            let failures = snapshot_statuses
+                                .lock()
+                                .unwrap()
+                                .get(name)
+                                .map_or(0, |s| s.consecutive_failures);
+                            let last = last_refresh.get(name).copied();
+                            early_reads.entry(name.clone()).or_default().due(now, last, failures, || {
+                            let saved = snapshot_store.lock().unwrap().latest_snapshot(name);
+                            matches!(saved, Ok(Some(row)) if crate::portfolio::reading_misses_a_transfer(
+                                &snapshot_store,
+                                &row,
+                                &cfg.chain,
+                            ))
+                        })
+                        };
+                    if !due && !misses_a_transfer {
                         continue;
                     }
                     let saved_at = snapshot_store
@@ -423,8 +552,8 @@ pub fn spawn(
                     let (spot_due, by_cadence) =
                         gates(now, last_spot.get(name).copied(), last, interval, cadence);
                     // On demand, plus the hourly history sample, unless a fleet-wide limit counts this Safe's reading.
-                    let refresh_due =
-                        background_reading_due(now, last, by_cadence, feeding.contains(name));
+                    let refresh_due = misses_a_transfer
+                        || background_reading_due(now, last, by_cadence, feeding.contains(name));
                     if !spot_due && !refresh_due {
                         let mut st = snapshot_statuses.lock().unwrap();
                         st.entry(name.clone()).or_default().next_poll_unix = now + step as i64;
@@ -667,8 +796,37 @@ pub fn spawn(
                             }
                         }
                     }
+                    let connection_failed = match &result {
+                        Err(_elapsed) => true,
+                        Ok(Ok(Err(e))) => failed_on_the_connection(&e.to_string()),
+                        _ => false,
+                    };
+                    let no_module = match providers.get(&cfg.chain) {
+                        Ok(p) => read_no_module(p, &cfg, connection_failed).await,
+                        Err(_) => None,
+                    };
+                    let look = match (&no_module, providers.get(&cfg.chain)) {
+                        (Some(_), Ok(p)) => {
+                            let now = Utc::now().timestamp();
+                            let last = snapshot_statuses
+                                .lock()
+                                .unwrap()
+                                .get(&name)
+                                .and_then(|s| s.left_out_look.clone());
+                            if super::left_out::due(last.as_ref(), &cfg, now) {
+                                Some(super::left_out::look(p, &cfg, now).await)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
                     let mut st = snapshot_statuses.lock().unwrap();
                     let entry = st.entry(name.clone()).or_default();
+                    entry.no_module = no_module;
+                    if look.is_some() {
+                        entry.left_out_look = look;
+                    }
                     let now = Utc::now().timestamp();
                     match result {
                         Ok(Ok(Ok(_))) => {
@@ -762,6 +920,13 @@ pub fn spawn(
                         .sweep_stranded_executing(now_ts - 1_800, now_ts)
                     {
                         note_recovered(&recovered);
+                    }
+                    let saved = bridge_store.lock().unwrap().save_unsaved();
+                    if saved > 0 {
+                        tracing::info!(saved, "results that could not be saved earlier are saved");
+                    }
+                    if let Ok(settled) = bridge_store.lock().unwrap().settle_open_reviews(now_ts) {
+                        note_recovered(&settled);
                     }
                 }
                 tokio::time::sleep(CYCLE_SLEEP).await;
@@ -1108,6 +1273,7 @@ mod reconcile_cadence_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::providers::{Provider as _, ProviderBuilder, mock::Asserter};
 
     /// An approval made on the owner page while the start-up checks still read the network keeps its
     /// review; only one claimed before this start goes back to waiting.
@@ -1244,12 +1410,194 @@ mod tests {
             None
         );
     }
+
+    /// A wallet that was never set up has no module, so its reading fails with "no code at …" while
+    /// the connection answers. Its network is judged by the wallets that are set up.
+    #[test]
+    fn a_wallet_never_set_up_doesnt_make_its_network_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = crate::setup::requirements::tests_support::demo_settings(false);
+        settings.state_dir = Some(dir.path().to_path_buf());
+        let mut old = settings.machines["demo"].clone();
+        old.safe = alloy::primitives::Address::repeat_byte(0x77);
+        old.module = alloy::primitives::Address::ZERO;
+        old.deploy_block = None;
+        let chain = old.chain.clone();
+        settings.machines.insert("old-wallet".into(), old);
+        let failed = PollStatus {
+            consecutive_failures: 4,
+            rpc_unreachable: true,
+            ..Default::default()
+        };
+        let mut statuses = BTreeMap::from([("old-wallet".to_string(), failed.clone())]);
+        // Alone it says nothing, neither "reachable" nor "not reachable".
+        assert_eq!(chain_reachability(&settings, &statuses, &chain), None);
+        let read = PollStatus {
+            last_success_unix: Some(1),
+            ..Default::default()
+        };
+        statuses.insert("demo".into(), read);
+        assert_eq!(chain_reachability(&settings, &statuses, &chain), Some(true));
+        // A wallet that is set up still says when the connection is down.
+        statuses.insert("demo".into(), failed.clone());
+        assert_eq!(
+            chain_reachability(&settings, &statuses, &chain),
+            Some(false)
+        );
+        // So does one with a module that Orbit can't confirm as the user's: it can be read.
+        settings.machines.remove("old-wallet");
+        let guest = settings.machines["demo"].safe;
+        let stranger = alloy::primitives::Address::repeat_byte(0x51);
+        crate::onboard::connected_safe::mark(dir.path(), 8453, guest, &[stranger]).unwrap();
+        assert!(crate::onboard::connected_safe::not_confirmed(
+            &settings, "demo"
+        ));
+        assert!(!crate::onboard::setup_scope::counts_as_set_up(
+            &settings,
+            &settings.machines["demo"]
+        ));
+        let statuses = BTreeMap::from([("demo".to_string(), failed)]);
+        assert_eq!(
+            chain_reachability(&settings, &statuses, &chain),
+            Some(false)
+        );
+    }
+
+    /// A Safe's answer that lists `n` enabled modules.
+    fn modules(n: usize) -> String {
+        let module = format!("{:0>64}", "cc".repeat(20));
+        format!("0x{:0>64}{:0>64}{n:0>64x}{}", "40", "0", module.repeat(n))
+    }
+
+    async fn no_module(a: Asserter) -> bool {
+        let p = ProviderBuilder::new().connect_mocked_client(a).erased();
+        super::has_no_module(&p, alloy::primitives::Address::repeat_byte(0x77)).await
+    }
+
+    /// "No module" needs the Safe's whole list and an answer about everything in it.
+    #[tokio::test]
+    async fn no_module_is_only_said_after_a_full_answer() {
+        let a = Asserter::new();
+        a.push_success(&modules(0));
+        assert!(no_module(a).await, "answered, and empty");
+        let a = Asserter::new();
+        a.push_failure_msg("connection refused");
+        assert!(!no_module(a).await, "the search failed");
+        // What one enabled module answers to the four questions.
+        let word = format!("0x{:0>64}", "1");
+        for (answers, expected, what) in [
+            ([false; 4], true, "a module of another kind"),
+            ([true; 4], false, "Orbit's module"),
+            ([true, false, false, false], false, "it answers in part"),
+        ] {
+            let a = Asserter::new();
+            a.push_success(&modules(1));
+            a.push_success(&"0x6001");
+            for yes in answers {
+                if yes {
+                    a.push_success(&word);
+                } else {
+                    a.push_failure_msg("execution reverted");
+                }
+            }
+            assert_eq!(no_module(a).await, expected, "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_module_that_gave_no_answer_leaves_it_open() {
+        let a = Asserter::new();
+        a.push_success(&modules(1));
+        a.push_success(&"0x6001");
+        for _ in 0..4 {
+            a.push_failure_msg("too many requests");
+        }
+        assert!(!no_module(a).await);
+    }
+
+    /// Every module on the first page is of another kind, and there may be a second page.
+    #[tokio::test]
+    async fn a_list_that_may_go_on_leaves_it_open() {
+        let full = crate::onboard::discover::MODULE_PAGE;
+        for (n, expected) in [(full - 1, true), (full, false)] {
+            let a = Asserter::new();
+            a.push_success(&modules(n));
+            for _ in 0..n {
+                a.push_success(&"0x6001");
+                for _ in 0..4 {
+                    a.push_failure_msg("execution reverted");
+                }
+            }
+            assert_eq!(no_module(a).await, expected, "{n}");
+        }
+    }
+
+    /// While the connection is down the Safe isn't asked. "No code at …" is an answer, whatever
+    /// digits the block number has.
+    #[tokio::test]
+    async fn the_modules_are_not_asked_for_while_the_connection_is_down() {
+        let settings = crate::setup::requirements::tests_support::demo_settings(false);
+        let mut cfg = settings.machines["demo"].clone();
+        cfg.module = alloy::primitives::Address::ZERO;
+        for (why, down) in [
+            ("HTTP error 429 with body: {}", true),
+            ("error sending request for url (http://x)", true),
+            ("no code at 0x00 at head block 74429345", false),
+        ] {
+            let a = Asserter::new();
+            a.push_success(&modules(0));
+            let p = ProviderBuilder::new()
+                .connect_mocked_client(a.clone())
+                .erased();
+            let fact = super::read_no_module(&p, &cfg, super::failed_on_the_connection(why)).await;
+            assert_eq!(fact.is_none(), down, "{why}");
+            assert_eq!(a.read_q().len(), usize::from(down), "{why}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod on_demand_tests {
-    use super::{HISTORY_SAMPLE_S, background_reading_due, gates, last_read, limit_feeding_safes};
+    use super::{
+        EarlyReads, HISTORY_SAMPLE_S, TRANSFER_REREAD_MIN_S, background_reading_due, gates,
+        last_read, limit_feeding_safes,
+    };
     use crate::rpc_usage::{RpcUsageMode, background_interval_s};
+
+    /// An early reading for a transfer waits a little after the last one, and failing
+    /// readings keep their backoff.
+    #[test]
+    fn an_early_reading_keeps_its_distance_and_the_backoff() {
+        let due = |last, failures| EarlyReads::default().due(1_000, last, failures, || true);
+        assert!(due(None, 0));
+        assert!(!due(Some(1_000 - TRANSFER_REREAD_MIN_S + 1), 0));
+        assert!(due(Some(1_000 - TRANSFER_REREAD_MIN_S), 0));
+        assert!(!due(None, 1));
+        assert!(!EarlyReads::default().due(1_000, None, 0, || false));
+    }
+
+    /// An endpoint stuck at an old block: every reading misses the transfer. The early ones thin
+    /// out instead of repeating every few seconds. An ordinary reading that counts the transfer
+    /// ends that at once, so the next transfer is read for after the short wait again.
+    #[test]
+    fn early_readings_thin_out_while_stuck_and_start_over_once_counted() {
+        let (mut early, mut last, mut waits) = (EarlyReads::default(), 0i64, Vec::new());
+        for now in (0..=3_600).step_by(5) {
+            if early.due(now, Some(last), 0, || true) {
+                waits.push(now - last);
+                last = now;
+            }
+        }
+        assert_eq!(waits, [15, 30, 60, 120, 240, 480, 960], "in one hour");
+
+        // Another transfer while still stuck keeps the long wait.
+        assert!(!early.due(last + 1_800, Some(last), 0, || true));
+        // An ordinary reading counts them, seen in the next cycle, long before the wait is over.
+        let ordinary = last + 1_810;
+        assert!(!early.due(ordinary + 5, Some(ordinary), 0, || false));
+        assert!(!early.due(ordinary + 10, Some(ordinary), 0, || true));
+        assert!(early.due(ordinary + 15, Some(ordinary), 0, || true));
+    }
 
     /// `hours` of 5-second cycles for one idle Safe (nobody asks), starting
     /// `offset` seconds into an hour: how many spot checks, background

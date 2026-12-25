@@ -22,7 +22,7 @@ import {wiredRenewal} from './RenewalStep';
 import {PackagesPage} from './PackagesPage';
 import {ActivityPage} from './ActivityPage';
 import {planScope,usePlanStatus,useRereadOnReturn} from './homeReads';
-import {planDueNeeds,planLine,wholeList} from './homeModel';
+import {planDueNeeds,planLine,setAside,wholeList} from './homeModel';
 import {startPlanApproval} from './planApproval';
 import {AREA_LABELS,AREA_LEDES,areaDefaultItem,areaOfRoute,groupsForArea,networksHavePerps,sidebarRoute,type SidebarItem} from './sidebarModel';
 import type {NeedsYouAction} from './homeModel';
@@ -53,7 +53,7 @@ import {ChangesChip,ChangesPage,CHANGES_ROUTE,usePendingTotal} from './ChangesPa
 export function planRoute(tier:string,scope?:SafeScope):OwnerRoute {
  return {page:'billing',section:'plans',...(tier==='basic'||tier==='pro'?{planPick:tier}:{}),...(scope?{scope}:{})};
 }
-export interface ManagedSafe {display_name?:string|null;name:string;chain:string;safe:string;module:string;default_context:boolean;/** Connected, and Orbit can't confirm it is the user's. */ownership_not_confirmed?:boolean}
+export interface ManagedSafe {display_name?:string|null;name:string;chain:string;safe:string;module:string;default_context:boolean;/** Connected, and Orbit can't confirm it is the user's. */ownership_not_confirmed?:boolean;/** Connected, and Orbit read that it has no Orbit module. Missing: not known, or set up. */not_set_up?:boolean}
 /** Alias; the rule lives in setupDone.ts. */
 export const completedSetup=completedSetupFor;
 function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardingChain=null,setupScreen,onAddChain,onSetup,onApprovals,pendingApprovals,pendingCount=0,pending=null,packageName,adapters={},setupRetired=false}:{
@@ -165,8 +165,10 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
   else if(action.kind==='root-update')navigate(settingsRoute('pending-changes',action.scope));
   else if(action.kind==='open'){
    const at=action.scope??scopes.find(s=>s.safe===action.safe)??planScope(scopes);
-   const item:Record<typeof action.to,SettingsItem>={/* billing opens the Billing page above */billing:'catalog',wallets:'owners-networks',connections:'endpoints',protection:'watchdog',layout:'catalog',changes:'pending-changes',recovery:'recovery',hyperliquid:'perp-markets'};
+   const item:Record<Exclude<typeof action.to,'activity'>,SettingsItem>={/* billing opens the Billing page above */billing:'catalog',wallets:'owners-networks',connections:'endpoints',protection:'watchdog',layout:'catalog',changes:'pending-changes',recovery:'recovery',hyperliquid:'perp-markets'};
    if(action.to==='changes'){navigate(CHANGES_ROUTE);return;}
+   // A notice about an action that was not carried out: Activity says what happened, and clears it.
+   if(action.to==='activity'){navigate({page:'activity',...(scope?{scope}:{})});return;}
    // A plan notice opens Billing (its Renew is there), never the old subscription screen.
    if(action.to==='billing'){navigate({page:'billing',...(scope?{scope}:{})});return;}
    // Protection that is off goes to its setup step (the top-up with its amounts), not to Settings.
@@ -253,7 +255,7 @@ function ControlledConsole({route,navigate,safes,scopes,safesError=null,onboardi
  const pageState=overviewPageNeeds(scopes,overview.statuses.value,noSafes,onboardingChain);
  const settingUp=!!pageState.setupChain;
  // Same reading as Overview's protection line, for the wallet in view (or all of them).
- const protectionOff=!noSafes&&pageProtection(overview.summary.value,overview.statuses,(scope?[scope]:scopes).map(sc=>pageState.rows[scopes.findIndex(x=>x.safe===sc.safe)]??null),scope)?.state==='off';
+ const protectionOff=!noSafes&&pageProtection(overview.summary.value,overview.statuses,(scope?[scope]:scopes).filter(sc=>!setAside(sc,scopes)).map(sc=>pageState.rows[scopes.findIndex(x=>x.safe===sc.safe)]??null),scope)?.state==='off';
  const listed=wholeList(serverNeeds,!!overview.summary.value?.overview,[...planNeeds,...shellNeeds.items],scopes);
  const bell=listed.server?bellNeeds(listed.server,listed.page,onNeed,()=>navigate({page:'home',...(scope?{scope}:{})})):undefined;
  const scopeLabel=scope?shellSafes(safes,scopes).find(x=>x.scope.safe===scope.safe)?.label:undefined;

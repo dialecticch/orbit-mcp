@@ -1,3 +1,5 @@
+import type {ClosePayment,EarlierTopUp,WaitingForTopUp} from './openTransfer';
+import type {ServedPresets} from './presets';
 import type {ReactNode} from 'react';
 import type {BatchPrerequisites,OnboardingStatus,ReviewedBatchIdentity,ReviewedBatchStatus,NetworkCapability} from '../api';
 import type {SafeScope,OwnerRoute} from '../console/ownerNavigation';
@@ -96,6 +98,30 @@ export interface GuardianFundingPlan {
  /** The protection wallet was funded but its watchdog didn’t start. Nothing is waiting: the page stops
   *  "Finishing your setup." and offers one Try again. */
  watchdog_start_failed?:boolean;
+ /** The payment to the protection wallet still isn't confirmed, and Orbit no longer checks for it by itself. `reason` says
+  *  so in Orbit's words; `lastEnable` stays pending or unknown. Absent on an earlier Orbit. */
+ start_checks_ended?:boolean;
+ /** Another action of the person went ahead of this payment, protection is off and Orbit waits for the network. It never
+  *  sends this payment again; `reason` says so. */
+ payment_waits?:boolean;
+ /** A network connection doesn't answer, so an open payment can't end. With `payment_waits` the same words are in `reason`. */
+ connections_silent?:{names?:string[];words:string}|null;
+ /** Orbit's offer of a new payment in place of this plan's open one, a whole plan of its own (see `shownPlan`). */
+ offer?:GuardianFundingPlan|null;
+ /** Set by the page on such an offer, never by Orbit. */
+ offered?:boolean;
+ /** An open payment that isn't needed any more, and where closing it stands. */
+ close_payment?:ClosePayment|null;
+ /** The payment this one takes the place of; Orbit's words name the earlier amount. */
+ replaces?:{revision:string;amount:string;amountBaseUnits:string;words:string}|null;
+ /** To show before the owner approves a plan that pays: what happens to the payment when it isn't needed any more. */
+ closing?:string;
+ /** Orbit goes on by itself once an earlier top-up has settled (see `topUpWaitWords`). */
+ waiting_for_top_up?:WaitingForTopUp|null;
+ /** An earlier top-up that can still arrive (see `earlierTopUpWords`). */
+ earlier_top_up?:EarlierTopUp|null;
+ /** Protection was started with what the protection wallet held; the earlier payment is still open. */
+ payment_open?:boolean;
 }
 export interface SetupProtectionTransport {
  plan:(context:SetupContext)=>Promise<GuardianFundingPlan>;
@@ -115,6 +141,10 @@ export interface LiveSetupContext {
  /** The rail is at the module step after a stopped run; only Continue setup on the proposer screen uses it, never an automatic run. */
  canContinueModule?:boolean;
  awaitingConfirmation:boolean;runError:string|null;preparationError:string|null;
+ /** What to say about runError: Orbit's own sentence when it gave one. */
+ runErrorLine?:string;
+ /** The last run only couldn't read the network: Orbit's sentence, shown next to a button that says Try again. */
+ runWait?:string|null;
  /** A stop card is shown above this screen; its Try again is the one way on. */
  stopped?:boolean;
  /** The typed cause of preparationError, when the report names one the user cannot fix by retrying. */
@@ -133,6 +163,8 @@ export interface LiveSetupContext {
  askMarkets?:()=>void;
  /** Drafted limits are signed first, here on Approve, because the setup can't be prepared before them. */
  limitsFirst?:boolean;
+ /** What the limits form needs, so Approve can ask for the limits again when the waiting ones name other wallets. */
+ limitsForm?:{why:string;presets:ServedPresets|{unavailable:string};chainId?:number};
  recheck:()=>void;checkRequestStatus:()=>Promise<void>;backToPackages:()=>void;
  /** Ask Orbit again for the add-network limits carry-over, from the start (the user's Check again). */
  retryCarryOver?:()=>void;

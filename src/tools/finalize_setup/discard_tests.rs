@@ -467,7 +467,7 @@ fn a_discarded_batch_whose_root_is_live_is_recognised_and_put_back() {
         assert!(
             discarded_with_root(dir.path(), "demo", &cfg, live)
                 .unwrap()
-                .is_none()
+                .is_empty()
         );
     }
     // Another Safe's discarded batch is never taken for this one's.
@@ -476,11 +476,12 @@ fn a_discarded_batch_whose_root_is_live_is_recognised_and_put_back() {
     assert!(
         discarded_with_root(dir.path(), "demo", &elsewhere, old.root)
             .unwrap()
-            .is_none()
+            .is_empty()
     );
 
     let (digest, bytes) = discarded_with_root(dir.path(), "demo", &cfg, old.root)
         .unwrap()
+        .pop()
         .expect("the earlier batch's root is live");
     assert_eq!(digest, earlier);
     restore_discarded(dir.path(), "demo", digest, &bytes, &presentations).unwrap();

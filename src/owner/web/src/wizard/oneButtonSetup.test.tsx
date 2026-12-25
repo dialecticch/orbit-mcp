@@ -4,7 +4,7 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import {SetupReview,STEP_ONE,STEP_TWO_PREPARING,resetStepTwoOwed} from './SetupReview';
-import {WalletApproveSetup,STEP_TWO,SENT_UNCONFIRMED,SUBMIT_UNKNOWN,SENT_CONFIRM_MAX_MS} from './WalletApproveSetup';
+import {WalletApproveSetup,STEP_TWO,SENT_UNCONFIRMED,SUBMIT_UNKNOWN,SUBMIT_UNKNOWN_KEPT,SENT_CONFIRM_MAX_MS} from './WalletApproveSetup';
 import {approve,consoleCall,consoleCallRaw,getPending,getProposal,type Proposal} from '../api';
 import type {LiveSetupContext,ScopedSetupTransport} from './setupIntegration';
 
@@ -176,7 +176,8 @@ describe('step 2 of 2: the setup, without another click',()=>{
   wallet.sign.mockResolvedValue('0x'+'11'.repeat(65));
   await act(async()=>{view=create(<WalletApproveSetup autoStart safe="base-safe" chainId={8453} onDone={()=>{}} expectedSafeTxHash={digest}/>);});
   await flush();
-  expect(words()).toContain(SUBMIT_UNKNOWN);
+  expect(words()).toContain(SUBMIT_UNKNOWN_KEPT);
+  expect(words()).not.toContain('Your wallet will');
   // The uncertain case keeps a way to retry; it never claims nothing was sent.
   expect(labels()).toContain('Try again');
   expect(words()).not.toContain('Nothing was sent');

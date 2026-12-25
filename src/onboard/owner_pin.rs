@@ -144,6 +144,24 @@ fn write(state_dir: &Path, pin: &OwnerPin) -> Result<(), String> {
     crate::perms::write_private(&target, &body).map_err(|e| format!("owner pin store: {e}"))
 }
 
+/// Whether the owners of this Safe were confirmed with a signature by one of them: a stored record
+/// that says so, or finished setup receipts. A record read from the reference connections doesn't.
+pub fn confirmed_by_signature(
+    state_dir: &Path,
+    configured_chain: &str,
+    chain_id: u64,
+    safe: Address,
+) -> Result<bool, String> {
+    let signed = load(state_dir, chain_id, safe)?.is_some_and(|pin| {
+        matches!(
+            pin.source,
+            PinSource::OwnerPage | PinSource::QuickSetupReceipt | PinSource::SetupBatch
+        )
+    });
+    let key = quick_setup_chain_key(configured_chain);
+    Ok(signed || from_quick_setup(state_dir, &key, chain_id, safe)?.is_some())
+}
+
 /// Write a first record. Refuses when any trusted evidence (a stored pin or the quick-setup
 /// receipts) already exists: that is a replacement and needs [`replace_with_signer`]. The caller
 /// must have read `pin` from reference connections, never from the configured one.
@@ -351,11 +369,22 @@ pub const CONFIRM_ON_OWNER_PAGE: &str = "Confirm the approval keys that now cont
      to Settings, then Wallet, and press \
      \"Confirm these approval keys\". Then try again.";
 
+/// The way out for a connected wallet Orbit can't confirm as the user's (`configure_safe` with
+/// `disconnect`). The user decides: only they know whether the wallet is theirs.
+pub fn way_out(wallet: &str) -> String {
+    format!(
+        "If {wallet} isn't yours, ask your agent to take it out of Orbit on this device; the wallet \
+         itself stays as it is."
+    )
+}
+
 /// Why a Safe's owners cannot be trusted right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinVerdict {
     /// Nothing recorded for this Safe yet.
     NotRecorded,
+    /// The same, for a connected wallet that can be taken out of Orbit again.
+    NotRecordedUnconfirmed,
     /// The chain shows different wallets or approvals than were recorded.
     Changed,
     /// The record itself could not be read.
@@ -372,6 +401,11 @@ impl PinVerdict {
                  reference connections just now, so it cannot go ahead. Try again in a few \
                  minutes, or: {CONFIRM_ON_OWNER_PAGE}"
             ),
+            PinVerdict::NotRecordedUnconfirmed => format!(
+                "{} {}",
+                PinVerdict::NotRecorded.sentence(safe_name),
+                way_out("this wallet")
+            ),
             PinVerdict::Changed => format!(
                 "The approval keys that control {safe_name}, a Safe smart wallet that you control, are \
                  not the ones Orbit has on record, so it did not go ahead. If you \
@@ -383,7 +417,7 @@ impl PinVerdict {
     /// The stable code an agent or page can switch on.
     pub fn code(&self) -> &'static str {
         match self {
-            PinVerdict::NotRecorded => "owners_not_confirmed",
+            PinVerdict::NotRecorded | PinVerdict::NotRecordedUnconfirmed => "owners_not_confirmed",
             PinVerdict::Changed => "owners_changed_since_setup",
             PinVerdict::Unreadable(_) => "owners_record_unreadable",
         }

@@ -8,7 +8,7 @@ vi.mock('../api',()=>({consoleCall:vi.fn()}));
 let view:ReactTestRenderer;
 afterEach(()=>{act(()=>view?.unmount());vi.clearAllMocks();});
 const identity={safe:'base-safe',expected_safe:'0x'+'1'.repeat(40),expected_chain_id:8453};
-const plan=(revision:string,amount:string)=>({revision,available:true,route:'transfer',lastEnable:'none',expires_at:Math.floor(Date.now()/1000)+300,plain:{amount,estimatedFee:'0.00001 ETH'}});
+const plan=(revision:string,amount:string)=>({scope:{chain:'base',safe:identity.safe,chainId:identity.expected_chain_id,address:identity.expected_safe},revision,available:true,route:'transfer',lastEnable:'none',expires_at:Math.floor(Date.now()/1000)+300,plain:{amount,estimatedFee:'0.00001 ETH'}});
 const refused=(code:string,words:string)=>Object.assign(new Error('x'),{status:422,data:{code,owner_words:words}});
 const text=()=>JSON.stringify(view.toJSON());
 const approve=()=>view.root.findAllByType('button').find(b=>[b.props.children].flat().join('')==='Approve and turn on protection');

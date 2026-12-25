@@ -42,6 +42,10 @@ const NOW: i64 = 1_789_171_554 + 600; // receipt.blockTimestamp + 10 min
 const EXACT_FLOOR: &str = "999900";
 const EXACT_AMOUNT: &str = "1000000";
 
+/// One address as an ABI word, without the prefix.
+static NAMED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| alloy::hex::encode(Address::repeat_byte(9).into_word()));
+
 /// What the fixture RPC answers. Each case flips one knob.
 #[derive(Default)]
 struct Knobs {
@@ -59,9 +63,20 @@ struct Knobs {
     pending_count: AtomicU64,
     /// Any broadcast attempt is a defect; recovery never resends.
     send_calls: AtomicU64,
+    /// The networks those were sent on.
+    sent_on: Mutex<Vec<u64>>,
     /// The destination answers like real Circle contracts, so a ready
     /// claim can be verified and sent (recovery cases leave this off).
     claimable: AtomicBool,
+    /// The transfer goes the other way: HyperEVM is the destination.
+    to_hyperevm: AtomicBool,
+    /// The burn names one address as its only claimer.
+    named_claimer: AtomicBool,
+    /// The claim would revert: its attestation has expired.
+    expired: AtomicBool,
+    estimates: AtomicU64,
+    /// The server under HyperEVM's address says it is another network.
+    other_chain_id: AtomicBool,
     /// The receipt keeps only the first burn, so it is unambiguous.
     single_burn: AtomicBool,
     /// `usedNonces` on the destination says the message was received.
@@ -85,6 +100,16 @@ struct Knobs {
     logs_at_most: AtomicU64,
     /// The destination keeps no logs below this block and says so in words about age.
     arrival_logs_from: AtomicU64,
+    /// The destination answers every `eth_getLogs` with such an error: the search stands still.
+    claim_logs_fail: AtomicBool,
+    /// Blocks carry the time of a network with this many a second (0: all the same time).
+    blocks_per_second: AtomicU64,
+    /// The source keeps no logs below this block and says so in words about age.
+    logs_kept_from: AtomicU64,
+    /// The ranges it refused for that.
+    refused_scans: Mutex<Vec<(u64, u64)>>,
+    /// How often the source was asked for the receipt of the burn.
+    receipts_read: AtomicU64,
     /// Burn-discovery `eth_getLogs` calls the source received,
     /// with the window each asked for.
     burn_scans: Mutex<Vec<(u64, u64)>>,
@@ -111,20 +136,25 @@ fn word_of(v: impl Into<U256>) -> String {
     format!("0x{}", alloy::hex::encode(v.into().to_be_bytes::<32>()))
 }
 
-/// What the destination's Circle contracts answer for one `eth_call`.
-fn destination_call(data: &str, deployments: &Value, used: bool) -> Value {
+/// What the Circle contracts on `here`, the destination, answer for one `eth_call`.
+fn destination_call(data: &str, deployments: &Value, here: u64, used: bool) -> Value {
+    let (here, from) = if here == 1 {
+        ("1", "999")
+    } else {
+        ("999", "1")
+    };
     let addr = |k: &str| {
-        let a: Address = deployments["1"][k].as_str().unwrap().parse().unwrap();
+        let a: Address = deployments[here][k].as_str().unwrap().parse().unwrap();
         format!("0x{}", alloy::hex::encode(a.into_word()))
     };
-    let src_messenger: Address = deployments["999"]["token_messenger"]
+    let src_messenger: Address = deployments[from]["token_messenger"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
     let sel = &data[..10.min(data.len())];
     let answer = if sel == selector("localDomain()") {
-        word_of(U256::from(0u64))
+        word_of(U256::from(deployments[here]["domain"].as_u64().unwrap()))
     } else if sel == selector("version()") {
         word_of(U256::from(1u64))
     } else if sel == selector("localMessageTransmitter()") {
@@ -203,6 +233,33 @@ fn bundled_claim_receipt(source: &Value, deployments: &Value, knobs: &Knobs) -> 
         crate::onboard::rpc_stub_tests_support::push_log(&mut r, address, log);
     }
     r
+}
+
+/// The logs of a transfer this module sent from Ethereum to HyperEVM.
+fn burn_to_hyperevm(receipt: &Value, deployments: &Value) -> Value {
+    use alloy::sol_types::SolEvent as _;
+    let at = |c: &str, k: &str| -> Address { deployments[c][k].as_str().unwrap().parse().unwrap() };
+    let burn = super::cctp_discover::DepositForBurn {
+        burnToken: at("1", "usdc"),
+        amount: EXACT_AMOUNT.parse().unwrap(),
+        depositor: MODULE.parse().unwrap(),
+        mintRecipient: SAFE.parse::<Address>().unwrap().into_word(),
+        destinationDomain: 19,
+        destinationTokenMessenger: at("999", "token_messenger").into_word(),
+        destinationCaller: B256::ZERO,
+        maxFee: U256::from(100u64),
+        minFinalityThreshold: 2000,
+        hookData: Default::default(),
+    };
+    let mut r = receipt.clone();
+    r["transactionHash"] = json!(BURN_TX);
+    r["logs"] = json!([]);
+    crate::onboard::rpc_stub_tests_support::push_log(
+        &mut r,
+        at("1", "token_messenger"),
+        burn.encode_log_data(),
+    );
+    r["logs"].clone()
 }
 
 fn fixture() -> (Value, Value) {
@@ -309,7 +366,20 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                         .collect();
                     receipt["logs"] = json!(logs);
                 }
-                let claimable = knobs.claimable.load(Ordering::SeqCst) && chain_id == 1;
+                let to_hyperevm = knobs.to_hyperevm.load(Ordering::SeqCst);
+                if knobs.named_claimer.load(Ordering::SeqCst) {
+                    let topic = json!(<super::cctp_discover::DepositForBurn as alloy::sol_types::SolEvent>::SIGNATURE_HASH);
+                    for log in receipt["logs"].as_array_mut().unwrap() {
+                        if log["topics"][0] == topic {
+                            // The fifth word of its data: destinationCaller.
+                            let mut data = log["data"].as_str().unwrap().to_string();
+                            data.replace_range(2 + 4 * 64..2 + 5 * 64, &NAMED);
+                            log["data"] = json!(data);
+                        }
+                    }
+                }
+                let claimable = knobs.claimable.load(Ordering::SeqCst)
+                    && chain_id == if to_hyperevm { 999 } else { 1 };
                 let from = if knobs.wrong_from.load(Ordering::SeqCst) {
                     "0x000000000000000000000000000000000000beef"
                 } else {
@@ -322,15 +392,25 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                 };
                 let method = req["method"].as_str().unwrap_or("");
                 let result: Option<Value> = match method {
+                    "eth_chainId" if chain_id == 999 && knobs.other_chain_id.load(Ordering::SeqCst) => {
+                        Some(json!("0x2105"))
+                    }
                     "eth_chainId" => Some(json!(format!("{chain_id:#x}"))),
                     "eth_blockNumber" => Some(json!(format!("{:#x}", BURN_BLOCK + 20))),
                     "eth_getBlockByNumber" => {
-                        Some(block_json(hex_u64(&req["params"][0]).unwrap_or(BURN_BLOCK + 20)))
+                        let number = hex_u64(&req["params"][0]).unwrap_or(BURN_BLOCK + 20);
+                        let mut block = block_json(number);
+                        let speed = knobs.blocks_per_second.load(Ordering::SeqCst);
+                        if let Some(age) = (BURN_BLOCK + 20 - number).checked_div(speed) {
+                            block["timestamp"] = json!(format!("{:#x}", NOW as u64 - age));
+                        }
+                        Some(block)
                     }
                     "eth_getTransactionCount" => {
                         Some(json!(format!("{:#x}", knobs.pending_count.load(Ordering::SeqCst))))
                     }
                     "eth_getTransactionReceipt" if chain_id == 999 => {
+                        knobs.receipts_read.fetch_add(1, Ordering::SeqCst);
                         Some(if knobs.receipt_missing.load(Ordering::SeqCst) {
                             Value::Null
                         } else {
@@ -354,6 +434,12 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                             "v": "0x0", "yParity": "0x0", "r": "0x1", "s": "0x1"
                         }))
                     }
+                    "eth_getTransactionReceipt" if chain_id == 1 && to_hyperevm => {
+                        let mut r = receipt.clone();
+                        r["transactionHash"] = json!(BURN_TX);
+                        r["logs"] = burn_to_hyperevm(&receipt, &deployments);
+                        Some(r)
+                    }
                     "eth_getTransactionReceipt" if chain_id == 1 && knobs.claimed_nonce.lock().unwrap().is_some() => {
                         Some(bundled_claim_receipt(&receipt, &deployments, &knobs))
                     }
@@ -362,12 +448,26 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                             "error": {"code": -32603, "message": "403 Forbidden"}}));
                     }
                     "eth_getLogs"
+                        if chain_id == 999
+                            && hex_u64(&req["params"][0]["fromBlock"])
+                                .is_some_and(|b| b < knobs.logs_kept_from.load(Ordering::SeqCst)) =>
+                    {
+                        let at = |k: &str| hex_u64(&req["params"][0][k]).unwrap_or(0);
+                        knobs.refused_scans.lock().unwrap().push((at("fromBlock"), at("toBlock")));
+                        return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32602,
+                            "message": "Archive requests require a personal token"}}));
+                    }
+                    "eth_getLogs"
                         if chain_id == 1
                             && hex_u64(&req["params"][0]["fromBlock"])
                                 .is_some_and(|b| b < knobs.arrival_logs_from.load(Ordering::SeqCst)) =>
                     {
                         return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32602,
                             "message": "Archive requests require a personal token"}}));
+                    }
+                    "eth_getLogs" if chain_id == 1 && knobs.claim_logs_fail.load(Ordering::SeqCst) => {
+                        return Json(json!({"jsonrpc": "2.0", "id": req["id"],
+                            "error": {"code": -32603, "message": "internal error"}}));
                     }
                     "eth_getLogs"
                         if chain_id == 1
@@ -426,9 +526,15 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                             .or(req["params"][0]["input"].as_str())
                             .unwrap_or(""),
                         &deployments,
+                        chain_id,
                         knobs.nonce_used.load(Ordering::SeqCst),
                     )),
                     "eth_call" => Some(json!("0x")),
+                    "eth_estimateGas" if claimable && knobs.expired.load(Ordering::SeqCst) => {
+                        knobs.estimates.fetch_add(1, Ordering::SeqCst);
+                        return Json(json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": 3,
+                            "message": "execution reverted: Message expired and must be re-signed"}}));
+                    }
                     "eth_estimateGas" if claimable => Some(json!("0x30000")),
                     "eth_gasPrice" | "eth_maxPriorityFeePerGas" if claimable => Some(json!("0x1")),
                     "eth_feeHistory" if claimable => Some(json!({
@@ -437,6 +543,7 @@ async fn rpc(chain_id: u64, burns: Value, knobs: Arc<Knobs>) -> String {
                     })),
                     "eth_sendRawTransaction" | "eth_sendTransaction" => {
                         knobs.send_calls.fetch_add(1, Ordering::SeqCst);
+                        knobs.sent_on.lock().unwrap().push(chain_id);
                         // The node's acknowledgement is the raw bytes' hash.
                         let raw = req["params"][0].as_str().unwrap_or("0x");
                         Some(json!(alloy::primitives::keccak256(
@@ -982,14 +1089,20 @@ mod claims_159 {
 
     /// A local Iris that serves the fixture's one completed message.
     async fn iris() -> String {
+        iris_with(|_| {}).await
+    }
+
+    /// The same with each message changed by `edit`.
+    async fn iris_with(edit: impl Fn(&mut Value)) -> String {
         let (burns, _) = fixture();
-        let complete: Vec<Value> = burns["partial_iris"]["messages"]
+        let mut complete: Vec<Value> = burns["partial_iris"]["messages"]
             .as_array()
             .unwrap()
             .iter()
             .filter(|m| m["status"] == "complete")
             .cloned()
             .collect();
+        complete.iter_mut().for_each(edit);
         let body = json!({ "messages": complete });
         let app = Router::new().fallback(move || {
             let body = body.clone();
@@ -1110,6 +1223,23 @@ mod claims_159 {
         }
     }
 
+    /// Circle has seen the burn but not attested it: that alone is saved, once.
+    #[tokio::test]
+    async fn an_attestation_still_pending_is_saved_by_itself() {
+        let mut c = claims().await;
+        c.iris = iris_with(|m| {
+            m["status"] = json!("pending_confirmations");
+            m["attestation"] = json!("PENDING");
+        })
+        .await;
+        assert_eq!(c.one_shot(&c.h.store, NOW).await, PassOutcome::Ran);
+        assert_eq!(c.detail().attestation_status.as_deref(), Some("pending"));
+        let saved = c.h.row(OP);
+        assert_eq!(c.one_shot(&c.h.store, NOW + 60).await, PassOutcome::Ran);
+        assert_eq!(c.h.row(OP).updated_unix, saved.updated_unix, "nothing new");
+        assert_eq!(c.sends(), 0);
+    }
+
     /// A one-shot with a ready attestation claims it, once, and gives the
     /// role back; a second process after it sends nothing more.
     #[tokio::test]
@@ -1144,6 +1274,74 @@ mod claims_159 {
         assert_eq!(c.sends(), 1, "a received message is never claimed again");
     }
 
+    /// Circle's message with these bytes in place.
+    async fn iris_message(at: std::ops::Range<usize>, word: &str) -> String {
+        iris_with(|m| {
+            let mut message = m["message"].as_str().unwrap().to_string();
+            message.replace_range(2 + 2 * at.start..2 + 2 * at.end, word);
+            m["message"] = json!(message);
+        })
+        .await
+    }
+
+    /// An expired attestation is seen in the message: the claim isn't even tried, and Orbit looks
+    /// again only every five minutes. A claim that would revert for a reason not seen there costs
+    /// no fee either. With a new attestation from Circle the claim goes out.
+    #[tokio::test]
+    async fn an_expired_attestation_costs_nothing_and_a_new_one_is_claimed() {
+        let mut c = claims().await;
+        // The fixture's newest block is BURN_BLOCK + 20.
+        let last = |block: u64| word_of(U256::from(block))[2..].to_string();
+        c.iris = iris_message(344..376, &last(BURN_BLOCK + 20)).await;
+        c.h.knobs.expired.store(true, Ordering::SeqCst);
+        c.one_shot(&c.h.store, NOW).await;
+        let looked = c.h.knobs.receipts_read.load(Ordering::SeqCst);
+        assert!(looked > 0);
+        for after in [5, 60, 299] {
+            c.one_shot(&c.h.store, NOW + after).await;
+        }
+        let again = c.h.knobs.receipts_read.load(Ordering::SeqCst);
+        assert_eq!(again, looked, "nothing asked within five minutes");
+        let late = NOW + crate::bridges::cctp_claim::ESCALATE_AFTER_S + 60;
+        c.one_shot(&c.h.store, late).await;
+        assert!(c.h.knobs.receipts_read.load(Ordering::SeqCst) > looked);
+        assert_eq!(c.h.knobs.estimates.load(Ordering::SeqCst), 0, "not tried");
+        let row = c.h.row(OP);
+        assert_eq!(row.reason.as_deref(), Some(claim_pass::EXPIRED_ATTESTATION));
+        let alert =
+            c.h.store
+                .lock()
+                .unwrap()
+                .events_between("source", 0, u64::MAX, 1000)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.kind == "bridge_unclaimed")
+                .expect("said once");
+        assert!(
+            alert.payload_json.contains("has expired"),
+            "{}",
+            alert.payload_json
+        );
+        assert!(
+            !alert.payload_json.contains("remedy"),
+            "no claim that can't work"
+        );
+
+        // One block before the last: tried, refused by the estimate, nothing signed.
+        c.iris = iris_message(344..376, &last(BURN_BLOCK + 21)).await;
+        c.one_shot(&c.h.store, late + 400).await;
+        assert!(c.h.knobs.estimates.load(Ordering::SeqCst) > 0);
+        assert!(
+            !c.state_dir().join("cctp-claims").exists(),
+            "nothing signed"
+        );
+        assert_eq!(c.sends(), 0);
+
+        c.h.knobs.expired.store(false, Ordering::SeqCst);
+        c.one_shot(&c.h.store, late + 800).await;
+        assert_eq!(c.sends(), 1, "{:?}", c.h.row(OP));
+    }
+
     /// Our message claimed in one transaction with another one settles with its own mint and
     /// leaves the transfers in transit, whether the scan meets the claim for the first time
     /// or an earlier version already read past it (with or without noting that it arrived).
@@ -1170,7 +1368,9 @@ mod claims_159 {
                     .len()
             };
             assert_eq!(listed(), 1);
-            for pass in 0..2 {
+            // Read past without a note: one pass notes the arrival, one starts the search again,
+            // one finds the mint.
+            for pass in 0..3 {
                 c.one_shot(&c.h.store, NOW + 10 * pass).await;
             }
             let (row, p) = (c.h.row(OP), c.detail());
@@ -1350,12 +1550,13 @@ mod claims_159 {
     /// price. The rest of the total has to stay known.
     async fn counted(c: &Claims, store: &Arc<Mutex<IndexerStore>>) -> U256 {
         let provider = c.h.providers.get("hyperevm").unwrap();
-        let (credit, entries, _, readable) = crate::portfolio::in_flight_credit(
+        let (credit, entries, _, readable, _) = crate::portfolio::in_flight_credit(
             store,
             "source",
             provider,
             MODULE.parse().unwrap(),
             c.detail().input_token.parse().unwrap(),
+            BURN_BLOCK,
         )
         .await;
         assert!(readable, "the rest of the total stays known");
@@ -1467,6 +1668,132 @@ mod claims_159 {
         }
     }
 
+    /// Received by someone else, and the connection doesn't keep the logs: the owner page
+    /// names the transfer from the second refusal on, until a connection has them. It never counts as
+    /// in transit again in between.
+    #[tokio::test]
+    async fn an_arrival_the_connection_refuses_is_named_until_it_is_found() {
+        let c = claims().await;
+        c.h.knobs.bundled_claim.store(true, Ordering::SeqCst);
+        c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+        c.h.knobs
+            .arrival_logs_from
+            .store(BURN_BLOCK + 1_000, Ordering::SeqCst);
+        let mut p = c.detail();
+        p.dest_scan_from = Some(CLAIM_BLOCK - 5);
+        let mut row = c.h.row(OP);
+        row.detail_json = serde_json::to_string(&p).unwrap();
+        c.h.persist(row);
+        let named = || {
+            let ops = c.h.store.lock().unwrap().pending_operations().unwrap();
+            crate::owner::needs_sources::arrivals_refused(&ops)
+        };
+        for pass in 0..4 {
+            c.one_shot(&c.h.store, NOW + 60 * pass).await;
+            assert_eq!(named().len(), usize::from(pass >= 1), "pass {pass}");
+            assert!(crate::bridges::arrived_mint_unread(&c.detail()));
+        }
+        let item = named().remove(0);
+        assert_eq!(
+            item.title,
+            "Orbit can’t look up the arrival of 1 USDC on Ethereum"
+        );
+        assert_eq!(item.open, Some("connections"));
+        assert_eq!(item.open_safe.as_deref(), Some("source"));
+
+        c.h.knobs.arrival_logs_from.store(0, Ordering::SeqCst);
+        for pass in 4..6 {
+            c.one_shot(&c.h.store, NOW + 60 * pass).await;
+        }
+        assert_eq!(c.h.row(OP).status, status::EXECUTED);
+        assert!(named().is_empty());
+        assert_eq!(c.sends(), 0);
+    }
+
+    /// The last search of `machine` ended well at `at`.
+    fn searched_at(h: &Harness, machine: &str, at: i64) {
+        let schedule = super::super::cctp_discover::Schedule {
+            run: super::super::cctp_discover::run_id(),
+            next_due: at as u64,
+            failures: 0,
+        };
+        super::super::cctp_discover::save_schedule(&h.store.lock().unwrap(), machine, schedule);
+    }
+
+    /// Right after a claim the search for unrecorded burns waits: a minute at most when the claim
+    /// never shows up, not at all once the destination has the message, and not for ever when one
+    /// claim follows another. The clock may have been set back.
+    #[tokio::test]
+    async fn the_burn_search_waits_for_a_claim_just_sent() {
+        for (age, received, last_search, searches) in [
+            (0, false, 30, false),
+            (59, false, 30, false),
+            (60, false, 30, true),
+            (5, true, 30, true),
+            (0, false, 239, false),
+            (0, false, 240, true),
+            (-5, false, 30, true),
+        ] {
+            let c = claims().await;
+            facts_checked(&c.h);
+            searched_at(&c.h, "source", NOW - last_search);
+            let mut p = c.detail();
+            p.claim_submitted_unix = Some(NOW - age);
+            p.settled_by = received.then(|| crate::bridges::RECEIVED_MINT_SEARCHED_AGAIN.into());
+            let mut row = c.h.row(OP);
+            row.detail_json = serde_json::to_string(&p).unwrap();
+            c.h.persist(row);
+            c.h.knobs.burn_scans.lock().unwrap().clear();
+            reconcile_at(&c.h, NOW).await;
+            let searched = !c.h.knobs.burn_scans.lock().unwrap().is_empty();
+            assert_eq!(
+                searched, searches,
+                "claim {age} s ago, received: {received}, last search {last_search} s ago"
+            );
+        }
+    }
+
+    /// Two wallets: a claim of one puts off the searches of both, because they run one after the
+    /// other, but not the check of the known transfer. A minute later both are searched again,
+    /// although the claim never showed up.
+    #[tokio::test]
+    async fn a_claim_just_sent_puts_off_the_searches_of_all_wallets_only() {
+        let mut c = claims().await;
+        let registry = crate::packages::registry::PackageRegistry::new(c.h.settings.registry_dir());
+        for package in registry.list("source").unwrap() {
+            registry.install("second", package).unwrap();
+        }
+        let second = c.h.settings.machines["source"].clone();
+        c.h.settings.machines.insert("second".into(), second);
+        facts_checked(&c.h);
+        for machine in ["source", "second"] {
+            searched_at(&c.h, machine, NOW - 30);
+            let key = super::super::cctp_discover::cursor_key(machine);
+            let store = c.h.store.lock().unwrap();
+            store.set_checkpoint(&key, QUIET_CURSOR).unwrap();
+        }
+        let mut p = c.detail();
+        p.claim_submitted_unix = Some(NOW);
+        let mut row = c.h.row(OP);
+        row.detail_json = serde_json::to_string(&p).unwrap();
+        c.h.persist(row);
+        c.h.knobs.burn_scans.lock().unwrap().clear();
+        c.h.knobs.receipts_read.store(0, Ordering::SeqCst);
+        reconcile_at(&c.h, NOW).await;
+        assert!(c.h.knobs.burn_scans.lock().unwrap().is_empty());
+        assert!(
+            c.h.knobs.receipts_read.load(Ordering::SeqCst) > 0,
+            "the known transfer is checked all the same"
+        );
+
+        reconcile_at(&c.h, NOW + 60).await;
+        for machine in ["source", "second"] {
+            let key = super::super::cctp_discover::cursor_key(machine);
+            let cursor = c.h.store.lock().unwrap().checkpoint(&key).unwrap();
+            assert!(cursor > Some(QUIET_CURSOR), "{machine} was searched");
+        }
+    }
+
     /// The search for the arrival heals the same way and still finds it.
     #[tokio::test]
     async fn an_arrival_is_found_from_a_saved_step_of_one() {
@@ -1487,6 +1814,80 @@ mod claims_159 {
         assert_eq!(c.sends(), 0, "a received message is never claimed again");
     }
 
+    /// A search still on its way when the arrival is noticed carries on from where it is. Starting
+    /// again from the send would only make the wait longer.
+    #[tokio::test]
+    async fn an_arrival_noticed_during_the_search_does_not_start_it_again() {
+        let c = claims().await;
+        c.h.knobs.bundled_claim.store(true, Ordering::SeqCst);
+        c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+        c.h.knobs.claim_logs_fail.store(true, Ordering::SeqCst);
+        let mut p = c.detail();
+        p.dest_scan_from = Some(BURN_BLOCK + 5);
+        let mut row = c.h.row(OP);
+        row.detail_json = serde_json::to_string(&p).unwrap();
+        c.h.persist(row);
+        for pass in 0..3 {
+            c.one_shot(&c.h.store, NOW + 10 * pass).await;
+            assert_eq!(c.detail().dest_scan_from, Some(BURN_BLOCK + 5));
+            assert!(crate::bridges::arrived_mint_unread(&c.detail()));
+        }
+        c.h.knobs.claim_logs_fail.store(false, Ordering::SeqCst);
+        c.one_shot(&c.h.store, NOW + 40).await;
+        assert_eq!(c.h.row(OP).status, status::EXECUTED);
+        assert_eq!(c.detail().received_amount.as_deref(), Some(EXACT_AMOUNT));
+    }
+
+    /// A record without the block of its send gets it from the receipt the search reads anyway.
+    /// The next reading then values the transfer, although its mint is still not matched.
+    #[tokio::test]
+    async fn an_arrived_transfer_gets_the_block_it_was_sent_in() {
+        let c = claims().await;
+        c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+        let mut p = c.detail();
+        p.sent_block = None;
+        p.settled_by = Some(crate::bridges::RECEIVED_MINT_UNREAD.into());
+        let mut row = c.h.row(OP);
+        row.detail_json = serde_json::to_string(&p).unwrap();
+        c.h.persist(row);
+        c.one_shot(&c.h.store, NOW).await;
+        assert_eq!(c.h.row(OP).status, status::PENDING, "still not matched");
+        assert!(crate::bridges::arrived_mint_unread(&c.detail()));
+        assert_eq!(c.detail().sent_block, Some(BURN_BLOCK));
+    }
+
+    /// The first block that showed the arrival is noted and stays, also for a record an older
+    /// version marked without one. Once the mint is found, the search's end takes its place.
+    #[tokio::test]
+    async fn the_block_of_an_arrival_is_noted_once() {
+        use crate::bridges::arrived_by_block;
+        for (before, noted) in [
+            (None, BURN_BLOCK + 20),
+            (Some(crate::bridges::RECEIVED_MINT_UNREAD), BURN_BLOCK + 20),
+            (Some("received_mint_unread@7"), 7),
+        ] {
+            let c = claims().await;
+            c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
+            c.h.knobs.claim_logs_fail.store(true, Ordering::SeqCst);
+            let mut p = c.detail();
+            p.dest_scan_from = Some(BURN_BLOCK + 5);
+            p.settled_by = before.map(str::to_string);
+            assert_ne!(arrived_by_block(&p), Some(BURN_BLOCK + 20));
+            let mut row = c.h.row(OP);
+            row.detail_json = serde_json::to_string(&p).unwrap();
+            c.h.persist(row);
+            for pass in 0..2 {
+                c.one_shot(&c.h.store, NOW + 10 * pass).await;
+                assert_eq!(arrived_by_block(&c.detail()), Some(noted), "{before:?}");
+            }
+            c.h.knobs.claim_logs_fail.store(false, Ordering::SeqCst);
+            c.h.knobs.bundled_claim.store(true, Ordering::SeqCst);
+            c.one_shot(&c.h.store, NOW + 40).await;
+            assert_eq!(c.h.row(OP).status, status::EXECUTED);
+            assert!(arrived_by_block(&c.detail()) >= Some(CLAIM_BLOCK));
+        }
+    }
+
     /// A received message whose mint can't be found is searched from the send on once more,
     /// not on every pass; it stays pending.
     #[tokio::test]
@@ -1494,6 +1895,8 @@ mod claims_159 {
         let c = claims().await;
         c.h.knobs.nonce_used.store(true, Ordering::SeqCst);
         c.one_shot(&c.h.store, NOW).await;
+        assert!(c.detail().dest_scan_from > Some(BURN_BLOCK), "noted first");
+        c.one_shot(&c.h.store, NOW + 5).await;
         assert_eq!(
             c.detail().dest_scan_from,
             None,
@@ -1756,7 +2159,12 @@ async fn rpc_scans_a_failed_discovery_window_keeps_the_cursor_and_backs_off() {
     reconcile_at(&h, NOW + 300).await;
     assert_eq!(burn_scans(&h), 2);
     reconcile_at(&h, NOW + 360).await;
-    assert_eq!(burn_scans(&h), 3);
+    // The window is smaller by now and ends before the newest block, so the newest blocks are
+    // asked once as well: were they answered, the age would be the reason.
+    let asked = h.knobs.burn_scans.lock().unwrap().clone();
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert_eq!(asked[2].0, QUIET_CURSOR);
+    assert_eq!(asked[3].1, BURN_BLOCK + 20);
     assert_eq!(discovery_cursor(&h), Some(QUIET_CURSOR));
 
     // The endpoint answers again: the next due pass reads to the head, in small steps that grow
@@ -1764,13 +2172,13 @@ async fn rpc_scans_a_failed_discovery_window_keeps_the_cursor_and_backs_off() {
     h.knobs.burn_logs_fail.store(false, Ordering::SeqCst);
     reconcile_at(&h, NOW + 360 + 480).await;
     let healed = h.knobs.burn_scans.lock().unwrap().clone();
-    assert_eq!(healed[3].0, QUIET_CURSOR);
+    assert_eq!(healed[4].0, QUIET_CURSOR);
     assert!(
-        healed[3..].windows(2).all(|w| w[1].0 == w[0].1 + 1),
+        healed[4..].windows(2).all(|w| w[1].0 == w[0].1 + 1),
         "no block skipped or read twice: {healed:?}"
     );
     assert_eq!(healed.last().unwrap().1, BURN_BLOCK + 20);
-    assert!(healed.len() <= 3 + 5, "{healed:?}");
+    assert!(healed.len() <= 4 + 5, "{healed:?}");
     assert_eq!(discovery_cursor(&h), Some(BURN_BLOCK + 20));
     reconcile_at(&h, NOW + 360 + 510).await;
     assert_eq!(
@@ -1867,4 +2275,307 @@ async fn a_saved_size_of_one_millions_of_blocks_behind_catches_up() {
         !rows.unwrap().is_empty(),
         "found once the search gets there"
     );
+}
+
+/// A wallet without any records, on a network with this many blocks a second.
+async fn new_wallet(knobs: Arc<Knobs>, blocks_per_second: u64) -> Harness {
+    knobs.logs_by_topic.store(true, Ordering::SeqCst);
+    knobs
+        .blocks_per_second
+        .store(blocks_per_second, Ordering::SeqCst);
+    let mut h = harness(knobs).await;
+    h.settings.mcp.event_chunk_size = 10_000;
+    facts_checked(&h);
+    h
+}
+
+fn older_next(h: &Harness) -> Option<u64> {
+    let key = format!("{}:older_next", super::cctp_discover::cursor_key("source"));
+    h.store.lock().unwrap().checkpoint(&key).unwrap()
+}
+
+fn older_refused(h: &Harness) -> Option<i64> {
+    super::cctp_discover::older_refused_since(&h.store.lock().unwrap(), "source")
+}
+
+/// A wallet that is new on this computer, on a network with 5 blocks a second: new blocks are read
+/// first, then the last 7 days (3,024,000 blocks), newest first, without a gap, and no further.
+#[tokio::test]
+async fn a_new_wallet_is_searched_seven_days_back_beside_the_new_blocks() {
+    let h = new_wallet(Arc::new(Knobs::default()), 5).await;
+    let head = BURN_BLOCK + 20;
+    reconcile_at(&h, NOW).await;
+    let scans = h.knobs.burn_scans.lock().unwrap().clone();
+    assert_eq!(scans[0], (head, head), "the newest block first");
+    assert_eq!(discovery_cursor(&h), Some(head));
+    assert_eq!(scans[1].1, head - 1, "then the block below it");
+    let rows = h.store.lock().unwrap().operations_by_tx_hash(BURN_TX);
+    assert!(!rows.unwrap().is_empty(), "a recent transfer at once");
+    let mut passes = 1;
+    while older_next(&h) != Some(0) {
+        reconcile_at(&h, NOW + 60 * passes).await;
+        passes += 1;
+        assert!(passes <= 6, "7 days in 5 passes of 64 requests");
+    }
+    let older: Vec<(u64, u64)> = h
+        .knobs
+        .burn_scans
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|s| s.1 < head)
+        .collect();
+    assert!(
+        older.windows(2).all(|w| w[1].1 + 1 == w[0].0),
+        "downwards without a gap or an overlap: {older:?}"
+    );
+    let lowest = older.last().unwrap().0;
+    assert!(lowest <= head - 3_024_000, "all of the 7 days: {lowest}");
+    assert!(lowest > head - 3_024_000 - 64 * 10_000, "and not much more");
+    let before = burn_scans(&h);
+    reconcile_at(&h, NOW + 3_600).await;
+    assert_eq!(
+        burn_scans(&h),
+        before + 1,
+        "only the new blocks from now on"
+    );
+}
+
+/// A free connection that keeps no old logs: the older search waits longer from time to time, and
+/// the search for new burns goes on at every pass with its full size.
+#[tokio::test]
+async fn a_connection_without_old_logs_never_holds_back_new_burns() {
+    let knobs = Arc::new(Knobs::default());
+    knobs
+        .logs_kept_from
+        .store(BURN_BLOCK + 20, Ordering::SeqCst);
+    let h = new_wallet(knobs, 5).await;
+    let head = BURN_BLOCK + 20;
+    for pass in 0..30 {
+        let before = burn_scans(&h);
+        reconcile_at(&h, NOW + 60 * pass).await;
+        assert!(
+            burn_scans(&h) > before,
+            "pass {pass}: the new blocks are read"
+        );
+        assert_eq!(discovery_cursor(&h), Some(head));
+        // Refused at passes 0, 2 and 6: said from the third on.
+        assert_eq!(older_refused(&h).is_some(), pass >= 6, "pass {pass}");
+    }
+    assert_eq!(older_next(&h), Some(head - 1), "nothing is taken as read");
+    assert_eq!(older_refused(&h), Some(NOW), "since the first refusal");
+    let key = |name: &str| format!("{}:{name}", super::cctp_discover::cursor_key("source"));
+    let get = |name: &str| h.store.lock().unwrap().checkpoint(&key(name)).unwrap();
+    assert!(
+        get("older_failures") <= Some(6),
+        "waits grow: {:?}",
+        get("older_failures")
+    );
+    assert_ne!(get("window"), Some(1), "the other search keeps its size");
+
+    // A connection that keeps them: the older search goes on where it was.
+    h.knobs.logs_kept_from.store(0, Ordering::SeqCst);
+    reconcile_at(&h, NOW + 60 * 60).await;
+    assert!(older_next(&h) < Some(head - 1));
+    assert_eq!(older_refused(&h), None, "gone as soon as it works");
+    let rows = h.store.lock().unwrap().operations_by_tx_hash(BURN_TX);
+    assert!(!rows.unwrap().is_empty());
+}
+
+/// An install that already has a position keeps it; nothing older is searched.
+#[tokio::test]
+async fn an_install_with_a_position_starts_no_older_search() {
+    let h = new_wallet(Arc::new(Knobs::default()), 5).await;
+    h.store
+        .lock()
+        .unwrap()
+        .set_checkpoint(&super::cctp_discover::cursor_key("source"), QUIET_CURSOR)
+        .unwrap();
+    reconcile_at(&h, NOW).await;
+    assert_eq!(burn_scans(&h), 1);
+    assert_eq!(older_next(&h), None);
+}
+
+/// The saved position is older than what the connection keeps: an install whose first search was
+/// refused about 42 days back on Ethereum, and one that was off for four days. New burns are found at
+/// once, and the blocks in between are read as far as the connection has them, later down to the
+/// saved position without a gap.
+#[tokio::test]
+async fn a_position_the_connection_no_longer_has_never_blocks_the_new_burns() {
+    let head = BURN_BLOCK + 20;
+    for behind in [302_400u64, 4 * 7_200] {
+        let knobs = Arc::new(Knobs::default());
+        knobs.logs_kept_from.store(head - 11_000, Ordering::SeqCst);
+        let h = new_wallet(knobs, 1).await;
+        let position = head - behind;
+        let key = super::cctp_discover::cursor_key("source");
+        h.store
+            .lock()
+            .unwrap()
+            .set_checkpoint(&key, position)
+            .unwrap();
+        reconcile_at(&h, NOW).await;
+        assert_eq!(discovery_cursor(&h), Some(head), "{behind}");
+        let rows = h.store.lock().unwrap().operations_by_tx_hash(BURN_TX);
+        assert!(
+            !rows.unwrap().is_empty(),
+            "{behind}: a recent transfer at once"
+        );
+        let next = older_next(&h).unwrap();
+        assert!(next > position && next < head, "{behind}: {next}");
+
+        // Another connection, which has them all.
+        h.knobs.logs_kept_from.store(0, Ordering::SeqCst);
+        h.knobs.burn_scans.lock().unwrap().clear();
+        let mut passes = 0;
+        while older_next(&h) != Some(0) {
+            passes += 1;
+            assert!(passes < 10, "{behind}: {:?}", older_next(&h));
+            reconcile_at(&h, NOW + 3_600 * passes).await;
+        }
+        let older: Vec<(u64, u64)> = h
+            .knobs
+            .burn_scans
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|s| s.1 < head)
+            .collect();
+        assert_eq!(older[0].1, next, "{behind}: on from the last block read");
+        assert!(older.windows(2).all(|w| w[1].1 + 1 == w[0].0), "{older:?}");
+        assert_eq!(
+            older.last().unwrap().0,
+            position,
+            "{behind}: and no further"
+        );
+    }
+}
+
+/// A connection that refuses everything, or only the size: the position stays where it is.
+#[tokio::test]
+async fn a_refusal_that_is_not_about_age_leaves_the_position() {
+    let knobs = Arc::new(Knobs::default());
+    knobs
+        .logs_kept_from
+        .store(BURN_BLOCK + 1_000, Ordering::SeqCst);
+    let h = new_wallet(knobs, 1).await;
+    let position = BURN_BLOCK - 50_000;
+    h.store
+        .lock()
+        .unwrap()
+        .set_checkpoint(&super::cctp_discover::cursor_key("source"), position)
+        .unwrap();
+    reconcile_at(&h, NOW).await;
+    assert_eq!(discovery_cursor(&h), Some(position));
+    assert_eq!(older_next(&h), None);
+}
+
+/// An install from before the 7 days, set up three days ago, at one block a second.
+async fn earlier_install(knobs: Arc<Knobs>) -> Harness {
+    let h = new_wallet(knobs, 1).await;
+    let s = h.store.lock().unwrap();
+    s.set_checkpoint(&super::cctp_discover::cursor_key("source"), QUIET_CURSOR)
+        .unwrap();
+    s.insert_snapshot(&crate::indexer::SnapshotRow {
+        machine: "source".into(),
+        block: 1,
+        ts_unix: NOW - 3 * 86_400,
+        nav: "0".into(),
+        nav_currency: "USD".into(),
+        positions_json: "[]".into(),
+        balances_json: "[]".into(),
+        guardrails_json: "{}".into(),
+        warnings_json: "[]".into(),
+        nav_decimals: None,
+    })
+    .unwrap();
+    drop(s);
+    h
+}
+
+/// The ranges read below the saved position.
+fn looked_back(h: &Harness) -> Vec<(u64, u64)> {
+    let scans = h.knobs.burn_scans.lock().unwrap();
+    scans
+        .iter()
+        .copied()
+        .filter(|s| s.1 < QUIET_CURSOR)
+        .collect()
+}
+
+/// The days before the setup are read once, a pass every five minutes at most, without a gap, and
+/// never again.
+#[tokio::test]
+async fn an_earlier_install_looks_back_once_and_slowly() {
+    let h = earlier_install(Arc::new(Knobs::default())).await;
+    let mut passes_with_reads = Vec::new();
+    for minute in 0..60 {
+        let before = looked_back(&h).len();
+        reconcile_at(&h, NOW + 60 * minute).await;
+        if looked_back(&h).len() > before {
+            passes_with_reads.push(minute);
+        }
+    }
+    assert!(passes_with_reads.len() >= 2, "{passes_with_reads:?}");
+    assert!(passes_with_reads.windows(2).all(|w| w[1] - w[0] >= 5));
+    let read = looked_back(&h);
+    assert!(read.windows(2).all(|w| w[1].1 + 1 == w[0].0), "{read:?}");
+    let setup = BURN_BLOCK + 20 - 3 * 86_400;
+    assert!(read[0].1.abs_diff(setup) <= 1, "{:?}", read[0]);
+    assert!(read.last().unwrap().0 <= setup - 7 * 86_400, "all 7 days");
+    assert_eq!(older_next(&h), Some(0));
+    reconcile_at(&h, NOW + 86_400).await;
+    assert_eq!(looked_back(&h).len(), read.len(), "once");
+}
+
+/// A connection without logs that old: three refusals and it stops, without a word. The same
+/// connection is never asked again; another one goes on where it stopped, to the end, once.
+#[tokio::test]
+async fn a_refused_look_back_goes_on_with_another_connection() {
+    let knobs = Arc::new(Knobs::default());
+    knobs
+        .logs_kept_from
+        .store(QUIET_CURSOR - 1_000, Ordering::SeqCst);
+    let mut h = earlier_install(knobs).await;
+    for minute in 0..40 {
+        reconcile_at(&h, NOW + 60 * minute).await;
+        assert_eq!(older_refused(&h), None);
+        assert_eq!(discovery_cursor(&h), Some(BURN_BLOCK + 20));
+    }
+    let refused = || h.knobs.refused_scans.lock().unwrap().len();
+    assert_eq!(refused(), 3);
+    assert_eq!(looked_back(&h), []);
+    let stopped_at = older_next(&h).unwrap();
+    assert!(stopped_at > 0);
+    h.knobs.logs_kept_from.store(0, Ordering::SeqCst);
+    reconcile_at(&h, NOW + 86_400).await;
+    assert_eq!(looked_back(&h), [], "the same connection");
+
+    // The same server under another address.
+    let other = format!("{}/?other", h.providers.endpoints("hyperevm").unwrap()[0]);
+    h.settings.rpc_urls.insert(
+        "hyperevm".into(),
+        serde_json::from_value(json!(other)).unwrap(),
+    );
+    h.providers = Providers::from_settings(&h.settings).await.unwrap();
+    facts_checked(&h);
+    for minute in 0..60 {
+        reconcile_at(&h, NOW + 90_000 + 60 * minute).await;
+    }
+    let read = looked_back(&h);
+    assert_eq!(read[0].1, stopped_at);
+    assert!(read.windows(2).all(|w| w[1].1 + 1 == w[0].0), "{read:?}");
+    assert_eq!(older_next(&h), Some(0), "done");
+
+    // Done is done, also with yet another connection.
+    h.settings.rpc_urls.insert(
+        "hyperevm".into(),
+        serde_json::from_value(json!(format!("{other}2"))).unwrap(),
+    );
+    h.providers = Providers::from_settings(&h.settings).await.unwrap();
+    facts_checked(&h);
+    reconcile_at(&h, NOW + 2 * 86_400).await;
+    assert_eq!(looked_back(&h).len(), read.len());
 }

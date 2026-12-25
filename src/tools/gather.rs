@@ -572,13 +572,12 @@ impl Service {
             .indexer
             .lock()
             .ok()
-            .and_then(|g| g.latest_snapshot(machine).ok().flatten())
-            .map(|row| row.ts_unix);
-        let landed = saved.is_some_and(|ts| {
-            crate::portfolio::transfer_landed_since(&self.inner.indexer, machine, &cfg.chain, ts)
+            .and_then(|g| g.latest_snapshot(machine).ok().flatten());
+        let landed = saved.as_ref().is_some_and(|row| {
+            crate::portfolio::reading_misses_a_transfer(&self.inner.indexer, row, &cfg.chain)
         });
         if !crate::portfolio::needs_reread(
-            saved,
+            saved.map(|row| row.ts_unix),
             chrono::Utc::now().timestamp(),
             interval,
             crate::portfolio::Freshness::ReReadIfStale,

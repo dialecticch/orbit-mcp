@@ -210,3 +210,119 @@ async fn the_pages_sample_has_the_field_names_of_a_real_answer() {
         assert_eq!(names(&shown[since]), names(&real[since]), "{kind} {since}");
     }
 }
+
+/// Event number `i` of a Safe, `i` seconds after `start`.
+fn store_event(service: &crate::tools::Service, safe: &str, i: u64, start: i64) {
+    let event = crate::indexer::store::EventRow {
+        machine: safe.into(),
+        block: 1_000 + i,
+        tx_hash: format!("0x{i:064x}"),
+        log_index: 0,
+        kind: "PositionManaged".into(),
+        initiator: "agent".into(),
+        payload_json: serde_json::json!({"note": "x".repeat(700)}).to_string(),
+        ts_unix: Some(start + i64::try_from(i).unwrap()),
+    };
+    let store = service.inner.indexer.lock().unwrap();
+    assert!(store.insert_event(&event).unwrap());
+}
+
+/// One Safe has more events than a page reads: the list ends there for both Safes, so the other's
+/// older events can't hide the gap, and the answer says how to go on.
+#[tokio::test]
+async fn a_safe_with_more_events_than_are_read_ends_the_list_for_every_safe() {
+    use rmcp::handler::server::wrapper::Parameters;
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::tools::tests::offline_service_with(dir.path(), |s| {
+        let mut other = s.machines["demo"].clone();
+        other.default_context = false;
+        other.safe = alloy::primitives::Address::with_last_byte(11);
+        other.module = alloy::primitives::Address::with_last_byte(12);
+        s.machines.insert("other".into(), other);
+    })
+    .await;
+    let start = chrono::Utc::now().timestamp() - 10_000;
+    for i in 0..750 {
+        store_event(&service, "demo", i, start + 5_000);
+    }
+    for i in 0..5 {
+        store_event(&service, "other", i, start);
+    }
+    let mut args = serde_json::json!({"safe": "*", "view": "events"});
+    let (mut seen, mut last) = (Vec::new(), serde_json::Value::Null);
+    for _ in 0..750 {
+        let typed = serde_json::from_value(args.clone()).unwrap();
+        let answer = service.get_history(Parameters(typed)).await;
+        let page = crate::tools::compact_result::on_wire("get_history", args.as_object(), answer);
+        let text = page.unwrap().content[0].as_text().unwrap().text.clone();
+        last = serde_json::from_str(&text).unwrap();
+        for e in last["events"].as_array().unwrap() {
+            seen.push((
+                e["safe"].as_str().unwrap().to_owned(),
+                e["block"].as_u64().unwrap(),
+            ));
+        }
+        let Some(next) = last["next_cursor"].as_str() else {
+            break;
+        };
+        args["cursor"] = next.into();
+    }
+    let expected: Vec<_> = (1_050..1_750)
+        .rev()
+        .map(|b| ("demo".to_owned(), b))
+        .collect();
+    assert_eq!(seen, expected);
+    assert_eq!(last["truncated"], true);
+    assert!(last["more"].as_str().unwrap().contains("earlier `to`"));
+}
+
+/// A long list of events, as long as agents have received, comes in readable pages on the wire:
+/// page after page gives each event once, also past the tool's own limit of 500. The owner page's
+/// call keeps getting them in one piece.
+#[tokio::test]
+async fn a_long_list_of_events_comes_in_pages_that_together_are_all_of_them() {
+    use rmcp::handler::server::wrapper::Parameters;
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::tools::tests::offline_service(dir.path()).await;
+    let now = chrono::Utc::now().timestamp();
+    for i in 0..620u64 {
+        store_event(&service, "demo", i, now - 1_000);
+    }
+    let ask = |args: serde_json::Value| {
+        let service = &service;
+        async move {
+            let typed = serde_json::from_value(args).unwrap();
+            service.get_history(Parameters(typed)).await
+        }
+    };
+    let first = serde_json::json!({"safe": "demo", "view": "events"});
+    let whole = ask(first.clone()).await.unwrap();
+    let whole = &whole.content[0].as_text().unwrap().text;
+    assert!(whole.len() > 400_000, "{}", whole.len());
+    let whole: serde_json::Value = serde_json::from_str(whole).unwrap();
+    assert_eq!(
+        (&whole["count"], &whole["next_cursor"]),
+        (&500.into(), &serde_json::Value::Null)
+    );
+
+    let (mut args, mut seen) = (first, Vec::new());
+    for _ in 0..620 {
+        let answer = ask(args.clone()).await;
+        let page = crate::tools::compact_result::on_wire("get_history", args.as_object(), answer);
+        let text = page.unwrap().content[0].as_text().unwrap().text.clone();
+        assert!(text.len() < 35_000, "{}", text.len());
+        let page: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for e in page["events"].as_array().unwrap() {
+            seen.push(e["block"].as_u64().unwrap());
+        }
+        let Some(next) = page["next_cursor"].as_str() else {
+            assert_eq!(page["truncated"], false);
+            break;
+        };
+        args["cursor"] = next.into();
+    }
+    assert_eq!(seen, (1_000..1_620).rev().collect::<Vec<u64>>());
+    // A cursor from somewhere else is refused, and says how to go on.
+    let e = ask(serde_json::json!({"safe": "demo", "view": "events", "cursor": "00"})).await;
+    assert!(e.unwrap_err().message.contains("without `cursor`"));
+}

@@ -27,6 +27,7 @@ impl IndexerStore {
     /// Records one Core reading. A second reading at the same second
     /// replaces the first.
     pub fn insert_core_point(&self, machine: &str, point: &CorePoint) -> Result<()> {
+        self.own_history(machine)?;
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO core_points (machine, ts_unix, usd, partial, spot_is_all) \
@@ -50,6 +51,7 @@ impl IndexerStore {
         from_unix: i64,
         to_unix: i64,
     ) -> Result<Vec<CorePoint>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -74,6 +76,7 @@ impl IndexerStore {
 
     /// Whether spot was the whole account in the first reading that recorded it; `None` before one.
     pub fn first_recorded_spot_is_all(&self, machine: &str) -> Result<Option<bool>> {
+        self.own_history(machine)?;
         self.conn
             .query_row(
                 "SELECT spot_is_all FROM core_points \
@@ -87,6 +90,7 @@ impl IndexerStore {
 
     /// When the newest Core reading for `machine` was taken, if any.
     pub fn latest_core_point_unix(&self, machine: &str) -> Result<Option<i64>> {
+        self.own_history(machine)?;
         self.conn
             .query_row(
                 "SELECT MAX(ts_unix) FROM core_points WHERE machine = ?1",

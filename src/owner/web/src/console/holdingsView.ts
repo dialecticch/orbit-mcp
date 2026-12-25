@@ -70,9 +70,13 @@ export function holdingsView(summary:PortfolioSummary,doc?:GlobalPortfolioSnapsh
  }
  // Money on its way between networks is counted in the total; it joins its token's line when Orbit names the token.
  if(doc)for(const r of globalPortfolioModel(doc).rows.filter(x=>x.category==='transit')){
+  // Its money is already counted elsewhere (it arrived, or hasn't left yet): that line shows it, never a second one with 0.
+  if(r.value===0n&&r.transit?.valued)continue;
   const to=/^Bridge to (.+)$/.exec(r.name)?.[1]??'',sym=r.transit?.token&&/^[A-Za-z][A-Za-z0-9.]{0,11}$/.test(r.transit.token)?r.transit.token:null;
   const place:PlaceLine={key:r.id,kind:'way',network:'',position:to?`On its way to ${to}`:PLACE_KINDS[3].label,value:r.value===null?0:dollars(r.value)};
   const o=(sym&&by.get(sym))||{symbol:sym??PLACE_KINDS[3].label,places:[],extra:[],approx:false,own:!sym,last:false,unpriced:false};
+  // No price for it (Orbit then answers nothing, or a 0 it doesn't vouch for): said as such on its own line.
+  if(!r.value&&!o.places.length)o.unpriced=true;
   o.places.push(place);by.set(sym??r.id,o);
  }
  const lines:AssetLine[]=[...by].map(([id,o])=>{

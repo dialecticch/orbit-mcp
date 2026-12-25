@@ -100,7 +100,7 @@ broadcast and the ledger write is decidable — see `never_broadcast`). It does
 So if a transaction at nonce N is underpriced and sits in the mempool, every
 later action from that operator queues behind it and there is no in-Orbit remedy.
 Symptoms: sends succeed but nothing mines; `list_incomplete_operations` shows
-rows pending with "nonce N WAS consumed … never learned its hash", or growing
+rows saying "nonce N WAS consumed … can't show that it was this one", or growing
 `pending` counts.
 
 Until replacement ships, clear it externally — resend at nonce N from the same
@@ -260,7 +260,9 @@ stdout are both a terminal, and so do `orbit-mcp quick-setup`, which does
 what `run_quick_setup` does, and `orbit-mcp keystore-create`, which does what
 `create_operator_keystore` does. It does nothing, exits 2, and tells the caller to
 use the MCP tool or to ask the owner to run the command in their own terminal.
-Read and local tools still run from the shell, and so does
+Since 0.1.20 `orbit-mcp portal_link` also refuses, at a terminal too: only the
+Orbit process that made a link can answer it, and this command ends right away.
+Read and other local tools still run from the shell, and so does
 `orbit-mcp hyperliquid-stop`: a brake only lowers risk. A program can fake a terminal,
 so this is friction, not isolation; the boundaries are the on-chain limits and
 the owner's signatures. Running Orbit as its own OS user is tracked in

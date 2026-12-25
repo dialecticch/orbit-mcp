@@ -119,6 +119,11 @@
 .v15 .v-pf-fees th:first-child, .v15 .v-pf-fees td:first-child { padding-left: 24px; }
 .v15 .v-pf-fees th:last-child, .v15 .v-pf-fees td:last-child { padding-right: 24px; }
 .v15 .v-pf-fees .r { text-align: right; white-space: nowrap; color: var(--v-text-2); }
+.v15 .v-pf-fees-exact { padding: 12px 24px 16px; border-top: 1px solid var(--v-line); font-size: 13px; color: var(--v-text-2); }
+.v15 .v-pf-fees-exact summary { cursor: pointer; }
+.v15 .v-pf-fees-exact dl { margin: 8px 0 0; }
+.v15 .v-pf-fees-exact div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding: 4px 0; }
+.v15 .v-pf-fees-exact dd { margin: 0; overflow-wrap: anywhere; }
 .v15 .v-pf-onnet { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .v15 .v-pf-onnet .b-tok.sm { width: 18px; height: 18px; }
 .v15 .v-pf-empty { padding: 22px 24px; }
@@ -164,6 +169,7 @@
   .v15 .v-pf-hold .b-holdings th:first-child, .v15 .v-pf-hold .b-holdings td:first-child { padding-left: 16px; }
   .v15 .v-pf-hold .b-holdings th:last-child, .v15 .v-pf-hold .b-holdings td:last-child { padding-right: 16px; }
   .v15 .v-pf-fees .v-pf-fees-head { padding: 16px 16px 4px; }
+  .v15 .v-pf-fees-exact { padding: 12px 16px 14px; }
   .v15 .v-pf-fees th:first-child, .v15 .v-pf-fees td:first-child { padding-left: 16px; }
   .v15 .v-pf-fees th:last-child, .v15 .v-pf-fees td:last-child { padding-right: 16px; }
   .v15 .v-pf-empty, .v15 .v-pf-notyet { padding: 18px 16px; }
@@ -203,3 +209,7 @@
 .v15 .v-pf .b-holdings td.r { white-space: nowrap; }
 @media (max-width: 760px) { .v15 .v-pf .b-holdings th:first-child { width: 100%; } }
 .v15 .v-pf .b-holdings td.b-wide.dim { white-space: nowrap; }
+@media (max-width: 430px) {
+  .v15 .v-pf-fees td.r .v-pf-onnet { white-space: normal; overflow-wrap: normal; word-break: normal; }
+  .v15 .v-pf-fees td.r .b-tok { display: none; }
+}

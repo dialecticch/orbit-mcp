@@ -5,7 +5,10 @@ use crate::{
     gas_route::Role,
     pipeline::PipelineCtx,
     watchdog_settings::Identity,
-    writes::operator_native::{self as native, Attempt, NativeTx},
+    writes::{
+        operator_native::{self as native, Attempt, NativeTx},
+        replace_send::{self, Replaces},
+    },
 };
 use alloy::{
     network::{EthereumWallet, TransactionBuilder},
@@ -24,11 +27,12 @@ pub const PROTECTION_STOPS: &str = "Protection is on for this Safe. Emptying the
 /// A guardian return while protection is on reached the send without the owner's signature.
 pub const OWNER_SIGNATURE_NEEDED: &str = "Protection is on, so emptying the guardian's gas needs the owner's signature from their own wallet, not only a reply in chat. Nothing was sent.";
 /// What the user is told while a sent return has no confirmed outcome.
-pub const UNCONFIRMED: &str =
-    "We can't confirm yet whether this transfer went through. Check again shortly.";
+pub const UNCONFIRMED: &str = "We can't confirm yet whether this transfer went through.";
 /// Said instead of "nothing was sent" once an earlier broadcast of the plan
 /// exists.
 const RETRY_HELD: &str = "the earlier transfer isn't sent again and is still being confirmed (check get_gas_send_status)";
+/// A return whose number another transaction used for good.
+const NOT_ON_CHAIN: &str = "This transfer never went through; nothing was moved. Prepare a new plan if gas is still to be returned.";
 const NO_GUARDIAN_WALLET: &str =
     "Orbit can't open the guardian wallet here: protection isn't set up on this machine.";
 
@@ -63,6 +67,10 @@ pub struct Plan {
     /// guardian (named in the sentence). One guardian serves them all.
     #[serde(default)]
     pub protected_safes: Vec<String>,
+    /// The earlier gas transfers from this wallet that never went through and whose number this
+    /// one takes, so only one of them can go through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<Replaces>,
     pub issued_at: i64,
     pub expires_at: i64,
 }
@@ -154,7 +162,8 @@ pub fn protection_stop(ctx: &PipelineCtx, id: B256) -> Result<Option<ProtectionS
         sentence: format!(
             "Orbit will send the gas left in the guardian on {} to {to}.{} Signing this lets it go ahead.",
             crate::kit_chain::display_name(&p.chain),
-            protection_words(&p.protected_safes),
+            protection_words(&p.protected_safes)
+                + p.replaces.as_ref().map_or("", |_| replace_send::SENTENCE),
         ),
     }))
 }
@@ -192,6 +201,9 @@ fn sentence(p: &Plan) -> String {
     if p.role == Role::Guardian && p.protection_active {
         text.push_str(&protection_words(&p.protected_safes));
     }
+    if p.replaces.is_some() {
+        text.push_str(replace_send::SENTENCE);
+    }
     text
 }
 
@@ -228,6 +240,18 @@ fn protection_words(names: &[String]) -> String {
 
 fn dir(ctx: &PipelineCtx) -> std::path::PathBuf {
     ctx.settings.state_dir().join(DIR)
+}
+
+/// The transfer signed for this plan, as saved.
+pub(crate) fn saved_send(state: &std::path::Path, id: B256) -> Option<(NativeTx, Attempt)> {
+    let sent = native::load::<Plan, Sent>(&state.join(DIR), id)
+        .ok()?
+        .sent?;
+    Some((sent.tx, sent.attempt))
+}
+
+fn return_op(id: B256) -> String {
+    format!("gas_return:{id}")
 }
 
 pub fn is_return(ctx: &PipelineCtx, id: B256) -> bool {
@@ -447,6 +471,13 @@ pub async fn prepare(
         .await
         .map_err(|_| "Gas price unavailable")?;
     let ceiling = ceiling_for(price)?;
+    // One that may still go through is refused at the send.
+    let replaces = replace_send::replaceable(ctx, &cfg.chain, identity.expected_chain_id, from)
+        .await
+        .unwrap_or_default();
+    if replaces.as_ref().is_some_and(|r| r.least_price() > ceiling) {
+        return Err(replace_send::FEE_TOO_LOW.into());
+    }
     // A 1-wei probe to the recipient: a Safe's receive costs more than a
     // plain transfer.
     let gas_limit = provider
@@ -499,6 +530,7 @@ pub async fn prepare(
         gas_bid: price,
         protection_active,
         protected_safes,
+        replaces,
         issued_at,
         expires_at: issued_at + QUOTE_SECONDS,
     };
@@ -589,6 +621,9 @@ fn sent_within_plan(p: &Plan, sent: &Sent) -> Result<()> {
         || !tx.data.is_empty()
         || tx.gas_limit != p.gas_limit
         || tx.gas_price > p.gas_price
+        || p.replaces
+            .as_ref()
+            .is_some_and(|r| sent.attempt.nonce != r.nonce || tx.gas_price < r.least_price())
     {
         return Err("The saved transfer differs from the reviewed plan".into());
     }
@@ -677,6 +712,14 @@ pub async fn send(
         // Today's price with headroom, so a small rise right after the send does not leave
         // it stuck; never above the reviewed ceiling the approval covers.
         let price = native::with_headroom(price, p.gas_price);
+        // Above the transfer it replaces, or a node that still has that one refuses this one.
+        let price = p
+            .replaces
+            .as_ref()
+            .map_or(price, |r| price.max(r.least_price()));
+        if price > p.gas_price {
+            return Err(replace_send::FEE_TOO_LOW.into());
+        }
         // No overdraw at the price the transfer is signed at (Base's data and
         // operator fees included): the reviewed amount plus the worst-case
         // fee must fit the live balance. A small fee rise since the review
@@ -713,24 +756,15 @@ pub async fn send(
             .get(&p.chain)
             .and_then(|e| e.primary())
             .ok_or("RPC unavailable")?;
-        let nonce = provider
-            .get_transaction_count(p.from)
-            .pending()
-            .await
-            .map_err(|_| "Nonce unavailable")?;
-        // Never at a nonce another unresolved Orbit send still holds.
-        if let Some(holder) = crate::writes::nonce_slot::held_by_another(
-            &*ctx
-                .indexer
-                .lock()
-                .map_err(|_| "Activity store unavailable")?,
-            p.from,
+        let nonce = replace_send::number_for(
+            &ctx,
             &p.chain,
-            nonce,
-            &format!("gas_return:{id}"),
-        )? {
-            return Err(holder.refusal());
-        }
+            p.identity.expected_chain_id,
+            p.from,
+            p.replaces.as_ref(),
+            &return_op(id),
+        )
+        .await?;
         let tx = NativeTx {
             chain: p.chain.clone(),
             chain_id: p.identity.expected_chain_id,
@@ -807,6 +841,59 @@ pub async fn send(
         .map_err(|_| "The send's outcome is unverified; check get_gas_send_status.".into())
 }
 
+/// Whether this unseen return is proven never to have been on the network; its row says so then.
+/// One ever read as mined is never asked again.
+async fn never_sent(ctx: &PipelineCtx, id: B256, p: &Plan, sent: &Sent) -> bool {
+    let op = return_op(id);
+    let recorded = ctx
+        .indexer
+        .lock()
+        .ok()
+        .and_then(|store| store.get_operation(&op).ok().flatten())
+        .map(|row| row.status);
+    let closed = crate::reliability::status::NOT_ON_CHAIN;
+    match recorded.as_deref() {
+        Some(status) if status == closed => return true,
+        Some(crate::reliability::status::EXECUTED | crate::reliability::status::REVERTED)
+        | None => return false,
+        Some(_) => {}
+    }
+    replace_send::never_on_chain(ctx, &op, &sent.tx, &sent.attempt).await
+        && machine_ledger(ctx, id, p, sent, closed).is_ok()
+}
+
+/// One return that is still open after its review window, looked at like the status tool does, so
+/// it is settled without anyone asking. The one looked at longest ago comes first.
+pub(crate) async fn look(
+    ctx: &PipelineCtx,
+    looked: &mut std::collections::BTreeMap<B256, i64>,
+    at: i64,
+) {
+    let open: std::collections::BTreeMap<B256, i64> = ctx
+        .indexer
+        .lock()
+        .ok()
+        .and_then(|store| store.pending_operations().ok())
+        .unwrap_or_default()
+        .iter()
+        .filter(|row| at.saturating_sub(row.created_unix) > QUOTE_SECONDS)
+        .filter_map(|row| {
+            let id = row.id.strip_prefix("gas_return:")?.parse().ok()?;
+            Some((id, row.created_unix))
+        })
+        .collect();
+    looked.retain(|id, _| open.contains_key(id));
+    let next = open
+        .iter()
+        .min_by_key(|(id, created)| (looked.get(*id).copied().unwrap_or(i64::MIN), **created));
+    if let Some((id, _)) = next {
+        looked.insert(*id, at);
+        if let Err(e) = status(ctx, *id).await {
+            tracing::debug!(plan = %id, reason = %crate::redact::scrub(&e), "an open gas return could not be checked");
+        }
+    }
+}
+
 pub async fn status(ctx: &PipelineCtx, id: B256) -> Result<Value> {
     let record = native::load::<Plan, Sent>(&dir(ctx), id)?;
     let p = &record.plan;
@@ -858,6 +945,19 @@ pub async fn status(ctx: &PipelineCtx, id: B256) -> Result<Value> {
             },
         );
     }
+    // No sign of it: the transfer it replaces went through instead, it is proven never to have
+    // been on the network, or a new plan can replace it.
+    let earlier = mined.is_none()
+        && replace_send::earlier_went_through(ctx, &p.chain, p.replaces.as_ref()).await;
+    let gone = mined.is_none() && never_sent(ctx, id, p, sent).await;
+    let can_be_replaced = mined.is_none()
+        && !earlier
+        && !gone
+        && now() > p.expires_at
+        && replace_send::replaceable(ctx, &p.chain, p.identity.expected_chain_id, p.from)
+            .await
+            .is_ok_and(|r| r.is_some_and(|r| r.hashes.contains(&sent.attempt.tx_hash)));
+    let unseen = replace_send::unseen_words(ctx, &format!("gas_return:{id}"), UNCONFIRMED);
     let line = match (mined, left) {
         (Some(true), Some(left)) if left.is_zero() => {
             format!("Returned. Nothing is left in {}.", p.role.words())
@@ -873,13 +973,23 @@ pub async fn status(ctx: &PipelineCtx, id: B256) -> Result<Value> {
         (Some(false), _) => {
             "The transfer failed on chain; nothing was moved. Prepare a new plan.".to_owned()
         }
-        (None, _) => UNCONFIRMED.to_owned(),
+        (None, _) if earlier => replace_send::EARLIER_WENT_THROUGH.to_owned(),
+        (None, _) if gone => NOT_ON_CHAIN.to_owned(),
+        (None, _) if can_be_replaced => replace_send::CAN_BE_REPLACED.to_owned(),
+        (None, _) => unseen.0,
     };
-    let mut value = public(id, &record, "sent");
-    value["source_confirmed"] = json!(mined);
+    let mut value = public(id, &record, if gone { "not_on_chain" } else { "sent" });
+    value["source_confirmed"] = if gone { json!(false) } else { json!(mined) };
+    if can_be_replaced {
+        value["can_be_replaced"] = json!(true);
+    }
     value["left_raw"] = json!(left.map(|l| l.to_string()));
     value["status_line"] = json!(line);
-    value["next"] = json!(if mined.is_none() {
+    value["next"] = json!(if can_be_replaced {
+        "Tell the user the status_line. If they still want it, call prepare_gas_return for the same wallet again and show them the new plan; it needs their approval like any other."
+    } else if mined.is_none() && !gone && !earlier {
+        unseen.1
+    } else if earlier {
         "Tell the user the status_line. Call get_gas_send_status again later."
     } else {
         "Tell the user the status_line. Nothing more to track for this plan."
@@ -915,6 +1025,7 @@ pub(crate) mod tests {
             } else {
                 vec![]
             },
+            replaces: None,
             issued_at: 1,
             expires_at: 301,
         }
@@ -1041,16 +1152,45 @@ pub(crate) mod tests {
         /// `None`: the module can't be read.
         pub(crate) is_guardian: Option<bool>,
         pub(crate) balance: U256,
-        price: u128,
-        pending_nonce: u64,
-        latest_nonce: u64,
-        mined: Option<bool>,
+        pub(crate) price: u128,
+        pub(crate) pending_nonce: u64,
+        pub(crate) latest_nonce: u64,
+        pub(crate) mined: Option<bool>,
+        /// Only this transaction has the receipt; `None`: every one asked about.
+        pub(crate) mined_hash: Option<B256>,
+        /// The network has the transaction, though it isn't mined.
+        pub(crate) known: bool,
+        /// The network takes nothing that is sent to it.
+        pub(crate) refuses: bool,
+        pub(crate) finalized: u64,
+        /// The newest "safe" block and its age in seconds; `None`: the same as the final one.
+        pub(crate) safe: Option<(u64, u64)>,
+        /// How old the final one is, in seconds.
+        pub(crate) block_age: u64,
         receipt_error: bool,
         sends: Vec<Bytes>,
         on_nonce: Option<Box<dyn Fn() + Send>>,
     }
 
+    impl Stub {}
+
     pub(crate) type Shared = Arc<Mutex<Stub>>;
+
+    fn is_mined(s: &Stub, hash: &Value) -> Option<bool> {
+        s.mined
+            .filter(|_| s.mined_hash.is_none_or(|h| *hash == json!(h)))
+    }
+
+    /// Who signed the transaction `hash` that was sent here, and at which number.
+    fn sent_as(s: &Stub, hash: &Value) -> Option<(Address, u64)> {
+        use alloy::consensus::transaction::SignerRecoverable as _;
+        let raw = s
+            .sends
+            .iter()
+            .find(|raw| *hash == json!(alloy::primitives::keccak256(raw)))?;
+        let tx = TxEnvelope::decode_2718(&mut raw.as_ref()).ok()?;
+        Some((tx.recover_signer().ok()?, tx.nonce()))
+    }
 
     fn answer(s: &mut Stub, req: &Value) -> Value {
         let word = |n: u128| json!(format!("0x{n:x}"));
@@ -1107,13 +1247,42 @@ pub(crate) mod tests {
                 let raw: Bytes = req["params"][0].as_str().unwrap().parse().unwrap();
                 let hash = alloy::primitives::keccak256(&raw);
                 s.sends.push(raw);
+                if s.refuses {
+                    return json!(B256::ZERO);
+                }
                 json!(hash)
             }
-            "eth_getTransactionReceipt" => match s.mined {
+            "eth_getTransactionByHash" => {
+                let own = sent_as(s, &req["params"][0]);
+                if s.known {
+                    json!({"hash": req["params"][0], "blockNumber": null})
+                } else if let (Some((from, nonce)), Some(_)) = (own, is_mined(s, &req["params"][0]))
+                {
+                    json!({"hash": req["params"][0], "blockNumber": "0x10",
+                        "blockHash": B256::repeat_byte(5), "from": from,
+                        "nonce": format!("0x{nonce:x}")})
+                } else {
+                    Value::Null
+                }
+            }
+            "eth_getBlockByNumber" => {
+                let (number, age) = s
+                    .safe
+                    .filter(|_| req["params"][0] == "safe")
+                    .unwrap_or((s.finalized, s.block_age));
+                let now = chrono::Utc::now().timestamp() as u64;
+                json!({"number": format!("0x{number:x}"),
+                    "timestamp": format!("0x{:x}", now - age),
+                    "hash": B256::repeat_byte(9), "transactions": []})
+            }
+            "eth_feeHistory" => json!({"oldestBlock": "0xf", "gasUsedRatio": [0.5],
+                "baseFeePerGas": [word(s.price), word(s.price)], "reward": [["0x1"]]}),
+            "eth_getTransactionReceipt" => match is_mined(s, &req["params"][0]) {
                 None => Value::Null,
                 Some(ok) => json!({"transactionHash": req["params"][0],
                     "transactionIndex": "0x0", "blockHash": B256::repeat_byte(5),
-                    "blockNumber": "0x10", "from": SAFE, "to": SAFE,
+                    "blockNumber": "0x10", "to": SAFE,
+                    "from": sent_as(s, &req["params"][0]).map_or(SAFE, |(from, _)| from),
                     "cumulativeGasUsed": "0x5208", "gasUsed": "0x5208",
                     "contractAddress": null, "logs": [],
                     "logsBloom": format!("0x{}", "00".repeat(256)),
@@ -1131,7 +1300,7 @@ pub(crate) mod tests {
         pub(crate) service: crate::tools::Service,
         pub(crate) ctx: PipelineCtx,
         pub(crate) stub: Shared,
-        url: String,
+        pub(crate) url: String,
         /// The Safe's one owner on record: the Anvil #0 test key's address.
         pub(crate) owner: Address,
         server: tokio::task::JoinHandle<()>,
@@ -1162,6 +1331,12 @@ pub(crate) mod tests {
             pending_nonce: 4,
             latest_nonce: 4,
             mined: None,
+            mined_hash: None,
+            known: false,
+            refuses: false,
+            finalized: 0x10,
+            safe: None,
+            block_age: 60,
             receipt_error: false,
             sends: vec![],
             on_nonce: None,
@@ -1325,10 +1500,10 @@ pub(crate) mod tests {
         // is the same "can't confirm yet".
         f.stub.lock().unwrap().latest_nonce = 9;
         let st = status(&f.ctx, id).await.unwrap();
-        assert_eq!(st["status_line"], UNCONFIRMED);
+        assert!(crate::writes::replace_send::tests::says(&st, UNCONFIRMED));
         f.stub.lock().unwrap().receipt_error = true;
         let st = status(&f.ctx, id).await.unwrap();
-        assert_eq!(st["status_line"], UNCONFIRMED);
+        assert!(crate::writes::replace_send::tests::says(&st, UNCONFIRMED));
         assert_eq!(st["source_confirmed"], Value::Null);
         f.stub.lock().unwrap().receipt_error = false;
         // Mined: what is left (the unused fee allowance) is said plainly.

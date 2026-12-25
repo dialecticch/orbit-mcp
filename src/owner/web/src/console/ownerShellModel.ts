@@ -6,7 +6,7 @@ import type {AddChainContext} from './ownerShellAdapters';
 export function scopeForSafe(safe:ManagedSafe,networks:readonly NetworkIdentity[]):SafeScope|null {
  const rows=networks.filter(n=>n.chain===safe.chain);
  if(rows.length!==1)return null;
- const scope={safe:safe.name,chain:safe.chain,chainId:rows[0].chain_id,address:safe.safe.toLowerCase(),...(safe.ownership_not_confirmed?{notConfirmed:true as const}:{})};
+ const scope={safe:safe.name,chain:safe.chain,chainId:rows[0].chain_id,address:safe.safe.toLowerCase(),...(safe.ownership_not_confirmed?{notConfirmed:true as const}:{}),...(safe.not_set_up?{notSetUp:true as const}:{})};
  try{serializeOwnerNavigation({page:'settings',scope});return scope;}catch{return null;}
 }
 /** Scope/read identity excludes purely presentational section/search changes. */

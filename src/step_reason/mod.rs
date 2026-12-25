@@ -11,7 +11,8 @@
 //!
 //! Generic Orbit infrastructure: a custom error is named only from the
 //! errors the governing curator-signed package declares (pinned installs
-//! only). Orbit keeps no list of protocol errors.
+//! only), or from the few common ones in [`KNOWN_ERRORS`]. Orbit keeps no list
+//! of protocol errors.
 
 use makinax::ext::{
     DECLARED_ERROR, DeclaredError, DecodedError, REFUSED_WITHOUT_A_REASON, decode_failing_frame,
@@ -38,6 +39,13 @@ pub enum StepReason {
     },
     /// `Error(string)`: a reason was given. Its text is never quoted.
     Message,
+    /// `Error(string)` with a text from [`KNOWN_TEXTS`]: said in Orbit's own words.
+    Known { words: &'static str },
+    /// A custom error from [`KNOWN_ERRORS`]: said in Orbit's own words.
+    KnownError {
+        name: &'static str,
+        words: &'static str,
+    },
     /// `Panic(uint256)`: the contract stopped on an internal check.
     Panic,
     /// Another error Orbit's own decoder reads (the module's own errors, a
@@ -61,7 +69,8 @@ impl StepReason {
     fn kind(&self) -> &'static str {
         match self {
             Self::Declared { .. } => "declared_error",
-            Self::Message => "error_string",
+            Self::Message | Self::Known { .. } => "error_string",
+            Self::KnownError { .. } => "known_error",
             Self::Panic => "panic",
             Self::Other => "other_known_error",
             Self::Unrecognized { .. } => "unrecognized_error",
@@ -101,6 +110,77 @@ pub fn read(
     Some((reason, Some(inner)))
 }
 
+/// Texts of the common token contracts, and what Orbit says for each. Only an exact text counts: a
+/// contract can write anything, so its own words never reach the reader, not even in part.
+const KNOWN_TEXTS: &[(&str, &str)] = &[
+    (
+        "ERC20: transfer amount exceeds balance",
+        "a token transfer was larger than the balance it was taken from",
+    ),
+    (
+        "transfer amount exceeds balance",
+        "a token transfer was larger than the balance it was taken from",
+    ),
+    (
+        "ERC20: transfer amount exceeds allowance",
+        "a token transfer was larger than what was approved for it",
+    ),
+    (
+        "ERC20: insufficient allowance",
+        "a token transfer was larger than what was approved for it",
+    ),
+    (
+        "transfer amount exceeds allowance",
+        "a token transfer was larger than what was approved for it",
+    ),
+];
+
+/// Orbit's words for the text inside `raw` (an `Error(string)`), when the whole text is a known one.
+fn known_text(raw: &str) -> Option<&'static str> {
+    use alloy::sol_types::SolError;
+    let data = alloy::hex::decode(raw).ok()?;
+    let text = alloy::sol_types::Revert::abi_decode(&data).ok()?.reason;
+    KNOWN_TEXTS
+        .iter()
+        .find(|(known, _)| *known == text)
+        .map(|(_, words)| *words)
+}
+
+/// Custom errors with a common signature that says what it means: selector, number of fixed-size
+/// arguments, name, and what Orbit says. Only the exact selector with exactly that much data counts.
+/// The arguments are never shown, and a package's own declaration goes first.
+const KNOWN_ERRORS: &[(&str, usize, &str, &str)] = &[
+    (
+        "7e273289",
+        1,
+        "ERC721NonexistentToken",
+        "it needs a token that doesn't exist, such as a withdrawal ticket that was already claimed or never made",
+    ),
+    (
+        "db42144d",
+        3,
+        "InsufficientBalance",
+        "a balance it draws on is smaller than this amount",
+    ),
+    (
+        "17d431f4",
+        0,
+        "SlippageProtection",
+        "the result would be below the minimum that was given",
+    ),
+];
+
+/// The name and Orbit's words for the custom error in `raw`, when it is a known one.
+fn known_error(raw: &str) -> Option<(&'static str, &'static str)> {
+    let data = alloy::hex::decode(raw).ok()?;
+    let (selector, args) = data.split_at_checked(4)?;
+    let selector = alloy::hex::encode(selector);
+    KNOWN_ERRORS
+        .iter()
+        .find(|(known, count, ..)| *known == selector && args.len() == count * 32)
+        .map(|(_, _, name, words)| (*name, *words))
+}
+
 fn classify(inner: &DecodedError) -> StepReason {
     let det = |k: &str| {
         inner
@@ -116,14 +196,20 @@ fn classify(inner: &DecodedError) -> StepReason {
             description: det("description"),
             scoped: det("scope").as_deref() == Some("contract"),
         },
-        "revert_string" => StepReason::Message,
+        "revert_string" => match known_text(&inner.raw) {
+            Some(words) => StepReason::Known { words },
+            None => StepReason::Message,
+        },
         "panic" => StepReason::Panic,
         _ if inner.raw == "0x" => StepReason::Empty,
-        _ if !inner.known => StepReason::Unrecognized {
-            selector: if inner.selector.len() > 2 {
-                inner.selector.clone()
-            } else {
-                inner.raw.clone()
+        _ if !inner.known => match known_error(&inner.raw) {
+            Some((name, words)) => StepReason::KnownError { name, words },
+            None => StepReason::Unrecognized {
+                selector: if inner.selector.len() > 2 {
+                    inner.selector.clone()
+                } else {
+                    inner.raw.clone()
+                },
             },
         },
         _ => StepReason::Other,
@@ -182,8 +268,13 @@ fn traced_words(reason: &StepReason, inner: &DecodedError) -> Option<(serde_json
             inner_error["data"] = serde_json::json!(inner.raw);
             format!("the contract refused with an error Orbit couldn't read ({selector})")
         }
+        StepReason::KnownError { name, words } => {
+            inner_error["name"] = serde_json::json!(name);
+            inner_error["data"] = serde_json::json!(inner.raw);
+            format!("{name}: {words}")
+        }
         StepReason::Empty => REFUSED_WITHOUT_A_REASON.to_string(),
-        StepReason::Message | StepReason::Panic | StepReason::Other => {
+        StepReason::Message | StepReason::Known { .. } | StepReason::Panic | StepReason::Other => {
             if matches!(reason, StepReason::Other) {
                 inner_error["code"] = serde_json::json!(inner.code);
             }

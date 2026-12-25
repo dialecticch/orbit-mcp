@@ -28,13 +28,18 @@ export interface StatusRead { data: OnboardingStatus | null; error: string | nul
   /** When the read behind `data` began (ms); only a read that answered sets it, so a failed one never counts as new facts. */
   startedAt?: number }
 
+/** The pace of the status reads, and while a setup run is live. One read asks the network about forty questions, on the same
+ *  connection the run needs; the step list has its own, lighter read, and each finished step brings a status read at once. */
+export const STATUS_POLL_MS = 5000, STATUS_POLL_RUNNING_MS = 15000;
+
 /**
  * Poll after each response. A read that failed, or that kept a fact Orbit could not determine, makes the next automatic read
  * wait longer (nextPollMs); a clean read brings the normal pace back. "Check again" never aborts a read in flight, so a slow status read still finishes while the user
- * keeps pressing.
+ * keeps pressing. `pace` is asked when a read ends. `stepDone` reads now, or soon after a read already on its way, which may
+ * have begun before the step finished.
  */
-export function statusPoller(read: (signal: AbortSignal) => Promise<OnboardingStatus>, report: (r: StatusRead) => void, pollMs = 5000, deadlineMs = 30000) {
-  let alive = false, inFlight = false, failures = 0;
+export function statusPoller(read: (signal: AbortSignal) => Promise<OnboardingStatus>, report: (r: StatusRead) => void, pace: () => number = () => STATUS_POLL_MS, deadlineMs = 30000) {
+  let alive = false, inFlight = false, stepWaits = false, failures = 0;
   let last: StatusRead = { data: null, error: null, checking: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
@@ -61,23 +66,28 @@ export function statusPoller(read: (signal: AbortSignal) => Promise<OnboardingSt
     } finally {
       clearTimeout(deadline);
       inFlight = false;
-      if (alive) timer = setTimeout(() => void tick(), nextPollMs(pollMs, failures));
+      const wait = stepWaits ? STATUS_POLL_MS : pace();
+      stepWaits = false;
+      if (alive) timer = setTimeout(() => void tick(), nextPollMs(wait, failures));
     }
   };
   return {
     start() { alive = true; void tick(); },
     checkNow() { if (alive && !inFlight) void tick(); },
+    stepDone() { if (inFlight) stepWaits = true; else if (alive) void tick(); },
     stop() { alive = false; clearTimeout(timer); controller?.abort(); },
   };
 }
 
-export function useSetupStatus(chain: string, token: string, enabled: boolean, revision: number, exactScope?:SafeScope, sourceSafe?: string) {
+export function useSetupStatus(chain: string, token: string, enabled: boolean, revision: number, exactScope?:SafeScope, sourceSafe?: string, run: {live: boolean; steps: string} = {live: false, steps: ""}) {
   const scope = `${chain}:${token}:${exactScope?.safe??""}:${exactScope?.address??""}:${sourceSafe??""}`;
   const [read, setRead] = useState<({ scope: string } & StatusRead) | null>(null);
   const poller = useRef<ReturnType<typeof statusPoller> | null>(null);
+  const live = useRef(run.live);
+  live.current = run.live;
   useEffect(() => {
     if (!enabled) return;
-    const p = statusPoller(signal => readSetupStatus(chain, token, signal, exactScope, sourceSafe), r => setRead({ scope, ...r }));
+    const p = statusPoller(signal => readSetupStatus(chain, token, signal, exactScope, sourceSafe), r => setRead({ scope, ...r }), () => live.current ? STATUS_POLL_RUNNING_MS : STATUS_POLL_MS);
     poller.current = p;
     p.start();
     return () => { p.stop(); if (poller.current === p) poller.current = null; };
@@ -85,6 +95,13 @@ export function useSetupStatus(chain: string, token: string, enabled: boolean, r
   // A recheck reads now, unless a read is already on its way.
   const first = useRef(true);
   useEffect(() => { if (first.current) { first.current = false; return; } poller.current?.checkNow(); }, [revision]);
+  // A run that ends is rechecked by the page; that read may miss facts when one was already on its way, so it counts as a step.
+  const seen = useRef(run);
+  useEffect(() => {
+    const before = seen.current;
+    seen.current = run;
+    if (before.live && (!run.live || before.steps !== run.steps)) poller.current?.stepDone();
+  }, [run.live, run.steps]); // eslint-disable-line react-hooks/exhaustive-deps
   const none: StatusRead = { data: null, error: null, checking: false };
   return read?.scope === scope ? read : none;
 }

@@ -115,6 +115,19 @@ pub fn catch_up_health_detail(at: u64, head: u64) -> serde_json::Value {
     })
 }
 
+/// `health_check`'s per-Safe detail while the connection refuses the older blocks a wallet that is
+/// new here is searched in for USDC transfers. Not blocking.
+pub fn older_transfers_health_detail(chain: &str) -> serde_json::Value {
+    let name = crate::kit_chain::display_name(chain);
+    serde_json::json!({
+        "blocking": false,
+        "note": format!(
+            "Orbit can't look for older USDC transfers on {name} with this connection. New ones \
+             are found. A network connection that keeps older activity fixes this."
+        ),
+    })
+}
+
 /// `health_check`'s per-Safe detail beside `past_activity: "stuck"`.
 pub fn health_detail(rec: &StuckRange, now: i64) -> serde_json::Value {
     serde_json::json!({

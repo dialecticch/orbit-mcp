@@ -56,7 +56,10 @@ impl PinRefusal {
             ),
             PinRefusal::Untrusted(v) => (
                 v.code(),
-                matches!(v, PinVerdict::NotRecorded),
+                matches!(
+                    v,
+                    PinVerdict::NotRecorded | PinVerdict::NotRecordedUnconfirmed
+                ),
                 v.sentence(safe_name),
             ),
             PinRefusal::Unreadable => (
@@ -114,6 +117,45 @@ async fn first_record_from_references(ctx: &PipelineCtx, at: &Located) -> Option
     Some(pin)
 }
 
+/// Whether taking a wallet out of Orbit can work at all: once limits exist or existed, that step
+/// refuses, so nothing should point to it. The read-only build doesn't have it.
+fn way_out_is_open(ctx: &PipelineCtx) -> bool {
+    cfg!(feature = "write") && crate::tools::setup_approval_tools::never_governed(ctx)
+}
+
+/// Whether `name` is a connected wallet Orbit can't confirm as the user's, or one without a module,
+/// that can still be taken out. With no record of a wallet's owners the cause is often a reading of
+/// the user's own wallet that failed, so any other wallet isn't one.
+fn can_be_taken_out(ctx: &PipelineCtx, name: &str) -> bool {
+    ctx.settings.machines.get(name).is_some_and(|cfg| {
+        crate::onboard::connected_safe::mark_stands(&ctx.settings, cfg)
+            || (cfg.module.is_zero()
+                && crate::onboard::connected_safe::set_up_here(&ctx.settings, name, cfg)
+                    == Ok(false))
+    }) && way_out_is_open(ctx)
+}
+
+/// The refusal `words` for a signer who doesn't control `name`, with the way out when this install
+/// never set that wallet up.
+pub(crate) fn with_way_out(ctx: &PipelineCtx, name: &str, words: String) -> String {
+    let never_set_up = ctx.settings.machines.get(name).is_some_and(|cfg| {
+        crate::onboard::connected_safe::set_up_here(&ctx.settings, name, cfg) == Ok(false)
+    });
+    if never_set_up && way_out_is_open(ctx) {
+        format!("{words} {}", owner_pin::way_out(name))
+    } else {
+        words
+    }
+}
+
+fn not_recorded(ctx: &PipelineCtx, name: &str) -> PinVerdict {
+    if can_be_taken_out(ctx, name) {
+        PinVerdict::NotRecordedUnconfirmed
+    } else {
+        PinVerdict::NotRecorded
+    }
+}
+
 /// The recorded owners of `name`, after the live chain agreed with the
 /// record. With no record yet, one is taken from agreeing reference
 /// connections first; failing that, refuse before touching the network.
@@ -138,7 +180,7 @@ pub(crate) async fn pinned_owners(
         );
     }
     match &pin {
-        Ok(None) => return Err(PinRefusal::Untrusted(PinVerdict::NotRecorded)),
+        Ok(None) => return Err(PinRefusal::Untrusted(not_recorded(ctx, name))),
         Err(why) => return Err(PinRefusal::Untrusted(PinVerdict::Unreadable(why.clone()))),
         Ok(Some(_)) => {}
     }

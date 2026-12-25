@@ -7,6 +7,8 @@ import {consoleCall} from '../api';
 import {fundingChainName} from './FundingDestination';
 
 export const QUIET_CHECK_MS=15_000;
+/** From here on a working line names what it is waiting for. */
+export const NAMED_WAIT_MS=60_000;
 type PlanRead={networks?:{chain?:string;lines?:{kind?:string;words?:string;state?:{state?:string}|null}[]}[]}|null;
 /** Orbit's words for this network's gas line while it is still on its way; null when none is pending. */
 export function pendingGasWords(plan:PlanRead,chain:string):string|null{
@@ -38,10 +40,14 @@ export function QuietChecking({chain,onCheck}:{chain:string;/** `byItself`: the 
 }
 
 /** A working screen's line ("Nothing for you to do…") that turns into "Still checking your setup…" with Check now after
- *  QUIET_CHECK_MS, so a frozen read never leaves the screen silent for minutes. Check now starts the quiet moment again. */
-export function LateLine({normal,onCheck}:{normal:string;onCheck?:()=>void}){
+ *  QUIET_CHECK_MS, so a frozen read never leaves the screen silent for minutes. Check now starts the quiet moment again.
+ *  After NAMED_WAIT_MS it says what it waits for (waitsFor); Check now doesn't take that back, the next step does. */
+export function LateLine({normal,waitsFor,onCheck}:{normal:string;waitsFor?:string;onCheck?:()=>void}){
  const [late,setLate]=useState(false),[round,setRound]=useState(0);
  useEffect(()=>{setLate(false);const t=setTimeout(()=>setLate(true),QUIET_CHECK_MS);return()=>clearTimeout(t);},[round]);
+ const [named,setNamed]=useState<string|null>(null);
+ useEffect(()=>{setNamed(null);if(!waitsFor)return;const t=setTimeout(()=>setNamed(waitsFor),NAMED_WAIT_MS);return()=>clearTimeout(t);},[waitsFor]);
+ if(named&&named===waitsFor)return <p className="wz-lede" role="status" data-late="" data-waits-for="">{named}{onCheck&&<> <button type="button" className="wz-text-link" onClick={()=>{onCheck();setRound(n=>n+1);}}>Check now</button></>}</p>;
  if(!late)return <p className="wz-lede" role="status">{normal}</p>;
  return <p className="wz-lede" role="status" data-late="">Still checking your setup… Orbit is taking longer than usual to answer; this page keeps checking by itself.{onCheck&&<> <button type="button" className="wz-text-link" onClick={()=>{onCheck();setRound(n=>n+1);}}>Check now</button></>}</p>;
 }

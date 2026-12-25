@@ -2138,3 +2138,76 @@ async fn a_refused_limits_signature_from_the_page_is_reported_back() {
             .is_empty()
     );
 }
+
+/// A connected wallet Orbit can't confirm as the user's keeps the first limits from being signed:
+/// they cover it, and nobody here controls it. Once it is out of Orbit, the draft that named it is
+/// gone and the user signs for their own wallet.
+#[tokio::test]
+async fn the_first_limits_can_be_signed_once_an_unconfirmed_wallet_is_out() {
+    // The Safe checked first is the first by name: the refusal differs, the way out doesn't.
+    first_limits_beside("guest", "owner_signature_invalid").await;
+    first_limits_beside("other", "signer_not_owner_of_every_safe").await;
+}
+
+async fn first_limits_beside(name: &str, refused_with: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let guest = Address::repeat_byte(0xa2);
+    let (svc, stub) = signed_service_stub(
+        dir.path(),
+        &[
+            ("north", NORTH, vec![owner().address()]),
+            (name, guest, vec![stranger().address()]),
+        ],
+    )
+    .await;
+    set_currency(&stub, NORTH_MODULE, Address::ZERO);
+    rpc::enable_module(&stub, guest, SOUTH_MODULE);
+    crate::onboard::connected_safe::mark(dir.path(), 8453, guest, &[stranger().address()]).unwrap();
+    let mut s = svc.settings();
+    s.machines.get_mut(name).unwrap().rootfile = None;
+    std::fs::write(s.config_path(), toml::to_string(&s).unwrap()).unwrap();
+    assert_eq!(svc.apply_refresh().await["config"], "reloaded");
+    ready(&svc, dir.path(), OPERATOR);
+    record_inputs(dir.path(), "base", &[owner().address()]);
+    save_plan(dir.path(), OPERATOR, vec![line()], now());
+    let keys =
+        crate::held_addresses::HeldAddresses::collect(&svc.settings(), Some(OPERATOR)).unwrap();
+    for key in keys.all() {
+        use crate::chain::module::IMakinaXModule as M;
+        use alloy::sol_types::{SolCall as _, SolValue as _};
+        let mut st = stub.lock().unwrap();
+        for call in [
+            M::isOperatorCall(key).abi_encode(),
+            M::isGuardianCall { account: key }.abi_encode(),
+        ] {
+            st.calls.insert((SOUTH_MODULE, call), false.abi_encode());
+        }
+    }
+
+    let asked = svc.present_setup_approval(CHAT).await.unwrap();
+    let o = sign(&owner(), asked["message_to_sign"].as_str().unwrap()).await;
+    let confirm = asked["confirm"].as_str().unwrap();
+    let e = svc
+        .submit_setup_approval(CHAT, confirm, &o, None)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), refused_with);
+    let way_out = crate::onboard::owner_pin::way_out(name);
+    assert!(e.message.contains(&way_out), "{}", e.message);
+
+    let args = serde_json::from_value(json!({"safe": name, "disconnect": true})).unwrap();
+    let done = svc.disconnect_wallet(args).await.unwrap();
+    let done: Value = serde_json::from_str(&done.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(done["limits_proposals_withdrawn"], 1, "{done}");
+    assert!(svc.pending_limits_proposals().unwrap().is_empty());
+    // The old question can't be answered any more.
+    svc.submit_setup_approval(CHAT, confirm, &o, None)
+        .await
+        .unwrap_err();
+    assert!(!limits_active(&svc));
+
+    ready(&svc, dir.path(), OPERATOR);
+    approve_once(&svc).await;
+    let active = svc.pipeline().mandates.active_global().unwrap();
+    assert_eq!(active.mandate.safes, ["north"]);
+}

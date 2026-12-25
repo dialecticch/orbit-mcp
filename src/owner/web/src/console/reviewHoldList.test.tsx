@@ -68,7 +68,7 @@ it('a settled success leaves the list to the server',async()=>{
  expect(text()).toContain('Nothing needs you.');
 });
 it('a refusal that may pass on a retry, with the item still listed, keeps Approve',async()=>{
- decide.mockRejectedValue(refused(422,{approved:false,code:'service_busy',retry:true,error:'busy'}));
+ decide.mockRejectedValue(refused(422,{approved:false,code:'service_busy',retry:true,review:'pending',error:'busy'}));
  await act(async()=>{view=create(kinds[0][1]([item]));});
  await act(async()=>{view!.root.findAllByType('button').find(b=>b.children.join('')==='Approve')!.props.onClick();}); await flush();
  expect(lines('alert')).toEqual([DECIDE_FAILED]);

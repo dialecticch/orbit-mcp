@@ -966,6 +966,119 @@ mod renewal {
     }
 }
 
+/// Eight Safes under one daily limit, 500 charges in the day, the limit passed: every Safe of one
+/// answer says the same and when room comes back. Prints how long the whole answer takes; the bound
+/// only catches a reading per charge.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn a_busy_day_doesnt_slow_the_whole_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    // Every value read is zero: accounts in the reference currency, with 18 decimals.
+    let reply = |req: &Value| {
+        let result = match req["method"].as_str().unwrap() {
+            "eth_chainId" => json!("0x1"),
+            "eth_call" => json!(format!("0x{}", "0".repeat(64))),
+            _ => json!("0x0"),
+        };
+        json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+    };
+    let app = axum::Router::new().fallback(move |axum::Json(body): axum::Json<Value>| {
+        let answer = match body.as_array() {
+            Some(many) => Value::Array(many.iter().map(reply).collect()),
+            None => reply(&body),
+        };
+        async move { axum::Json(answer) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut names = vec!["demo".to_owned()];
+    names.extend((1..8).map(|i| format!("m{i}")));
+    let svc = crate::tools::tests::offline_service_with(dir.path(), |s| {
+        s.rpc_urls
+            .insert("mainnet".into(), crate::settings::Endpoints::One(url));
+        for (i, name) in names.iter().enumerate().skip(1) {
+            let mut more = s.machines["demo"].clone();
+            more.safe = alloy::primitives::Address::repeat_byte(0x20 + i as u8);
+            more.default_context = false;
+            s.machines.insert(name.clone(), more);
+        }
+    })
+    .await;
+    let limits = format!(
+        r#"
+[mandate]
+schema = "g1"
+version = 1
+safes = {names:?}
+
+[global.cadence]
+max_actions_per_hour = 12
+max_actions_per_day = 50
+
+[global.caps]
+per_tx = "125"
+daily_deployment = "500"
+
+[global.review]
+mode = "explicit_approval"
+above_per_tx = "100"
+above_daily = "400"
+"#
+    );
+    let limits = crate::policy::global::parse_global(&limits).unwrap();
+    let ctx = svc.pipeline();
+    ctx.mandates.activate_global(&limits).unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let first = now - 80_000;
+    {
+        let store = ctx.indexer.lock().unwrap();
+        for name in &names {
+            store
+                .insert_snapshot(&crate::indexer::SnapshotRow {
+                    machine: name.clone(),
+                    block: 100,
+                    ts_unix: now - 10,
+                    nav: "1000.00".into(),
+                    nav_currency: crate::portfolio::ORACLE_REFERENCE_CURRENCY.into(),
+                    positions_json: "[]".into(),
+                    balances_json: "[]".into(),
+                    guardrails_json: guardrails(),
+                    warnings_json: "[]".into(),
+                    nav_decimals: Some(18),
+                })
+                .unwrap();
+        }
+        for i in 0..500i64 {
+            store
+                .record_spend(&crate::indexer::SpendRow {
+                    machine: names[i as usize % 8].clone(),
+                    ts_unix: first + i * 100,
+                    kind: "increase".into(),
+                    notional_raw: format!("10{}", "0".repeat(18)),
+                    ref_id: format!("c{i}"),
+                    recipient: None,
+                })
+                .unwrap();
+        }
+    }
+    let started = std::time::Instant::now();
+    let answer = portfolio(&svc, "*").await;
+    let took = started.elapsed();
+    let safes = answer["safes"].as_array().unwrap();
+    assert_eq!(safes.len(), 8, "{answer}");
+    for safe in safes {
+        let policy = &safe["policy"];
+        assert_eq!(policy["remaining_daily_budget"], "0.00", "{policy}");
+        // 500 fit, so the 451st charge has to leave first.
+        let at = first + 450 * 100 + 86_401;
+        assert_eq!(policy["derived"]["budget_reset_unix"], at, "{policy}");
+    }
+    println!("a whole answer for eight Safes, 500 charges, limit passed: {took:?}");
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    server.abort();
+}
+
 /// Home's read is the saved readings only. A stale
 /// reading is served with its age and the chain is never asked; a Safe with
 /// nothing saved yet says so instead of being read.

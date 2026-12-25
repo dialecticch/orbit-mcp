@@ -105,6 +105,40 @@ impl IndexerStore {
         })
     }
 
+    /// The latest charge of `ref_id`, released or not.
+    pub fn last_charge(&self, machine: &str, ref_id: &str) -> Result<Option<SpendRow>> {
+        self.conn
+            .query_row(
+                "SELECT ts_unix, kind, notional_raw, recipient FROM policy_spend WHERE machine=?1 AND ref_id=?2 AND kind != 'release' ORDER BY rowid DESC LIMIT 1",
+                params![machine, ref_id],
+                |r| {
+                    Ok(SpendRow {
+                        machine: machine.to_string(),
+                        ts_unix: r.get(0)?,
+                        kind: r.get(1)?,
+                        notional_raw: r.get(2)?,
+                        ref_id: ref_id.to_string(),
+                        recipient: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    /// Whether an amount counts for `ref_id` now: an open hold, or a charge not released.
+    pub fn amount_counts(&self, machine: &str, ref_id: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM policy_reservations WHERE machine=?1 AND ref_id=?2) \
+                 OR (SELECT COUNT(*) FROM policy_spend WHERE machine=?1 AND ref_id=?2 AND kind != 'release') \
+                 > (SELECT COUNT(*) FROM policy_spend WHERE machine=?1 AND ref_id=?2 AND kind = 'release')",
+                params![machine, ref_id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+
     /// Remove and return the open hold for `ref_id`, whole (a
     /// reopened send restores exactly what was discarded).
     pub fn take_policy_reservation(&self, machine: &str, ref_id: &str) -> Result<Option<SpendRow>> {

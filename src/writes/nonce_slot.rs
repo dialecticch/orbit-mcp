@@ -10,6 +10,8 @@ use alloy::primitives::Address;
 
 /// The owner's sentence when another unresolved Orbit send holds the nonce.
 pub const HELD: &str = "Another send from this wallet on this network is still unresolved, so nothing was sent. Try again once it has settled.";
+/// [`HELD`] for a payment to the protection wallet, with where the person can settle it.
+pub const HELD_BY_PROTECTION: &str = "The payment to your protection wallet is still open on this network, so nothing was sent. Settings › Protection shows it, and you can close it there if it's no longer needed.";
 /// The stable code of that refusal.
 pub const CODE: &str = "send_unresolved";
 const MARK: &str = " (held by operation `";
@@ -28,15 +30,34 @@ impl Holder {
         format!("{HELD}{MARK}{}`, {})", self.id, self.kind)
     }
 
+    fn owner_words(&self) -> &'static str {
+        if self.kind == "guardian_funding" {
+            HELD_BY_PROTECTION
+        } else {
+            HELD
+        }
+    }
+
     /// The exact call that settles the holding send, by its kind.
     pub fn next(&self) -> String {
         let attest = format!(
             "If its transaction is on chain, call resolve_operation with operation_id `{id}`, finding \"executed\", that transaction's hash as evidence and attested_by; if the network dropped it, call resolve_operation with operation_id `{id}`, finding \"not_executed\", evidence and attested_by (Orbit first checks on a reference connection that the send never mined and its nonce is unused). Then send again.",
             id = self.id
         );
+        // A gas transfer's bytes aren't sent again after its review window: a new plan takes its
+        // number.
+        if let Some(plan_id) = self
+            .id
+            .strip_prefix("gas_route:")
+            .or_else(|| self.id.strip_prefix("gas_return:"))
+        {
+            return format!(
+                "Call get_gas_send_status with plan_id `{plan_id}`. If it says that a new plan can replace this transfer, prepare that plan and show it to the user. {attest}"
+            );
+        }
         match self.id.strip_prefix("guardian-funding:") {
             Some(plan_id) if self.kind == "guardian_funding" => format!(
-                "Call execute_operator_guardian_funding with plan_id `{plan_id}` and the same safe: it records the transfer if one of its attempts mined, and otherwise sends it again at its own nonce. {attest}"
+                "Call execute_operator_guardian_funding with plan_id `{plan_id}` and the same safe: it records the transfer if one of its attempts mined, and otherwise sends it again at its own nonce. If get_protection_plan has close_payment with status not_needed, the payment can be closed instead: tell the user its words; they can close it in Settings › Protection, or agree here to the fee it names. {attest}"
             ),
             _ => format!(
                 "Call list_incomplete_operations to see operation `{}`. {attest}",
@@ -58,7 +79,7 @@ pub fn refusal_data(message: &str) -> Option<serde_json::Value> {
     };
     Some(serde_json::json!({
         "code": CODE,
-        "owner_words": HELD,
+        "owner_words": holder.owner_words(),
         "operation": {"id": holder.id, "kind": holder.kind},
         "next": holder.next(),
     }))
@@ -76,7 +97,7 @@ pub fn with_data(mut e: rmcp::ErrorData) -> rmcp::ErrorData {
 }
 
 /// The slot an unresolved row holds: `(sender, network, nonce)`. Dev (fork) sends hold none.
-fn slot(row: &OperationRow) -> Option<(Address, String, u64)> {
+pub(crate) fn slot(row: &OperationRow) -> Option<(Address, String, u64)> {
     if let Some(p) = crate::reliability::parse_broadcast_probe(&row.detail_json) {
         return (p.target != "dev").then_some((p.from, p.chain, p.nonce));
     }
@@ -100,19 +121,30 @@ pub fn held_by_another(
     nonce: u64,
     except: &str,
 ) -> Result<Option<Holder>, String> {
+    held_by_others(store, from, chain, nonce, &[except])
+}
+
+/// [`held_by_another`], leaving out every row in `except`.
+pub fn held_by_others(
+    store: &IndexerStore,
+    from: Address,
+    chain: &str,
+    nonce: u64,
+    except: &[&str],
+) -> Result<Option<Holder>, String> {
     any_slot(store, except, |f, c, n| {
         f == from && c == chain && n >= nonce
     })
 }
 
-/// The unresolved send other than `except` that saved exactly this nonce: the check before a
-/// saved transaction at `nonce` is sent again or replaced.
+/// The unresolved send other than those in `except` that saved exactly this nonce: the check before
+/// a saved transaction at `nonce` is sent again or replaced.
 pub fn held_at(
     store: &IndexerStore,
     from: Address,
     chain: &str,
     nonce: u64,
-    except: &str,
+    except: &[&str],
 ) -> Result<Option<Holder>, String> {
     any_slot(store, except, |f, c, n| {
         f == from && c == chain && n == nonce
@@ -121,7 +153,7 @@ pub fn held_at(
 
 fn any_slot(
     store: &IndexerStore,
-    except: &str,
+    except: &[&str],
     hit: impl Fn(Address, &str, u64) -> bool,
 ) -> Result<Option<Holder>, String> {
     let rows = store
@@ -129,7 +161,9 @@ fn any_slot(
         .map_err(|_| "Orbit could not check its other sends from this wallet; nothing was sent.")?;
     Ok(rows
         .iter()
-        .find(|r| r.id != except && slot(r).is_some_and(|(f, c, n)| hit(f, &c, n)))
+        .find(|r| {
+            !except.contains(&r.id.as_str()) && slot(r).is_some_and(|(f, c, n)| hit(f, &c, n))
+        })
         .map(|r| Holder {
             id: r.id.clone(),
             kind: r.kind.clone(),
@@ -226,12 +260,12 @@ mod tests {
                 .is_some()
         );
         assert!(
-            held_at(&store, me, "mainnet", 8, "gas_return:b")
+            held_at(&store, me, "mainnet", 8, &["gas_return:b"])
                 .unwrap()
                 .is_some()
         );
         assert!(
-            !held_at(&store, me, "mainnet", 6, "gas_return:b")
+            !held_at(&store, me, "mainnet", 6, &["gas_return:b"])
                 .unwrap()
                 .is_some()
         );

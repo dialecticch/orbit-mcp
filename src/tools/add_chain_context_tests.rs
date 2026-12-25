@@ -364,6 +364,70 @@ async fn the_context_revision_names_owners_step_and_plan() {
     );
 }
 
+/// Every address in the answer is in checksum form, and the revision is the one an earlier Orbit
+/// gave for the same saved setup, which wrote them in lower case: it still stands.
+#[tokio::test]
+async fn every_address_is_in_checksum_form_and_an_earlier_revision_still_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::tools::tests::offline_service(dir.path()).await;
+    let mut settings = service.settings();
+    let (safe, module) = (Address::repeat_byte(0xab), Address::repeat_byte(0xcd));
+    let demo = settings.machines.get_mut("demo").unwrap();
+    (demo.safe, demo.module) = (safe, module);
+    let mut second = demo.clone();
+    second.chain = "base".into();
+    settings.machines.insert("second".into(), second);
+    let store = Store::new(dir.path().join("quick-setup"));
+    let inputs = || {
+        Some(QuickSetupInputs::d3_only(
+            vec![Address::repeat_byte(0xea), Address::repeat_byte(0xfb)],
+            2,
+        ))
+    };
+    for chain in ["mainnet", "base"] {
+        for (state, actual, inputs) in [
+            (QuickSetupState::CollectInputs, None, inputs()),
+            (QuickSetupState::SafeDeployed, Some(safe), None),
+            (QuickSetupState::ModuleDeployed, Some(module), None),
+        ] {
+            let mut saved = receipt(chain, state, actual, inputs);
+            saved.predicted = actual;
+            store.put(&saved).unwrap();
+        }
+    }
+    let ctx = read(&settings, &args(&settings)).unwrap();
+
+    fn addresses(v: &mut serde_json::Value, each: &mut impl FnMut(&mut String)) {
+        match v {
+            serde_json::Value::String(s) if s.len() == 42 && s.starts_with("0x") => each(s),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|v| addresses(v, each)),
+            serde_json::Value::Object(o) => o.values_mut().for_each(|v| addresses(v, each)),
+            _ => {}
+        }
+    }
+    let mut seen = 0;
+    addresses(&mut ctx.clone(), &mut |s| {
+        seen += 1;
+        assert!(Address::parse_checksummed(&*s, None).is_ok(), "{s}: {ctx}");
+    });
+    // Both Safes and modules, two owners and two signers, four in the receipts, the way back and
+    // the new Safe's address.
+    assert_eq!(seen, 14, "{ctx}");
+
+    let mut earlier = ctx.clone();
+    earlier.as_object_mut().unwrap().remove("revision");
+    // The source's owners were in checksum form before too.
+    let owners = earlier["source"]["owners"].take();
+    addresses(&mut earlier, &mut |s| *s = s.to_lowercase());
+    earlier["source"]["owners"] = owners;
+    let earlier = revision(&earlier).unwrap();
+    assert_eq!(ctx["revision"], earlier.as_str());
+    assert!(revision_accepts(
+        &earlier,
+        ctx["revision"].as_str().unwrap()
+    ));
+}
+
 /// One statement, and the case each context is in.
 #[test]
 fn the_same_address_case_follows_who_created_the_safe_and_its_wallets() {

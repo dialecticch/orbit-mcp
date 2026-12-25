@@ -221,7 +221,7 @@ is a position nobody chose.
 |---|---|---|
 | **Across: no fill by the deadline** | the relayer declined — usually the transfer is too small to be profitable | the op is marked `timed_out` and **stays watched**: a late fill or a refund can still land |
 | **Across: refund** | input tokens come back **on the source chain**, as an ERC-20 transfer from the spoke pool to either the module or the Safe (both watched; which one is still to be confirmed live — runbook §5) | nothing to do. Note it is **not necessarily whole**: fees may already have been consumed |
-| **CCTP Standard: attestation slow** | Circle has not signed yet | **wait.** Nothing is lost and nothing expires; the claim can be made at any point in the future |
+| **CCTP Standard: attestation slow** | Circle has not signed yet | **wait**, and don't send it again. Follow it in `health_check` |
 | **CCTP: burned, never claimed** | the one state where funds sit still | submit the escalation's remedy calldata from any funded address *(rc.10 surfaces it; before that, build it from the burn's message and attestation)* |
 | **CCTP Fast: 24h expiry** | the attestation lapsed — the real hazard, and why Fast is opt-in | request re-attestation for the nonce |
 | **recipient not whitelisted** | a **setup** gap, not a bridge failure — it applies to Across too | run `generate_onboarding_batch`; the fix is `addRecipient(destChain, recipient)`, and whitelisting is per **destination**, not per bridge |

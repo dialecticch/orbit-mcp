@@ -164,6 +164,11 @@ fn load(state: &Path, id: &str) -> Result<BudgetReview> {
     Ok(review)
 }
 
+/// The Safe of a reviewed operation. `None`: there is no readable review under this ID.
+pub(crate) fn safe_of(state: &Path, id: &str) -> Option<Address> {
+    load(state, id).ok().map(|review| review.safe)
+}
+
 /// Register only after the caller has obtained review of this exact operation.
 /// An existing ID is immutable, including expired records. Re-registering the
 /// same review is idempotent; different content requires a newly reviewed ID.

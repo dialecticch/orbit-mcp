@@ -469,8 +469,17 @@ pub fn readd_lifts(state_dir: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The cause every stop but a removal's records.
+/// The cause of a stop that names none of those below, and of every stop but a removal's and a
+/// deliberate one before 0.1.20: who made it isn't known, so only the owner's resume lifts it.
 const STOPPED: &[u8] = b"stopped";
+
+/// The cause an alert about orders Orbit didn't send records. The only one that goes with its
+/// alert.
+const ALERT: &str = "alert";
+
+/// The cause recorded when the owner declined Orbit's signer and its key is listed anyway. Kept by
+/// everything but a deliberate stop; only the owner's resume lifts it.
+const DECLINED: &str = "declined";
 
 /// C1: the cause a stop made on purpose records (the stop tool, `orbit hyperliquid stop`). Kept by
 /// any later plain engage, so "I placed these" never lifts it, whichever process wrote last.
@@ -501,7 +510,28 @@ impl LocalStop {
     }
 
     pub fn engage(&self) -> Result<(), String> {
-        self.engage_with_unless(STOPPED, |current| current == Some(DELIBERATE))
+        self.engage_with_unless(STOPPED, |current| {
+            matches!(current, Some(DELIBERATE | DECLINED))
+        })
+    }
+
+    /// The alert's stop. One already on, whatever its cause, stays as it is and isn't the alert's.
+    pub fn engage_for_alert(&self) -> Result<(), String> {
+        self.engage_with_unless(ALERT.as_bytes(), |_| true)
+    }
+
+    /// The stop for a signer the owner declined. It takes over an alert's stop, so the end of the
+    /// alert doesn't lift it.
+    pub fn engage_declined(&self) -> Result<(), String> {
+        self.engage_with_unless(DECLINED.as_bytes(), |current| {
+            matches!(current, Some(DELIBERATE | DECLINED))
+        })
+    }
+
+    /// The stop is on and an alert made it. False for a cause that is missing, unreadable or from
+    /// an earlier version.
+    pub fn is_alerts_own(&self) -> bool {
+        self.cause().as_deref() == Some(ALERT)
     }
 
     /// C1: a stop made on purpose. Only the owner's resume lifts it; answering an alert never does.
@@ -533,7 +563,8 @@ impl LocalStop {
         let cause = removal_cause(removal_created_at_ms);
         self.engage_with_unless(cause.as_bytes(), |current| match current {
             None => true,
-            Some(c) => !c.starts_with("removal:"),
+            // The owner's removal takes over an alert's stop, which goes with its alert.
+            Some(c) => c != ALERT && !c.starts_with("removal:"),
         })
     }
 
@@ -633,6 +664,12 @@ impl LocalStop {
             );
         }
         Ok(())
+    }
+
+    /// Lifts the stop only if it is the alert's own ([`Self::engage_for_alert`]). False when it
+    /// was off or has another cause.
+    pub fn release_alerts_own(&self) -> Result<bool, String> {
+        self.release_if_cause(ALERT)
     }
 
     pub fn release(&self) -> Result<(), String> {
@@ -1424,6 +1461,12 @@ mod tests {
 
         stop.release().expect("released");
         stop.engage_for_removal(7).expect("engaged");
+        stop.engage_for_removal(8).expect("engaged");
+        assert_eq!(stop.cause().as_deref(), Some("removal:8"));
+
+        // An alert's stop would go with its alert: the owner's removal takes it over.
+        stop.release().expect("released");
+        stop.engage_for_alert().expect("engaged");
         stop.engage_for_removal(8).expect("engaged");
         assert_eq!(stop.cause().as_deref(), Some("removal:8"));
 

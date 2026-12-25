@@ -7,6 +7,9 @@ metadata:
   author: Dialectic Atelier AG
 ---
 # Orbit Upgrade
+<!-- write-build-only -->
+If a tool named here isn't in your list, call `open_tools` with `group` "owner" (packages, limits and what the owner signs) or "settings" (names and connections), then use it. Once setup is done, Orbit lists fewer tools.
+<!-- /write-build-only -->
 ## Before
 1. `health_check`: nothing should be mid-action. Wait for unfinished sends (`list_incomplete_operations`).
 2. Back up. Copy the state folder (`~/.orbit`, or the folder `ORBIT_STATE_DIR` names) and the host's config entry. The owner's recovery backup (orbit-onboarding) is separate and must already be saved.

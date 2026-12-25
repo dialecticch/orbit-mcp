@@ -312,7 +312,23 @@ pub(crate) struct Gaps {
     /// For an unknown field that is another id of the same flow: the id this tool takes, and where
     /// it comes from (#69). Never a rename: the call is still refused.
     pub wanted_from: Vec<WantedId>,
+    /// Unknown fields that belong elsewhere. Never moved: the call is still refused.
+    pub misplaced: Vec<Misplaced>,
 }
+
+/// An unknown field that this call takes in exactly one other place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Misplaced {
+    /// Its path as given.
+    pub given: String,
+    /// The object it belongs in, "" for the top level.
+    pub home: String,
+    /// It also stands there already. The two are never compared: the inner one has to go.
+    pub also_there: bool,
+}
+
+/// What `execute_action` takes next to `call`, for a tool that doesn't take it at all.
+const BESIDE_CALL_WHEN_SENDING: &[&str] = &["sim_receipt", "idempotency_key"];
 
 /// One id this tool takes, named because the call passed a different id of the same flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,7 +382,105 @@ pub(crate) fn gaps(schema: &Value, args: &Value) -> Gaps {
     out.unknown.sort();
     out.unknown.dedup();
     out.wanted_from = wanted_from(schema, &out.unknown);
+    for given in &out.unknown {
+        let key = given.rsplit('.').next().unwrap_or(given);
+        let mut homes = Vec::new();
+        find_homes(schema, schema, args, "", key, &mut homes, 0);
+        homes.sort();
+        homes.dedup();
+        if let [home] = homes.as_slice() {
+            let there = joined(home, key);
+            out.misplaced.push(Misplaced {
+                given: given.clone(),
+                home: home.clone(),
+                also_there: args
+                    .pointer(&format!("/{}", there.replace('.', "/")))
+                    .is_some(),
+            });
+        }
+    }
     out
+}
+
+/// The objects in `value` whose schema takes `key`, by path.
+fn find_homes(
+    root: &Value,
+    node: &Value,
+    value: &Value,
+    path: &str,
+    key: &str,
+    out: &mut Vec<String>,
+    depth: u8,
+) {
+    if depth > 32 {
+        return;
+    }
+    let node = deref(root, node);
+    if let Some(all) = node.get("allOf").and_then(Value::as_array) {
+        for sub in all {
+            find_homes(root, sub, value, path, key, out, depth + 1);
+        }
+    }
+    for branch in ["oneOf", "anyOf"] {
+        if let Some(chosen) = branch_for(root, node, branch, value) {
+            find_homes(root, chosen, value, path, key, out, depth + 1);
+        }
+    }
+    let (Some(obj), Some(props)) = (
+        value.as_object(),
+        node.get("properties").and_then(Value::as_object),
+    ) else {
+        return;
+    };
+    if props.contains_key(key) {
+        out.push(path.to_string());
+    }
+    for (k, v) in obj {
+        if let Some(sub) = props.get(k) {
+            find_homes(root, sub, v, &joined(path, k), key, out, depth + 1);
+        }
+    }
+}
+
+/// The one branch of `node`'s `oneOf`/`anyOf` that `value` is meant for: the one its tag names, or
+/// the only one there is.
+fn branch_for<'a>(root: &'a Value, node: &'a Value, key: &str, value: &Value) -> Option<&'a Value> {
+    let branches = node.get(key).and_then(Value::as_array)?;
+    if value.is_null() {
+        return None;
+    }
+    let real: Vec<&Value> = branches
+        .iter()
+        .map(|b| deref(root, b))
+        .filter(|b| b.get("type").and_then(Value::as_str) != Some("null"))
+        .collect();
+    let tagged: Vec<&&Value> = real
+        .iter()
+        .filter(|b| pinned(root, b).is_some_and(|(k, v)| value.get(k).is_some_and(|got| got == v)))
+        .collect();
+    match (tagged.as_slice(), real.as_slice()) {
+        ([one], _) => Some(**one),
+        ([], [only]) if pinned(root, only).is_none() => Some(*only),
+        _ => None,
+    }
+}
+
+/// A tool's `call`. A field no kind of call takes is refused, never ignored: an ignored `safe`
+/// would leave the call on the default Safe. The words come from [`name_every_gap`].
+#[cfg(feature = "write")]
+pub(crate) fn whole_call<'de, D>(d: D) -> Result<crate::writes::CallSpec, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::{Deserialize, de::Error};
+    static SCHEMA: std::sync::LazyLock<Value> =
+        std::sync::LazyLock::new(|| schemars::schema_for!(crate::writes::CallSpec).to_value());
+    let given = Value::deserialize(d)?;
+    let call = serde_json::from_value(given.clone()).map_err(D::Error::custom)?;
+    match gaps(&SCHEMA, &given).unknown.first() {
+        Some(field) => Err(D::Error::custom(format!("unknown field `{field}`"))),
+        None => Ok(call),
+    }
 }
 
 /// Follow a local `$ref` (`#/$defs/X` or `#/definitions/X`).
@@ -421,30 +535,20 @@ fn walk(root: &Value, node: &Value, value: &Value, path: &str, out: &mut Gaps, d
         }
     }
     for key in ["oneOf", "anyOf"] {
-        let Some(branches) = node.get(key).and_then(Value::as_array) else {
-            continue;
-        };
-        if value.is_null() {
-            continue;
-        }
-        let real: Vec<&Value> = branches
-            .iter()
-            .map(|b| deref(root, b))
-            .filter(|b| b.get("type").and_then(Value::as_str) != Some("null"))
-            .collect();
-        let tagged: Vec<&&Value> = real
-            .iter()
-            .filter(|b| {
-                pinned(root, b).is_some_and(|(k, v)| value.get(k).is_some_and(|got| got == v))
-            })
-            .collect();
-        let chosen = match (tagged.as_slice(), real.as_slice()) {
-            ([one], _) => Some(**one),
-            ([], [only]) if pinned(root, only).is_none() => Some(*only),
-            _ => None,
-        };
-        if let Some(branch) = chosen {
+        if let Some(branch) = branch_for(root, node, key, value) {
             walk(root, branch, value, path, out, depth + 1);
+        }
+    }
+    if let (Some(items), Some(of)) = (value.as_array(), node.get("items")) {
+        for (i, item) in items.iter().enumerate() {
+            walk(
+                root,
+                of,
+                item,
+                &joined(path, &i.to_string()),
+                out,
+                depth + 1,
+            );
         }
     }
     let Some(obj) = value.as_object() else {
@@ -458,7 +562,10 @@ fn walk(root: &Value, node: &Value, value: &Value, path: &str, out: &mut Gaps, d
             }
         }
     }
-    if node.get("additionalProperties") == Some(&Value::Bool(false)) {
+    let closed = ["additionalProperties", "unevaluatedProperties"]
+        .iter()
+        .any(|k| node.get(*k) == Some(&Value::Bool(false)));
+    if closed {
         for k in obj.keys() {
             if !props.is_some_and(|p| p.contains_key(k)) {
                 out.unknown.push(joined(path, k));
@@ -523,6 +630,26 @@ pub(crate) fn gap_refusal(found: &Gaps) -> rmcp::ErrorData {
             ticked(&found.unknown)
         ));
     }
+    for m in &found.misplaced {
+        let key = m.given.rsplit('.').next().unwrap_or(&m.given);
+        parts.push(match (m.home.as_str(), m.given.split_once('.')) {
+            ("", Some((outer, _))) if m.also_there => format!(
+                "Take `{key}` out of `{outer}`: it is already given next to it, and only that one counts."
+            ),
+            ("", Some((outer, _))) => format!("`{key}` goes next to `{outer}`, not inside it."),
+            (home, _) => format!("`{key}` goes inside `{home}`."),
+        });
+    }
+    for given in &found.unknown {
+        if let Some(key) = given.strip_prefix("call.")
+            && BESIDE_CALL_WHEN_SENDING.contains(&key)
+            && !found.misplaced.iter().any(|m| m.given == *given)
+        {
+            parts.push(format!(
+                "Leave `{key}` out here: only execute_action takes it, next to `call`."
+            ));
+        }
+    }
     for w in &found.wanted_from {
         parts.push(format!(
             "This tool takes `{}`, the id {} returned as `{}`; `{}` is a different id.",
@@ -534,6 +661,17 @@ pub(crate) fn gap_refusal(found: &Gaps) -> rmcp::ErrorData {
         "missing": found.missing,
         "unknown": found.unknown,
     });
+    if !found.misplaced.is_empty() {
+        data["belongs_at"] = found
+            .misplaced
+            .iter()
+            .map(|m| {
+                let key = m.given.rsplit('.').next().unwrap_or(&m.given);
+                (m.given.clone(), Value::String(joined(&m.home, key)))
+            })
+            .collect::<Map<String, Value>>()
+            .into();
+    }
     if !found.wanted_from.is_empty() {
         data["wanted_from"] = found
             .wanted_from
@@ -1701,6 +1839,227 @@ mod tests {
                     "call": {"kind": "bridge", "order": {"dest_chain": "mainnet", "input_token": "USDC"}}}),
         );
         assert_eq!(g, Gaps::default());
+    }
+
+    /// The two tools that take a `call`, each through its own arguments, as a real request is read.
+    #[cfg(feature = "write")]
+    fn read_by(tool: &str, call: &Value, beside: &Value) -> Result<(), rmcp::ErrorData> {
+        use crate::tools::write_tools::{ExecuteActionArgs, SimulateActionArgs};
+        use rmcp::handler::server::tool::{parse_json_object, schema_for_type};
+        let mut args = json!({"call": call});
+        if tool == "execute_action" {
+            args["sim_receipt"] = json!("r");
+            args["idempotency_key"] = json!("k");
+        }
+        let args = args.as_object_mut().unwrap();
+        args.extend(beside.as_object().unwrap().clone());
+        let (read, schema) = match tool {
+            "simulate_action" => (
+                parse_json_object::<SimulateActionArgs>(args.clone()).map(|_| ()),
+                schema_for_type::<SimulateActionArgs>(),
+            ),
+            "execute_action" => (
+                parse_json_object::<ExecuteActionArgs>(args.clone()).map(|_| ()),
+                schema_for_type::<ExecuteActionArgs>(),
+            ),
+            other => panic!("{other} takes a call: add it here"),
+        };
+        read.map_err(|e| name_every_gap(Err(e), Some(&schema), Some(args)).unwrap_err())
+    }
+
+    /// Every tool that takes a `call`, from the published list, so a new one can't be forgotten.
+    #[cfg(feature = "write")]
+    fn tools_with_a_call() -> Vec<String> {
+        crate::tools::Service::published_tools()
+            .into_iter()
+            .filter(|t| {
+                let schema = Value::Object((*t.input_schema).clone());
+                schema.pointer("/properties/call").is_some()
+            })
+            .map(|t| t.name.to_string())
+            .collect()
+    }
+
+    /// A Safe named inside the call was ignored, and the default Safe was used.
+    #[cfg(feature = "write")]
+    #[test]
+    fn a_field_in_the_wrong_place_is_refused_with_the_right_one() {
+        let tools = tools_with_a_call();
+        assert!(tools.len() >= 2, "{tools:?}");
+        let manage = json!({"kind": "manage_position", "mgmt_action": "a.b.C"});
+        let bridge = json!({"bridge_id": 3, "dest_chain": "base", "input_token": "USDC",
+            "output_token": "USDC", "amount": "5", "min_output": "5"});
+        for tool in &tools {
+            let refused = |call: &Value, beside: &Value| read_by(tool, call, beside).unwrap_err();
+            let mut call = manage.clone();
+            call["safe"] = json!("other");
+            // Also when the right place names a Safe too, the same or another: never weighed up.
+            for (beside, says) in [
+                (json!({}), "`safe` goes next to `call`, not inside it."),
+                (
+                    json!({"safe": "other"}),
+                    "Take `safe` out of `call`: it is already given next to it, and only that one counts.",
+                ),
+                (
+                    json!({"safe": "main"}),
+                    "Take `safe` out of `call`: it is already given next to it, and only that one counts.",
+                ),
+            ] {
+                let e = refused(&call, &beside);
+                assert_eq!(
+                    e.message,
+                    format!(
+                        "Nothing was done. It doesn't take `call.safe`; check the spelling against the tool's fields. {says}"
+                    )
+                );
+                let data = e.data.unwrap();
+                assert_eq!(data["unknown"], json!(["call.safe"]));
+                assert_eq!(data["belongs_at"], json!({"call.safe": "safe"}));
+            }
+            let mut order = bridge.clone();
+            order["safe"] = json!("other");
+            let e = refused(&json!({"kind": "bridge", "order": order}), &json!({}));
+            assert!(e.message.contains("`safe` goes next to `call`"), "{e:?}");
+            let e = refused(
+                &json!({"kind": "bridge", "order": bridge, "amount": "5"}),
+                &json!({}),
+            );
+            assert!(
+                e.message.contains("`amount` goes inside `call.order`"),
+                "{e:?}"
+            );
+            let e = refused(&manage, &json!({"mgmt_params": {}}));
+            assert!(
+                e.message.contains("`mgmt_params` goes inside `call`"),
+                "{e:?}"
+            );
+            let mut call = manage.clone();
+            call["target"] = json!("live");
+            let e = refused(&call, &json!({}));
+            assert!(e.message.contains("`target` goes next to `call`"), "{e:?}");
+            for key in BESIDE_CALL_WHEN_SENDING {
+                let mut call = manage.clone();
+                call[*key] = json!("x");
+                let e = refused(&call, &json!({}));
+                let says = match tool.as_str() {
+                    // The test's own request already has both.
+                    "execute_action" => format!("Take `{key}` out of `call`"),
+                    _ => format!("Leave `{key}` out here: only execute_action takes it"),
+                };
+                assert!(e.message.contains(&says), "{e:?}");
+            }
+            // Inside a swap's order, and inside a harvest's.
+            let mut order = json!({"swapper_id": 1, "input_token": "0x", "output_token": "0x",
+                "input_amount": "1", "min_output_amount": "1", "data": "0x"});
+            order["deadline"] = json!(1);
+            let e = refused(&json!({"kind": "swap", "order": order}), &json!({}));
+            assert!(e.message.contains("`call.order.deadline`"), "{e:?}");
+            let e = refused(
+                &json!({"kind": "harvest", "action": "a.b.C", "swap_orders": [order]}),
+                &json!({}),
+            );
+            assert!(e.message.contains("`call.swap_orders.0.deadline`"), "{e:?}");
+            // A field Orbit doesn't know anywhere is named, without a guess.
+            let e = refused(
+                &json!({"kind": "raw", "to": "0x", "data": "0x", "gas_limit": 1}),
+                &json!({}),
+            );
+            assert!(e.message.contains("`call.gas_limit`"), "{e:?}");
+            assert!(!e.message.contains("goes"), "{e:?}");
+        }
+    }
+
+    /// A call saved by an earlier version may carry such a field: saved calls are read as before.
+    #[cfg(feature = "write")]
+    #[test]
+    fn a_saved_call_with_an_extra_field_still_reads() {
+        for saved in [
+            r#"{"kind": "manage_position", "mgmt_action": "a.b.C", "safe": "other"}"#,
+            r#"{"kind": "bridge", "extra": 1, "order": {"bridge_id": 3, "dest_chain": "base",
+                "input_token": "USDC", "output_token": "USDC", "extra": 1}}"#,
+        ] {
+            serde_json::from_str::<crate::writes::CallSpec>(saved).unwrap();
+        }
+    }
+
+    /// Every `"call": {…}` written out in the docs and skills holds only fields the tools take.
+    /// The short form in the orbit-portfolio skill isn't JSON, so this doesn't read it.
+    #[cfg(feature = "write")]
+    #[test]
+    fn every_written_example_of_a_call_is_taken() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dirs = vec![root.join("docs"), root.join("skills")];
+        let mut files = vec![root.join("README.md")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "md") {
+                    files.push(path);
+                }
+            }
+        }
+        let schema = schemars::schema_for!(crate::writes::CallSpec).to_value();
+        let mut found = 0;
+        for file in files {
+            // The examples carry comments: `# …` to the end of a line, and `/* … */`.
+            let mut text = String::new();
+            for line in std::fs::read_to_string(&file).unwrap().lines() {
+                let line = line.split_once(" #").map_or(line, |(code, _)| code);
+                text.push_str(&match (line.split_once("/*"), line.split_once("*/")) {
+                    (Some((before, _)), Some((_, after))) => format!("{before}{after}"),
+                    _ => line.to_string(),
+                });
+                text.push('\n');
+            }
+            for (at, key) in text.match_indices("\"call\": {") {
+                let object = &text[at + key.len() - 1..];
+                let call = serde_json::Deserializer::from_str(object)
+                    .into_iter::<Value>()
+                    .next()
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+                let unknown = gaps(&schema, &call).unknown;
+                assert!(unknown.is_empty(), "{}: {unknown:?}", file.display());
+                found += 1;
+            }
+        }
+        assert!(found >= 2, "{found}");
+    }
+
+    /// Every kind of call still reads, with all the fields it has.
+    #[cfg(feature = "write")]
+    #[test]
+    fn a_whole_call_reads_as_before() {
+        let order = json!({"swapper_id": 1, "input_token": "0x", "output_token": "0x",
+            "input_amount": "1", "min_output_amount": "1", "data": "0x"});
+        for tool in &tools_with_a_call() {
+            for call in [
+                json!({"kind": "manage_position", "mgmt_action": "a.b.C",
+                    "mgmt_params": {"amount_to_deposit": "1", "safe": "0x"},
+                    "acct_action": "a.b.D", "acct_params": {}}),
+                json!({"kind": "harvest", "action": "a.b.C", "params": {"x": "1"},
+                    "swap_orders": [order]}),
+                json!({"kind": "swap", "quote_id": "q"}),
+                json!({"kind": "swap", "quote_id": null, "order": order}),
+                json!({"kind": "raw", "to": "0x", "data": "0x", "value": "0"}),
+                json!({"kind": "bridge", "order": {"bridge_id": 3, "dest_chain": "base",
+                    "recipient": null, "input_token": "USDC", "output_token": "USDC",
+                    "input_amount": "1", "min_output_amount": "1",
+                    "fill_deadline_offset_s": 1, "cctp_finality": "fast"}}),
+                json!({"kind": "bridge", "order": {"bridge_id": 3, "dest_chain": "base",
+                    "input_token": "USDC", "output_token": "USDC", "amount": "1",
+                    "amount_raw": "1", "min_output": "1", "min_output_raw": "1"}}),
+            ] {
+                read_by(tool, &call, &json!({"safe": "main"}))
+                    .unwrap_or_else(|e| panic!("{call}: {e:?}"));
+                // What Orbit writes for this call reads too.
+                let written: crate::writes::CallSpec = serde_json::from_value(call).unwrap();
+                let written = serde_json::to_value(written).unwrap();
+                read_by(tool, &written, &json!({})).unwrap_or_else(|e| panic!("{written}: {e:?}"));
+            }
+        }
     }
 
     fn parse_failure() -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {

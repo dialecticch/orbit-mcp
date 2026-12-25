@@ -253,9 +253,17 @@ pub fn verify_quote(
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     Pending,
+    /// Relay waits for the deposit. On its way like `Pending`, but no sign that
+    /// Relay is working on it: an address that doesn't know the request may
+    /// answer the same.
+    #[serde(rename = "pending")]
+    Waiting,
     Delivered,
     Refunded,
+    /// Relay says it failed. Not the end: Relay can still try again or refund it.
     Failed,
+    /// It failed, and so did the refund: Relay does nothing more on its own.
+    FailedForGood,
     Unknown,
 }
 
@@ -281,10 +289,21 @@ pub fn delivery(body: &Value) -> Delivery {
     match body["status"].as_str() {
         Some("success") => Delivery::Delivered,
         Some("refund" | "refunded") => Delivery::Refunded,
+        Some("failure" | "failed") if refund_failed(body) => Delivery::FailedForGood,
         Some("failure" | "failed") => Delivery::Failed,
-        Some("pending" | "waiting" | "delayed" | "submitted") => Delivery::Pending,
+        Some("waiting") => Delivery::Waiting,
+        Some("pending" | "depositing" | "delayed" | "submitted") => Delivery::Pending,
         _ => Delivery::Unknown,
     }
+}
+
+/// Relay names why it couldn't refund. It writes "N/A" or `null` when no refund failed; anything
+/// that isn't words says nothing. The reason itself is never shown.
+fn refund_failed(body: &Value) -> bool {
+    body["refundFailReason"]
+        .as_str()
+        .map(str::trim)
+        .is_some_and(|why| !why.is_empty() && !why.eq_ignore_ascii_case("n/a"))
 }
 
 /// A test build (acceptance-fixtures, or unit tests) may reach a plain-http loopback stand-in; any
@@ -723,10 +742,25 @@ mod tests {
         }
         for s in ["failure", "failed"] {
             assert_eq!(delivery(&json!({"status": s})), Delivery::Failed);
+            for (why, then) in [
+                (json!("N/A"), Delivery::Failed),
+                (json!(null), Delivery::Failed),
+                (json!(" "), Delivery::Failed),
+                (json!(7), Delivery::Failed),
+                (json!("AMOUNT_TOO_LOW_TO_REFUND"), Delivery::FailedForGood),
+            ] {
+                assert_eq!(
+                    delivery(&json!({"status": s, "refundFailReason": why})),
+                    then,
+                    "{why}"
+                );
+            }
         }
-        for s in ["pending", "waiting", "delayed", "submitted"] {
+        for s in ["pending", "depositing", "delayed", "submitted"] {
             assert_eq!(delivery(&json!({"status": s})), Delivery::Pending);
         }
+        assert_eq!(delivery(&json!({"status": "waiting"})), Delivery::Waiting);
+        assert_eq!(json!(Delivery::Waiting), json!("pending"), "shown alike");
         assert_eq!(delivery(&json!({})), Delivery::Unknown);
         assert_eq!(delivery(&json!({"status": "unknown"})), Delivery::Unknown);
         assert_eq!(delivery(&json!({"status": "SUCCESS!"})), Delivery::Unknown);
@@ -772,7 +806,7 @@ mod tests {
         assert_eq!(asked.lock().unwrap()[0], request().body());
         assert!(verify_quote(&body, &request(), &[DEPOSIT]).is_ok());
         let s = status(&format!("{base}/"), REQUEST_ID).await.unwrap();
-        assert_eq!(delivery(&s), Delivery::Pending);
+        assert_eq!(delivery(&s), Delivery::Waiting);
         assert!(quote(&format!("{base}/nothing"), &request()).await.is_err());
     }
 }

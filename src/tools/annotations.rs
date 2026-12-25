@@ -78,6 +78,8 @@ pub const EFFECTS: &[(&str, Effect)] = &[
     ("cancel_unresolved_send", Broadcast),
     // A country update for the current plan (billing records it).
     ("change_country", LocalWrite),
+    // Saved readings and local records; it changes nothing. A token given by symbol may be looked up.
+    ("check_move", Read),
     ("check_now", Broadcast),
     // check_root, get_cctp_attestation, get_module_events, get_module_state,
     // get_proof and list_owner_functions are makinax_surface::ALLOW.

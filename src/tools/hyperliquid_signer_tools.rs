@@ -1753,7 +1753,8 @@ impl Service {
                 .filter(|a| orbit.contains(a))
                 .collect();
             if !listed.is_empty() && self.declined_key_listed_since(machine, cfg.safe, listed) {
-                let _ = crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engage();
+                let _ =
+                    crate::hl_agent::LocalStop::for_safe(&state_dir, cfg.safe).engage_declined();
             }
         }
         // A step naming a key Hyperliquid already lists has nothing left to do.

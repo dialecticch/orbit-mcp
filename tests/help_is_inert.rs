@@ -292,3 +292,66 @@ fn every_dispatched_subcommand_has_its_own_help() {
         "these commands are dispatched but `orbit-mcp --help` never names them: {unlisted:?}"
     );
 }
+
+/// Every file below `dir`, with its content.
+#[cfg(feature = "write")]
+fn tree(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(tree(&p));
+        } else {
+            out.insert(p.clone(), std::fs::read(&p).unwrap());
+        }
+    }
+    out
+}
+
+/// A link made by a command that ends right away can never be answered. From a shell
+/// `portal_link` refuses before it reads the config or the state folder, so an open link stays.
+#[cfg(feature = "write")]
+#[test]
+fn portal_link_from_a_shell_makes_no_link_and_leaves_an_open_one() {
+    // The config loads and the store holds no curator key: a build without the refusal gets as
+    // far as the tool, but never to the network.
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("xdg/orbit");
+    let state = home.path().join(".orbit");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[mcp]\nmode = \"read-write\"\n[owner]\nenabled = false\n\
+         [rpc_urls]\nbase = \"http://127.0.0.1:9\"\n\
+         [safes.test]\nchain = \"base\"\ndefault_context = true\n\
+         safe = \"0x0000000000000000000000000000000000000a11\"\n\
+         module = \"0x0000000000000000000000000000000000000b22\"\n",
+    )
+    .unwrap();
+    std::fs::write(state.join("portal-code.json"), "an open link").unwrap();
+    let before = tree(home.path());
+
+    for args in [&["portal_link"][..], &["call", "portal_link"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_orbit-mcp"))
+            .args(args)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("xdg"))
+            .env_remove("ORBIT_STATE_DIR")
+            .stdin(Stdio::null())
+            .output()
+            .expect("binary spawns");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}: nothing to pass on");
+        assert!(
+            stderr.contains(
+                "A link made this way can't work, because this command ends right away. Call \
+                 `portal_link` as a tool of the Orbit your app keeps running. If your app doesn't \
+                 show that tool, ask the person to restart Orbit in the app, then try again."
+            ),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(tree(home.path()), before, "{args:?}: nothing was touched");
+    }
+}

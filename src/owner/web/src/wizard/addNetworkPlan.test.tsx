@@ -144,12 +144,29 @@ it('a refused approval reads the plan again and waits for a new click',async()=>
  expect(storage.has(consentKey)).toBe(false);
  expect(navigatedToHyperEvm()).toBe(false);
  expect(planCalls().length).toBeGreaterThanOrEqual(2);
- expect(text()).toContain('Your fees changed. Check them, then add again.');
+ expect(text()).toContain('The plan changed.');expect(text()).not.toContain('Your fees changed');
  fetchMock.mockImplementation(async()=>new Response(JSON.stringify(plan({digest:NEW,status:'active',approved:true}))));
  await act(async()=>{button('Add HyperEVM')!.props.onClick();});
  for(let i=0;i<3;i++)await act(async()=>{await new Promise(r=>setTimeout(r,0));});
  const all=approvals(fetchMock),last=all[all.length-1] as unknown as [string,RequestInit];
  expect(JSON.parse(String(last[1].body))).toEqual({digest:NEW});
+});
+// The line under Add gives the reason Orbit gave, and never claims more than is known.
+it.each([
+ [409,{error:'This spending plan has expired, so nothing more is sent under it. Review a new one.'},'This spending plan has expired, so nothing more is sent under it. Review a new one.'],
+ [503,{error:'Orbit isn\'t ready yet. Try again in a moment.'},'Orbit isn\'t ready yet. Try again in a moment.'],
+ [401,{error:'raw access detail'},'This couldn’t be approved. Nothing was changed. Check the details and try again.'],
+ [400,{},'This couldn’t be approved. Nothing was changed. Check the details and try again.'],
+ [500,{},'This couldn’t be approved. Check the details and try again.'],
+])('a refused Add (%s) says why',async(status,body,line)=>{
+ vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify(body),{status})));
+ await mount(async()=>plan());
+ await act(async()=>{button('Add HyperEVM')!.props.onClick();});
+ for(let i=0;i<3;i++)await act(async()=>{await new Promise(r=>setTimeout(r,0));});
+ expect(text()).toContain(line);
+ expect(text()).not.toContain('Your fees changed');expect(text()).not.toContain('raw access detail');
+ if(status===500)expect(text()).not.toContain('Nothing was changed');
+ expect(storage.has(consentKey)).toBe(false);expect(navigatedToHyperEvm()).toBe(false);
 });
 // Sending gas yourself is the go-ahead, so the button says that setup then starts by itself.
 it('says that adding starts by itself once the gas arrives',async()=>{
@@ -162,7 +179,8 @@ it('a network error on Add says Orbit couldn’t be reached',async()=>{
  await mount(async()=>plan());
  await act(async()=>{button('Add HyperEVM')!.props.onClick();});
  for(let i=0;i<3;i++)await act(async()=>{await new Promise(r=>setTimeout(r,0));});
- expect(text()).toContain('Orbit couldn’t be reached. Nothing was approved; try again.');
+ expect(text()).toContain('Orbit couldn’t be reached. Try again.');
+ expect(text()).not.toContain('Nothing was approved');
  expect(text()).not.toContain('Your fees changed');
  expect(navigatedToHyperEvm()).toBe(false);
 });

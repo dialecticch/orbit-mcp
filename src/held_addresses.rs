@@ -82,6 +82,11 @@ impl HeldAddresses {
         }
     }
 
+    /// Every one of them, held or configured as a role.
+    pub fn all(&self) -> BTreeSet<Address> {
+        self.held.union(&self.roles).copied().collect()
+    }
+
     pub fn contains(&self, address: Address) -> bool {
         self.held.contains(&address) || self.roles.contains(&address)
     }

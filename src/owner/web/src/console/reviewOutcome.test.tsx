@@ -5,13 +5,14 @@ import {afterEach,expect,it,vi} from 'vitest';
 // The page always has a window; this test runs in node, so give it one to carry the signed event.
 if(typeof window==='undefined')vi.stubGlobal('window',new EventTarget());
 const decide=vi.hoisted(()=>vi.fn());
-vi.mock('../api',()=>({decideReview:decide,resetLossLimit:vi.fn()}));
+const list=vi.hoisted(()=>vi.fn());
+vi.mock('../api',()=>({decideReview:decide,resetLossLimit:vi.fn(),getNeedsYou:list}));
 import {clearReviewHolds} from './reviewHold';
 import {REVIEW_READING_RETRY,APPROVE_UNCONFIRMED,DECIDE_FAILED,REVIEW_DROPPED,REVIEW_NOT_SENT,REVIEW_REVERTED,REVIEW_OUTCOME_UNKNOWN,REVIEW_SENT_UNCONFIRMED,REVIEW_SENDING,ReviewActions,reviewRefusedLine} from './NeedsYouList';
 import {OWNER_SIGNED_EVENT} from '../ownerSign';
 
 let view:ReactTestRenderer|undefined;
-afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;decide.mockReset();clearReviewHolds();});
+afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;decide.mockReset();list.mockReset();clearReviewHolds();});
 const refused=(status:number,body:unknown)=>Object.assign(new Error('x'),{status,body});
 const flush=async()=>{for(let i=0;i<3;i++)await act(async()=>{await new Promise(r=>setTimeout(r,0));});};
 const said=(role:string)=>view!.root.findAll(n=>n.props.role===role).map(n=>n.children.join(''));
@@ -54,7 +55,7 @@ it('an approval that failed with no code, or no answer at all, never says try ag
  expect(said('alert')).toEqual([APPROVE_UNCONFIRMED]);
 });
 it('a refusal that may pass on a retry keeps today’s line',async()=>{
- decide.mockRejectedValue(refused(422,{approved:false,code:'service_busy',retry:true,error:'busy'}));
+ decide.mockRejectedValue(refused(422,{approved:false,code:'service_busy',retry:true,review:'pending',error:'busy'}));
  await open(); await press(); await flush();
  expect(said('alert')).toEqual([DECIDE_FAILED]);
 });
@@ -109,7 +110,7 @@ it('another limit, and a refusal with no clause, never say try again',async()=>{
  await open(); await press(); await flush();
  expect(said('alert')).toEqual([reviewRefusedLine('it would go over one of your limits')]);
  await act(async()=>view?.unmount());
- decide.mockRejectedValue(refused(422,{approved:false,code:'other',retry:false,error:'x'}));
+ decide.mockRejectedValue(refused(422,{approved:false,code:'refused:amount',retry:false,error:'x'}));
  await open(); await press(); await flush();
  expect(said('alert')).toEqual([REVIEW_NOT_SENT]);
  expect(said('alert').join(' ')).not.toContain('try again');

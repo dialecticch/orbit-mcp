@@ -3075,7 +3075,10 @@ async fn a_loss_check_hold_is_listed_and_the_owner_reset_lifts_only_the_holds() 
 /// Console actions the page names on purpose although the console does not
 /// serve them, each with the reason. An entry here must still be named by the
 /// page and must not be served (both asserted), so the list cannot go stale.
-const PAGE_NAMES_NOT_ON_THE_CONSOLE: &[(&str, &str)] = &[];
+const PAGE_NAMES_NOT_ON_THE_CONSOLE: &[(&str, &str)] = &[(
+    "end_plan_gas_transfer",
+    "an owner route of its own, so no agent tool can call it",
+)];
 
 /// Where the page hands a console action name on without spelling it: the
 /// helpers themselves and the places that forward a caller's name. Every
@@ -3093,8 +3096,13 @@ const CONSOLE_NAME_FORWARDERS: &[(&str, &str)] = &[
 
 /// The files that build `/api/console/${name}` from a variable, each the home
 /// of a helper the scan reads calls to: `consoleCall` / `consoleCallRaw`, and
-/// the setup transport's `tool`.
-const CONSOLE_PATH_BUILDERS: &[&str] = &["api.ts", "wizard/productionSetupTransport.ts"];
+/// the setup transport's `tool`. `transport.ts` calls nothing: it compares a request's path with
+/// the names in its own `PATIENT_READS`.
+const CONSOLE_PATH_BUILDERS: &[&str] = &[
+    "api.ts",
+    "transport.ts",
+    "wizard/productionSetupTransport.ts",
+];
 
 /// The first argument of a call whose name ends at `open` (the byte after the
 /// helper's name): skips a type argument list (nested `<…>`, and the parens
@@ -3476,6 +3484,8 @@ fn every_post_is_owner_signed_unless_listed_as_token_only() {
         "/api/owner/renewal-consent",
         // Runs agent tools, which apply their own class-A gates.
         "/api/console/{action}",
+        // Only ever stops Orbit from sending gas to a network; handing it back needs the plan's approval.
+        "/api/console/end_plan_gas_transfer",
         // Pause and resume: the agent can resume itself from chat, so gating the page adds nothing.
         "/api/owner/agent",
         "/api/owner/agent/onchain",
@@ -3996,7 +4006,7 @@ async fn only_the_owner_lets_orbit_use_its_hyperliquid_key_again() {
         time_ms: 5,
     };
     // An alert that stopped Orbit's key, as the monitor leaves it.
-    stop.engage().unwrap();
+    stop.engage_for_alert().unwrap();
     let mut w = orbit_mcp::hl_monitor::Watch {
         machine: "demo".into(),
         foreign: vec![foreign.clone()],

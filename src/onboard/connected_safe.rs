@@ -40,6 +40,11 @@ pub const NOT_CONFIRMED_NEXT: &str = "Tell the user: Orbit can't confirm that th
      and don't ask them to fund it. If they want to use Orbit, offer Quick Setup, which creates a \
      new wallet they control.";
 
+/// The way out, for the agent. Only the user knows whether the wallet is theirs.
+pub const OUT_FIRST: &str = "Ask the user whether the wallet is theirs. If it isn't, offer to take \
+     it out of Orbit on this device before they pay for a new one: configure_safe with this wallet \
+     and disconnect=true. The wallet itself stays as it is.";
+
 /// The network couldn't be read, so nothing was saved.
 pub const UNREADABLE: &str = "Orbit couldn't read this wallet on the network just now, so it \
      didn't connect it and nothing was saved. Try again in a few minutes. A wallet created in the \
@@ -181,6 +186,27 @@ fn stands(settings: &Settings, mark: &Mark) -> bool {
     judge(settings, mark.chain_id, mark.safe, &mark.owners) != Ownership::Known
 }
 
+/// Whether this install set the Safe up, or began to: permissions of its own, a permission update,
+/// or a setup record. A setup record that can't be read is an error.
+pub fn set_up_here(settings: &Settings, name: &str, cfg: &MachineConfig) -> Result<bool, String> {
+    let state = settings.state_dir();
+    let records = super::quick_setup::Store::new(state.join("quick-setup"));
+    Ok(cfg.rootfile.is_some()
+        || !super::root_update::setup_record_absent(&state, name)
+        || records.set_up_here(&cfg.chain, cfg.safe)?
+        || records.module_recorded_for(&cfg.chain, cfg.safe)?)
+}
+
+/// What the agent does next about a marked wallet. Before any limits were signed it can be taken
+/// out again, which is better offered before the user pays for a new one.
+pub fn not_confirmed_next(before_any_limits: bool) -> String {
+    if before_any_limits && cfg!(feature = "write") {
+        format!("{NOT_CONFIRMED_NEXT} {OUT_FIRST}")
+    } else {
+        NOT_CONFIRMED_NEXT.to_string()
+    }
+}
+
 /// This Safe's mark: `None` when it has none, `Some(None)` when it can't be read.
 fn read_mark(settings: &Settings, cfg: &MachineConfig) -> Option<Option<Mark>> {
     if cfg.safe.is_zero() {
@@ -221,12 +247,12 @@ pub async fn approval_keys(
 }
 
 /// Take back every request for money from a finished status about a marked Safe.
-pub fn hold_status(body: &mut serde_json::Value) {
+pub fn hold_status(body: &mut serde_json::Value, before_any_limits: bool) {
     body["ownership_not_confirmed"] = serde_json::json!(true);
     body["ready"] = serde_json::json!(false);
     body["disposition"] = serde_json::json!("ownership_not_confirmed");
     body["summary"] = serde_json::json!(NOT_CONFIRMED);
-    body["next"] = serde_json::json!(NOT_CONFIRMED_NEXT);
+    body["next"] = serde_json::json!(not_confirmed_next(before_any_limits));
     if let Some(map) = body.as_object_mut() {
         map.remove("completion");
     }
@@ -261,6 +287,7 @@ pub const MONEY_REQUESTS: &[&str] = &[
     "fund the safe",
     "fund this safe",
     "needs a little hype",
+    "needs more funds for the network fee",
     "needs more usdc",
     "to the safe, then refill",
 ];
@@ -281,7 +308,7 @@ const SHORT_ADDRESS_IN: &[&str] = &[
 ];
 
 /// The short form the paired page shows.
-fn short(address: &str) -> String {
+pub(crate) fn short(address: &str) -> String {
     format!("{}\u{2026}{}", &address[..6], &address[address.len() - 4..])
 }
 

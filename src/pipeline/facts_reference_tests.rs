@@ -393,12 +393,12 @@ async fn a_mode_read_at_latest_that_differs_from_the_confirmed_mode_is_refused()
         .unwrap();
 }
 
-/// `policy_for` confirms the facts (and so the mode) BEFORE it picks the governing mandate by mode.
+/// `policy_with`, the body of `policy_for`, confirms the facts (and so the mode) BEFORE it picks the governing mandate by mode.
 #[test]
 fn the_mode_is_confirmed_before_the_mandate_is_chosen() {
     const SRC: &str = include_str!("mod.rs");
     let prod = SRC.split("\n#[cfg(test)]\nmod ").next().unwrap_or(SRC);
-    let start = prod.find("pub async fn policy_for(").unwrap();
+    let start = prod.find("\nasync fn policy_with(").unwrap();
     let body = &prod[start..];
     let gather = body
         .find("gather_facts(ctx, machine, cfg, call, built, sim, dev)")

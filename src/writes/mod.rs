@@ -1,7 +1,9 @@
 pub mod build;
 #[cfg(feature = "write")]
 pub mod cancel;
+pub(crate) mod cancel_follow;
 pub mod corewriter;
+pub(crate) mod earlier_top_up;
 pub mod execute;
 pub mod fork;
 pub mod fork_check;
@@ -11,6 +13,9 @@ pub mod fork_proxy;
 pub mod fork_readiness;
 pub mod in_words;
 pub mod nonce_slot;
+#[cfg(feature = "write")]
+pub(crate) mod open_like;
+pub(crate) mod sent_words;
 /// Re-exported from `makinax::ext::sim::gas`.
 pub mod gas {
     pub use makinax::ext::GasBudget;
@@ -27,6 +32,11 @@ pub mod operator_native;
 pub mod protection_budget;
 pub mod protection_first;
 pub mod receipt_window;
+#[cfg(feature = "write")]
+pub(crate) mod replace_send;
+pub(crate) mod same_number;
+pub(crate) mod signed_hash;
+pub(crate) mod take_number;
 // A Safe's Merkl rewards claim, filled into a `MerklClaimData` leaf.
 pub mod reward_claim;
 pub mod run_on;
@@ -104,7 +114,7 @@ mod tests {
         );
         assert_eq!(prod.matches("deadline.remaining(),").count(), 2);
         assert!(prod.contains("stall_refusal(\"simulate_action\""));
-        assert!(prod.contains("stall_refusal(\"execute_action\""));
+        assert!(prod.contains("execute_stall_refusal(&machine, &idempotency_key, sent, &stall)"));
         assert!(
             prod.contains("\"code\": \"evaluation_timeout\""),
             "the refusal must be TYPED, not a bare string a caller has to parse"

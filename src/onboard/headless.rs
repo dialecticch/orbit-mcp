@@ -52,6 +52,14 @@ pub struct Presentation {
     safe: Option<String>,
 }
 
+impl Presentation {
+    /// Until when it can be answered, in unix seconds: the same bound [`PresentationStore::recall`]
+    /// refuses at.
+    pub fn valid_until(&self) -> i64 {
+        self.shown_unix + ttl_for(&self.subject).as_secs() as i64
+    }
+}
+
 /// How long a presentation is signable. Bounded: a paste against an older presentation is refused
 /// by name (stale), because the pending state may have moved.
 pub const PRESENTATION_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);

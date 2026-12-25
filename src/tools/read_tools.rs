@@ -42,6 +42,17 @@ fn parse_portfolio_tokens(
     Ok(out)
 }
 
+/// Connected, confirmed as the user's, and not set up with Orbit.
+fn wallet_not_set_up(
+    settings: &crate::settings::Settings,
+    name: &str,
+    cfg: &crate::settings::MachineConfig,
+    status: Option<&crate::portfolio::poller::PollStatus>,
+) -> bool {
+    !crate::onboard::connected_safe::not_confirmed(settings, name)
+        && crate::portfolio::poller::not_set_up(settings, status, cfg)
+}
+
 /// `global.nav.per_safe[].nav` says the same headline as that Safe's
 /// `safes[]` entry and the fleet `global.nav.amount` (Hyperliquid included).
 /// The EVM-only figure the roll-up summed stays beside it as `evm_nav`,
@@ -197,7 +208,7 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. Lists configured safes with chain, chain_id (the EIP-155 number every expected_chain_id takes), Safe address, module address, and rootfile source. module_pending_in_owner_batch true: the module is created by the owner's setup approval and Orbit has not seen it yet, so module reads answer not yet until the owner executes that batch."
+        description = "READ. Lists configured safes with chain, chain_id (the EIP-155 number every expected_chain_id takes), Safe address, module address, and rootfile source. module_pending_in_owner_batch true: the module is created by the owner's setup approval and Orbit has not seen it yet, so module reads answer not yet until the owner executes that batch. not_set_up true: the wallet is connected but not set up with Orbit, so Orbit can't send from it. Without the field that isn't known."
     )]
     pub(crate) async fn list_safes(
         &self,
@@ -208,6 +219,47 @@ impl Service {
         ))]))
     }
 
+    /// The connected wallets that aren't set up, which every total leaves out. Local only. A Safe
+    /// that another name here has set up is in the total.
+    pub(crate) fn left_out_wallets(&self) -> Vec<crate::portfolio::left_out::LeftOut> {
+        let settings = self.settings();
+        let statuses = self.inner.poll_status.lock().unwrap().clone();
+        let out = |name: &String, m: &crate::settings::MachineConfig| {
+            wallet_not_set_up(&settings, name, m, statuses.get(name))
+        };
+        let same = |a: &crate::settings::MachineConfig, b: &crate::settings::MachineConfig| {
+            a.safe == b.safe
+                && crate::chain::chain_id_for(&a.chain) == crate::chain::chain_id_for(&b.chain)
+        };
+        settings
+            .machines
+            .iter()
+            .filter(|(name, m)| out(name, m))
+            .filter(|(_, m)| {
+                let mut twins = settings.machines.iter().filter(|(_, o)| same(o, m));
+                twins.all(|(n, o)| out(n, o))
+            })
+            .map(|(name, m)| {
+                let look = statuses.get(name).and_then(|s| s.left_out_look.as_ref());
+                crate::portfolio::left_out::LeftOut::not_set_up(
+                    name,
+                    crate::safe_labels::get(&settings.state_dir(), m),
+                    m,
+                    look,
+                )
+            })
+            .collect()
+    }
+
+    /// What Orbit's own records say about transfers without a known outcome, by wallet name.
+    pub(crate) fn transfer_checks(
+        &self,
+    ) -> BTreeMap<String, crate::bridges::transfer_check::TransferCheck> {
+        let settings = self.settings();
+        let store = self.inner.indexer.lock().unwrap();
+        crate::bridges::transfer_check::transfer_checks(&store, &settings)
+    }
+
     /// The `list_safes` rows. `hide_placeholder`: the agent's tool shows no
     /// address for `init`'s zero placeholder and says no Safe is set up yet.
     /// The owner page (`ConsoleAction::ListSafes`) keeps the zero string,
@@ -216,6 +268,7 @@ impl Service {
         let settings = self.settings();
         let libraries = self.libraries();
         let state_dir = settings.state_dir();
+        let statuses = self.inner.poll_status.lock().unwrap().clone();
         let mut out = Vec::new();
         for (name, m) in &settings.machines {
             let lib = libraries.get(name);
@@ -229,6 +282,7 @@ impl Service {
             let not_confirmed = crate::onboard::connected_safe::not_confirmed(&settings, name);
             out.push(MachineListEntry {
                 ownership_not_confirmed: not_confirmed,
+                not_set_up: wallet_not_set_up(&settings, name, m, statuses.get(name)),
                 module_pending_in_owner_batch,
                 display_name: crate::safe_labels::get(&settings.state_dir(), m),
                 name: name.clone(),
@@ -609,7 +663,13 @@ impl Service {
             let configured = self.settings().machines.clone();
             let mut unique: BTreeMap<(String, alloy::primitives::Address), Vec<String>> =
                 BTreeMap::new();
+            // A connected wallet that isn't set up has nothing Orbit can value: named beside the
+            // total, never a failed read. A second name with a module still reads the Safe.
+            let left_out = self.left_out_wallets();
             for (name, cfg) in &configured {
+                if left_out.iter().any(|l| l.safe == *name) {
+                    continue;
+                }
                 let chain_key = crate::chain::chain_id_for(&cfg.chain)
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| crate::kit_chain::canonicalize(&cfg.chain));
@@ -825,6 +885,18 @@ impl Service {
                     }
                 }
             }
+            let checks = self.transfer_checks();
+            let mut checked = Vec::new();
+            for doc in &mut docs {
+                let names = doc["aliases"].as_array().into_iter().flatten();
+                let names: Vec<&str> = names.filter_map(|n| n.as_str()).collect();
+                let Some(check) = names.iter().filter_map(|n| checks.get(*n)).max().copied() else {
+                    continue;
+                };
+                let shown = doc["display_name"].as_str().or(names.first().copied());
+                checked.push((shown.unwrap_or_default().to_owned(), check));
+                doc["transfer_check"] = serde_json::json!(check);
+            }
             // The cross-safe roll-up. Built only from the safes that
             // actually answered, and it SAYS which ones did not: a global NAV
             // that quietly omits an unreachable sibling would be a wrong
@@ -853,6 +925,15 @@ impl Service {
             #[cfg(not(feature = "write"))]
             let fleet = None;
             let mut global = crate::portfolio::exposure::roll_up(&inputs, fleet);
+            // Every wallet left out: a sum over nothing is no total, and never zero.
+            let no_total = !left_out.is_empty() && ok_docs.is_empty() && failed.is_empty();
+            if no_total {
+                global.nav.amount = crate::portfolio::exposure::UNVERIFIABLE.into();
+                global.nav.conservative = crate::portfolio::exposure::UNVERIFIABLE.into();
+                global
+                    .warnings
+                    .push(crate::portfolio::left_out::NO_TOTAL.into());
+            }
             if !failed.is_empty() {
                 global.nav.amount = crate::portfolio::exposure::UNVERIFIABLE.into();
                 global.nav.conservative = crate::portfolio::exposure::UNVERIFIABLE.into();
@@ -888,7 +969,7 @@ impl Service {
             let allocation = crate::portfolio::chain_allocation::build(
                 &allocation_inputs,
                 args.fresh,
-                failed.is_empty(),
+                failed.is_empty() && !no_total,
                 chrono::Utc::now().timestamp(),
                 core_fold,
             );
@@ -920,6 +1001,12 @@ impl Service {
             if !orders.is_empty() {
                 global["hyperliquid_open_orders"] = serde_json::json!(orders);
             }
+            let unread = crate::reads::hypercore::orders_unread(&core_accounts);
+            if !unread.is_empty() {
+                global["hyperliquid_open_orders_not_read"] = serde_json::json!(unread);
+            }
+            let closed = self.closed_perps(&core_accounts, &perp_stops);
+            closed.put(&mut global);
             let waiting = self.waiting_stop_losses(&core_accounts);
             if !waiting.is_empty() {
                 global["waiting_stop_losses"] = serde_json::json!(waiting);
@@ -944,7 +1031,22 @@ impl Service {
                 global["partial"] = serde_json::json!(true);
                 global["stalled_safes"] = serde_json::json!(late);
             }
+            if no_total {
+                global["sleeves"] = serde_json::Value::Null;
+                global["value_note"] = serde_json::json!(crate::portfolio::left_out::NO_TOTAL);
+                summary = vec![crate::portfolio::left_out::NO_TOTAL.into()];
+            }
+            let gaps = left_out.iter().filter(|l| l.leaves_a_gap());
+            let gaps: Vec<String> = gaps.map(|l| l.sentence()).collect();
+            if !gaps.is_empty() {
+                global["partial"] = serde_json::json!(true);
+                summary.extend(gaps);
+            }
+            summary.extend(crate::bridges::transfer_check::sentences(&checked));
             global["summary"] = serde_json::json!(summary);
+            if !left_out.is_empty() {
+                global["left_out"] = serde_json::json!(left_out);
+            }
             if !core_accounts.is_empty() {
                 global["core"] = serde_json::json!({
                     "counted_usd": crate::portfolio::Signed::sum([hl.spot, hl.perps]).humanize(18),
@@ -1020,6 +1122,12 @@ impl Service {
             if !orders.is_empty() {
                 encoded["hyperliquid_open_orders"] = serde_json::json!(orders);
             }
+            let unread = crate::reads::hypercore::orders_unread(&core_accounts);
+            if !unread.is_empty() {
+                encoded["hyperliquid_open_orders_not_read"] = serde_json::json!(unread);
+            }
+            let closed = self.closed_perps(&core_accounts, &perp_stops);
+            closed.put(&mut encoded);
             let waiting = self.waiting_stop_losses(&core_accounts);
             if !waiting.is_empty() {
                 encoded["waiting_stop_losses"] = serde_json::json!(waiting);
@@ -1242,6 +1350,15 @@ impl Service {
             .map(parse_ts_arg)
             .transpose()?
             .unwrap_or(now);
+        let page = super::paged_answer::events_cursor(args.cursor.as_deref(), &machine)?;
+        if page.is_some() && args.view.as_deref() != Some("events") {
+            return Err(McpError::invalid_params(
+                "`cursor` goes with view=\"events\".",
+                None,
+            ));
+        }
+        // A later page keeps the first one's window.
+        let (from, to) = page.as_ref().map_or((from, to), |p| (p.since, p.at));
         // Expose how far event sync has progressed: a missing
         // recent event is distinguishable from a not-yet-synced one.
         let synced_through_block = self
@@ -1264,6 +1381,16 @@ impl Service {
                 } else {
                     vec![machine.clone()]
                 };
+                // A later page starts where the last one ended, so more is read for it.
+                let per_safe = if page.is_some() {
+                    super::paged_answer::EVENTS_READ
+                } else {
+                    501
+                };
+                let event_id = |e: &crate::indexer::store::EventRow| {
+                    format!("{}:{}:{}", e.machine, e.tx_hash, e.log_index)
+                };
+                let mut cut_off = None::<i64>;
                 let mut events = Vec::new();
                 let mut per_safe_checkpoints = serde_json::Map::new();
                 let retention = crate::indexer::integrity::effective_retention(
@@ -1290,13 +1417,15 @@ impl Service {
                             .flatten()
                             .map_or(0, |b| b.min(from_block));
                     }
-                    events.extend(
-                        guard
-                            .events_in_window_latest(name, from_block, to_block, from, to, 501)
-                            .map_err(|e| {
-                                McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
-                            })?,
-                    );
+                    let read = guard
+                        .events_in_window_latest(name, from_block, to_block, from, to, per_safe)
+                        .map_err(|e| {
+                            McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
+                        })?;
+                    if page.is_some() && read.len() == per_safe {
+                        cut_off = cut_off.max(read.last().map(|e| e.ts_unix.unwrap_or(0)));
+                    }
+                    events.extend(read);
                     per_safe_checkpoints.insert(
                         name.clone(),
                         serde_json::json!(guard.checkpoint(name).ok().flatten()),
@@ -1330,7 +1459,15 @@ impl Service {
                         .unwrap_or_else(|| format!("safe:{}", event.machine));
                     seen.insert((identity, event.tx_hash.clone(), event.log_index))
                 });
-                let truncated = events.len() > 500;
+                if let Some(page) = &page {
+                    events = super::paged_answer::after(events, &page.id, event_id)?;
+                }
+                // Where one Safe's events weren't all read, the others' older ones would hide the
+                // gap: the list ends there for every Safe.
+                if let Some(end) = cut_off {
+                    events.retain(|e| e.ts_unix.unwrap_or(0) > end);
+                }
+                let truncated = events.len() > 500 || cut_off.is_some();
                 events.truncate(500);
                 let items: Vec<serde_json::Value> = events
                     .iter()
@@ -1339,7 +1476,7 @@ impl Service {
                         serde_json::json!({
                             "safe": e.machine,
                             "log_index": e.log_index,
-                            "id": format!("{}:{}:{}", e.machine,e.tx_hash,e.log_index),
+                            "id": event_id(e),
                             "activity": crate::activity::describe_event(&e.kind,&payload,&e.tx_hash),
                             "block": e.block,
                             "ts": e.ts_unix,
@@ -1617,6 +1754,14 @@ impl Service {
                         ));
                     }
                     obj.insert("activity".into(), activity);
+                    if let Some(told) =
+                        crate::reliability::instead_of::told_json(&o.detail_json, &o.status, None)
+                    {
+                        obj.insert("earlier_transfer".into(), told);
+                    }
+                    if crate::reliability::instead_of::is_superseded(&o.detail_json) {
+                        obj.insert("first_version_only".into(), serde_json::json!(true));
+                    }
                     obj.insert(
                         "disposition".into(),
                         serde_json::json!(crate::reliability::disposition_for(
@@ -1668,13 +1813,24 @@ impl Service {
         let limit = args.limit.unwrap_or(50).clamp(1, 500);
         let settings = self.settings();
         let libraries = self.libraries();
+        #[cfg(feature = "write")]
+        type SendGroup = crate::pipeline::core_transfer::SendGroup;
+        // Nothing is pending in the read-only build.
+        #[cfg(not(feature = "write"))]
+        type SendGroup = ();
         // The ledger lock lives in this block only: the Core reads below await.
         #[cfg_attr(not(feature = "write"), allow(unused_mut))]
         let (has_more, next_cursor, mut out, pending_core, pending_orders) = {
             #[cfg_attr(not(feature = "write"), allow(unused_mut))]
-            let mut pending_core: Vec<(usize, serde_json::Value, String, i64)> = Vec::new();
+            let mut pending_core: Vec<(
+                usize,
+                serde_json::Value,
+                String,
+                i64,
+                SendGroup,
+            )> = Vec::new();
             // Same shape for ORDERS: an enqueued order is not a filled one.
-            let mut pending_orders: Vec<(usize, serde_json::Value, String)> = Vec::new();
+            let mut pending_orders: Vec<(usize, serde_json::Value, String, i64, bool)> = Vec::new();
             let guard = self.inner.indexer.lock().unwrap();
             let mut rows = guard
                 .executions_page(
@@ -1725,12 +1881,19 @@ impl Service {
                     None => serde_json::Value::Null,
                 };
                 let result = serde_json::from_str::<serde_json::Value>(&ex.result_json).ok();
-                let operation = guard
+                let own_row = guard
                     .get_operation(&ex.idempotency_key)
                     .map_err(|e| {
                         McpError::internal_error(crate::redact::scrub(&e.to_string()), None)
                     })?
-                    .filter(|o| o.machine == ex.machine && o.tx_hash == ex.tx_hash)
+                    .filter(|o| o.machine == ex.machine);
+                let earlier_transfer = crate::reliability::instead_of::told_json(
+                    own_row.as_ref().map_or("", |o| o.detail_json.as_str()),
+                    &ex.status,
+                    result.as_ref(),
+                );
+                let operation = own_row
+                    .filter(|o| o.tx_hash == ex.tx_hash)
                     .and_then(|o| serde_json::from_str::<serde_json::Value>(&o.detail_json).ok());
                 let mut activity = crate::activity::describe(
                     result.as_ref(),
@@ -1756,7 +1919,25 @@ impl Service {
                     }
                     #[cfg(feature = "write")]
                     if pending_orders.len() < 3 {
-                        pending_orders.push((out.len(), order.clone(), ex.machine.clone()));
+                        use crate::pipeline::core_perp::{EQUAL_ORDER_REACH_S, has_equal_order};
+                        // Records that can't be read count as an equal order: no result is shown.
+                        let equal = guard
+                            .executions_page(
+                                Some(&ex.machine),
+                                ex.ts_unix.saturating_sub(EQUAL_ORDER_REACH_S),
+                                Some((ex.ts_unix.saturating_add(EQUAL_ORDER_REACH_S + 1), "")),
+                                u32::MAX,
+                            )
+                            .map_or(true, |near| {
+                                has_equal_order(&near, &ex.idempotency_key, order, ex.ts_unix)
+                            });
+                        pending_orders.push((
+                            out.len(),
+                            order.clone(),
+                            ex.machine.clone(),
+                            ex.ts_unix,
+                            equal,
+                        ));
                     }
                 }
                 // A sent withdraw's recorded Core state; the live
@@ -1777,6 +1958,13 @@ impl Service {
                             transfer.clone(),
                             ex.machine.clone(),
                             ex.ts_unix,
+                            crate::pipeline::core_transfer::send_group_in(
+                                &guard,
+                                &ex.machine,
+                                &ex.idempotency_key,
+                                transfer,
+                                ex.ts_unix,
+                            ),
                         ));
                     }
                 }
@@ -1788,6 +1976,7 @@ impl Service {
                 }
                 out.push(serde_json::json!({
                 "activity": activity,
+                "earlier_transfer": earlier_transfer,
                 "idempotency_key": ex.idempotency_key,
                 "safe": ex.machine,
                 "initiator": ex.initiator,
@@ -1810,7 +1999,7 @@ impl Service {
             (has_more, next_cursor, out, pending_core, pending_orders)
         };
         #[cfg(feature = "write")]
-        for (index, transfer, machine, sent_unix) in pending_core {
+        for (index, transfer, machine, sent_unix, group) in pending_core {
             let safe = settings.machines.get(&machine).map(|cfg| cfg.safe);
             let now_unix = chrono::Utc::now().timestamp();
             // A move between the Safe's own perp dexes is judged on its Hyperliquid ledger, not on
@@ -1818,10 +2007,8 @@ impl Service {
             let current = if transfer["kind"] == "dex_move" {
                 let now = match safe {
                     Some(safe) => {
-                        crate::pipeline::core_transfer::read_dex_move_ledger(
-                            safe, &transfer, sent_unix,
-                        )
-                        .await
+                        crate::pipeline::core_transfer::read_dex_move_ledger(safe, &transfer, group)
+                            .await
                     }
                     None => None,
                 };
@@ -1831,20 +2018,21 @@ impl Service {
                     sent_unix,
                     now_unix,
                 )
+            } else if transfer["kind"] == "spot_buy" {
+                // Judged by its own order below; a record without one can't be.
+                if out[index]["result"]["core_order"]["order"].is_object() {
+                    continue;
+                }
+                crate::pipeline::core_transfer::spot_buy_result(&serde_json::Value::Null)
             } else {
-                let spot = match safe {
-                    Some(safe) => crate::reads::hypercore::safe_core_spot(safe).await.map(
-                        |(usdc, hype, observed_at_ms)| crate::pipeline::core_transfer::CoreSpot {
-                            usdc,
-                            hype,
-                            observed_at_ms,
-                        },
-                    ),
+                let now = match safe {
+                    Some(safe) => crate::pipeline::core_transfer::read_ledger(safe, group).await,
                     None => None,
                 };
-                crate::pipeline::core_transfer::core_outcome(
+                crate::pipeline::core_transfer::ledger_outcome(
                     &transfer,
-                    spot.as_ref(),
+                    now.as_ref(),
+                    safe.unwrap_or_default(),
                     sent_unix,
                     now_unix,
                 )
@@ -1866,7 +2054,7 @@ impl Service {
                 String,
                 Option<serde_json::Value>,
             > = Default::default();
-            for (index, order, machine) in pending_orders {
+            for (index, order, machine, recorded_unix, equal) in pending_orders {
                 let fills = match fills_by_machine.get(&machine) {
                     Some(f) => f.clone(),
                     None => {
@@ -1899,13 +2087,30 @@ impl Service {
                     }
                     _ => None,
                 };
-                let current = crate::pipeline::core_perp::order_outcome(
-                    &order,
-                    status.as_ref(),
-                    fills.as_ref(),
-                );
+                let current = if equal {
+                    serde_json::json!({
+                        "state": "unresolvable",
+                        "status_line": crate::pipeline::core_perp::EQUAL_ORDERS_LINE,
+                    })
+                } else {
+                    crate::pipeline::core_perp::order_outcome(
+                        &order,
+                        status.as_ref(),
+                        fills.as_ref(),
+                        recorded_unix,
+                    )
+                };
                 if let Some(detail) = current["activity_detail"].as_str() {
                     out[index]["activity"]["detail"] = serde_json::json!(detail);
+                }
+                if let Some(transfer) = out[index]["result"]
+                    .get_mut("core_transfer")
+                    .filter(|t| t["kind"] == "spot_buy")
+                {
+                    let bought = crate::pipeline::core_transfer::spot_buy_result(&current);
+                    let detail = bought["activity_detail"].clone();
+                    transfer["current"] = bought;
+                    out[index]["activity"]["detail"] = detail;
                 }
                 out[index]["result"]["core_order"]["current"] = current;
             }
@@ -2534,7 +2739,7 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. Every ATTEMPTED operation that has not completed, each with its decoded reason, remediation hint, and a `disposition` saying how to treat it: `notify` (needs a human — money may have moved, or a wanted action did not happen for a fixable reason: reverted, never_broadcast, sim_failed, rpc_unavailable, precondition_missing, refunded), `inform` (the system behaved correctly and nobody need be interrupted: policy_denied — a mandate cap or cadence limit doing its job — review_expired, and still-pending rows), `silent` (completed). READ `disposition` RATHER THAN MATCHING ON STATUS: the taxonomy grows, and a guardrail that held is not an incident — treating every row as an alarm trains the user to ignore this surface. `notify_count` is the number of RETURNED rows that actually warrant raising; if `truncated` is true, page with `cursor` before treating it as the total. Filter with `safe`; bounded by `since` (default 14 days) and `limit` (default and maximum 500). Rows are reconciled against chain state at startup AND periodically while the server runs, so a status can change without a restart — re-read rather than assuming it is final. An attempt from an action call that never reached the chain (failed in simulation, refused, denied, expired or never sent) was answered in that call and is left out; `never_sent_left_out` counts them, and detail=true lists them too."
+        description = "READ. Every ATTEMPTED operation that has not completed, each with its decoded reason, remediation hint, and a `disposition` saying how to treat it: `notify` (needs a human — money may have moved, or a wanted action did not happen for a fixable reason: reverted, never_broadcast, sim_failed, rpc_unavailable, precondition_missing, refunded), `inform` (the system behaved correctly and nobody need be interrupted: policy_denied — a mandate cap or cadence limit doing its job — review_expired, and still-pending rows), `silent` (completed). READ `disposition` RATHER THAN MATCHING ON STATUS: the taxonomy grows, and a guardrail that held is not an incident — treating every row as an alarm trains the user to ignore this surface. `notify_count` is the number of RETURNED rows that actually warrant raising; if `truncated` is true, page with `cursor` before treating it as the total. Filter with `safe`; bounded by `since` (default: everything still open) and `limit` (default and maximum 500). Rows are reconciled against chain state at startup AND periodically while the server runs, so a status can change without a restart — re-read rather than assuming it is final. An attempt from an action call that is shown to have sent nothing (failed in simulation, refused, denied, expired, or no connection before the send) was answered in that call and is left out; `never_sent_left_out` counts them, and detail=true lists them too. A failed attempt that stays says why in `why_open`; never repeat one that may still arrive under a new idempotency_key."
     )]
     pub(crate) async fn list_incomplete_operations(
         &self,
@@ -2547,7 +2752,8 @@ impl Service {
                 incomplete_only: true,
                 ..Default::default()
             },
-            args.since.as_deref(),
+            // What is open is listed however old it is, as `health_check` counts it.
+            args.since.as_deref().or(Some("0")),
             args.cursor.as_deref(),
             // Not 50. This is the needs-attention set, and an agent asking for
             // it wants all of it; `notify_count` counts what came back, so a
@@ -2562,11 +2768,12 @@ impl Service {
             limit,
             next_cursor,
         } = page;
-        // An action attempt that never reached the chain was answered in its own call and nothing
+        // An action attempt shown to have sent nothing was answered in its own call and nothing
         // can change it, so it leaves this list unless the caller asks for it.
         let before = ops.len();
         if args.detail != Some(true) {
-            ops.retain(|o| !crate::reliability::leaves_open_list(o));
+            let store = self.inner.indexer.lock().unwrap();
+            ops.retain(|o| !crate::reliability::not_sent::is_over(&store, o));
         }
         let never_sent_left_out = before - ops.len();
         // Each row carries how a reader should treat it. The class spans facts
@@ -2595,6 +2802,13 @@ impl Service {
                         .unwrap()
                         .recent_attempts(&o.id, ATTEMPTS_PAGE)
                         .unwrap_or_default();
+                    let why = crate::reliability::not_sent::why_open(
+                        &self.inner.indexer.lock().unwrap(),
+                        o,
+                    );
+                    if let Some(why) = why {
+                        obj.insert("why_open".into(), serde_json::json!(why));
+                    }
                     if !attempts.is_empty() {
                         obj.insert("attempts".into(), serde_json::json!(attempts));
                     }
@@ -2603,11 +2817,21 @@ impl Service {
                     }
                     #[cfg(feature = "write")]
                     {
-                        let available = crate::writes::cancel::eligible(o).is_some();
-                        obj.insert("cancel_available".into(), serde_json::json!(available));
-                        if available {
+                        let slot = crate::writes::cancel::eligible(o);
+                        obj.insert("cancel_available".into(), serde_json::json!(slot.is_some()));
+                        if let Some(slot) = slot {
+                            obj.insert(
+                                "cancel_question".into(),
+                                serde_json::json!(crate::writes::cancel::question(o, &slot)),
+                            );
+                            if let Some(hash) = crate::writes::cancel::send_hash(o) {
+                                obj.insert(
+                                    "cancel_tx_hash".into(),
+                                    serde_json::json!(format!("{hash:?}")),
+                                );
+                            }
                             obj.insert("next".into(), serde_json::json!(
-                                "Orbit can't tell whether this went out. With the user's OK in chat, cancel_unresolved_send replaces it with an empty transfer to Orbit's own wallet (a small gas fee) so it can never go through."));
+                                "This send hasn't been settled, and later actions from this wallet on this network can wait behind it. It may still go through. To end it, ask the user `cancel_question` word for word, then call cancel_unresolved_send with their answer: it puts an empty transfer to Orbit's own wallet in its place (a small gas fee)."));
                         }
                     }
                 }
@@ -2640,12 +2864,64 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. Curator market-data feed for this safe's positions: APR (with the methodology that produced it), `apr_stats` (the curator's signed trailing-window statistics of that APR, when it publishes them; information only, Orbit applies no thresholds to them), TVL, capacity, 24h exit capacity, raw risk factors, and the BINDING risk_status state (with the optional advisory risk_score). Everything is presented as a claim with its source and age — the curator's opinion, cryptographically signed, never Orbit's. `self_issued: true` means the curator rates its own product: a disclosure to weigh and to mention to the owner, not a check to run. Orbit has no on-chain cross-check of the rate; the curator's market data is what Orbit uses. `as_of` is when the curator observed the data; curators refresh on their own schedule. Orbit's staleness limits measure when Orbit last received the feed (`feed_age_seconds`), not `as_of`; an older `as_of` is not on its own a reason to hold."
+        description = "READ. Curator market-data feed for this safe's positions: APR (with the methodology that produced it), `apr_stats` (the curator's signed trailing-window statistics of that APR, when it publishes them; information only, Orbit applies no thresholds to them), TVL, capacity, 24h exit capacity, how to leave a position that has no such figure (`exit_words`: a withdrawal queue, a pool that pays out several coins, or a loan; information only, no limit reads it), raw risk factors, and the BINDING risk_status state (with the optional advisory risk_score). Everything is presented as a claim with its source and age — the curator's opinion, cryptographically signed, never Orbit's. `self_issued: true` means the curator rates its own product: a disclosure to weigh and to mention to the owner, not a check to run. Orbit has no on-chain cross-check of the rate; the curator's market data is what Orbit uses. `as_of` is when the curator observed the data; curators refresh on their own schedule. Orbit's staleness limits measure when Orbit last received the feed (`feed_age_seconds`), not `as_of`; an older `as_of` is not on its own a reason to hold."
     )]
     pub(crate) async fn get_market_context(
         &self,
         Parameters(args): Parameters<GetMarketContextArgs>,
     ) -> Result<CallToolResult, McpError> {
+        if args.machine.as_deref() == Some("*") {
+            return self.market_context_of_every_safe(args.refresh).await;
+        }
+        self.market_context_of(args).await
+    }
+
+    /// Each configured Safe's short answer. One that can't be read is an entry with its error.
+    async fn market_context_of_every_safe(
+        &self,
+        refresh: Option<bool>,
+    ) -> Result<CallToolResult, McpError> {
+        let names: Vec<String> = self.settings().machines.keys().cloned().collect();
+        let safes = each_within(names, EVERY_SAFE_WITHIN, |name| async move {
+            let one = GetMarketContextArgs {
+                machine: Some(name.clone()),
+                refresh,
+                detail: None,
+                cursor: None,
+            };
+            match self.market_context_of(one).await {
+                Ok(answer) => answer
+                    .content
+                    .first()
+                    .and_then(|c| c.raw.as_text())
+                    .and_then(|t| serde_json::from_str(&t.text).ok())
+                    .unwrap_or_else(
+                        || serde_json::json!({"safe": name, "error": "answer_unreadable"}),
+                    ),
+                Err(e) => serde_json::json!({"safe": name, "error": e.message}),
+            }
+        })
+        .await;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::json!({
+                "safe": "*",
+                "safes": safes,
+                "note": "Short answers. For one Safe's full answer, name it and pass detail=true.",
+            })
+            .to_string(),
+        )]))
+    }
+
+    async fn market_context_of(
+        &self,
+        args: GetMarketContextArgs,
+    ) -> Result<CallToolResult, McpError> {
+        if args.cursor.is_some() && args.detail != Some(true) {
+            return Err(McpError::invalid_params(
+                "`cursor` goes with detail=true.",
+                None,
+            ));
+        }
         let (machine, machine_source) = self.resolve_machine(args.machine)?;
         let cfg = self.machine_cfg(&machine)?;
         // Which positions SHOULD be covered: everything the rootfile can act on.
@@ -2842,6 +3118,11 @@ impl Service {
                             "tvl": p.tvl,
                             "capacity": p.capacity,
                             "liquidity": p.liquidity,
+                            // How to leave when there is no such figure: a queue, several coins or a loan.
+                            "exit_queue": p.exit_queue,
+                            "exit_mix": p.exit_mix,
+                            "exit_words": p.exit_words(),
+                            "exit_minimum_note": p.exit_minimum_note(),
                             "risk_factors": p.risk_factors,
                             "self_issued": p.self_issued,
                             "self_issued_duty": self_issued_note,
@@ -4431,6 +4712,165 @@ mod oracle_price_symbol_tests {
     }
 }
 
+/// How long an answer about every Safe may take in all.
+const EVERY_SAFE_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// What `get_portfolio` says about perp positions that are gone.
+#[derive(Default)]
+struct ClosedPerps {
+    closed: Vec<serde_json::Value>,
+    not_read: Vec<serde_json::Value>,
+    read: Vec<serde_json::Value>,
+}
+
+impl ClosedPerps {
+    fn put(self, answer: &mut serde_json::Value) {
+        if !self.closed.is_empty() {
+            answer["closed_perps"] = serde_json::json!(self.closed);
+        }
+        // For what_changed: only a market shown as read can show that a position is gone.
+        if !self.read.is_empty() {
+            answer["perp_positions_read"] = serde_json::json!(self.read);
+        }
+        if !self.not_read.is_empty() {
+            answer["perp_positions_not_read"] = serde_json::json!(self.not_read);
+        }
+    }
+}
+
+/// The dex a perp coin trades on: `xyz` for `xyz:NVDA`, `""` for the main one.
+pub(crate) fn perp_dex_of(coin: &str) -> &str {
+    coin.split_once(':').map_or("", |(dex, _)| dex)
+}
+
+/// Recorded closings with no open position in that market. Where the positions weren't read just
+/// now, one may be open again: that is said instead.
+fn closed_perps_in(
+    records: &[(String, Vec<crate::hl_closed::Closed>)],
+    open: &[serde_json::Value],
+    read: &std::collections::BTreeMap<(String, String), bool>,
+) -> ClosedPerps {
+    let mut out = ClosedPerps {
+        read: read
+            .iter()
+            .filter(|(_, read)| **read)
+            .map(|((safe, dex), _)| serde_json::json!({"safe": safe, "perp_dex": dex}))
+            .collect(),
+        ..ClosedPerps::default()
+    };
+    let mut missing: std::collections::BTreeSet<(String, String)> = read
+        .iter()
+        .filter(|(_, read)| !**read)
+        .map(|(at, _)| at.clone())
+        .collect();
+    for (safe, records) in records {
+        for c in records {
+            if open
+                .iter()
+                .any(|p| p["safe"] == safe.as_str() && p["coin"] == c.coin)
+            {
+                continue;
+            }
+            let at = (safe.clone(), perp_dex_of(&c.coin).to_owned());
+            if read.get(&at) == Some(&true) {
+                out.closed.push(c.shown(safe));
+            } else {
+                missing.insert(at);
+            }
+        }
+    }
+    out.not_read = missing
+        .into_iter()
+        .map(|(safe, dex)| {
+            serde_json::json!({
+                "safe": safe,
+                "perp_dex": dex,
+                "words": "Orbit couldn't read the positions here just now, so it can't say whether one is open.",
+            })
+        })
+        .collect();
+    out
+}
+
+/// `read` for each Safe, four at a time and in their order. A Safe not read within `limit`, which
+/// counts for all of them together, is named as not read.
+async fn each_within<F: std::future::Future<Output = serde_json::Value>>(
+    names: Vec<String>,
+    limit: std::time::Duration,
+    read: impl Fn(String) -> F,
+) -> Vec<serde_json::Value> {
+    use futures::StreamExt as _;
+    let until = tokio::time::Instant::now() + limit;
+    futures::stream::iter(names.into_iter().map(|name| {
+        let reading = read(name.clone());
+        async move {
+            tokio::time::timeout_at(until, reading)
+                .await
+                .unwrap_or_else(|_| {
+                    serde_json::json!({
+                        "safe": name,
+                        "error": "not_read",
+                        "next": "Orbit ran out of time before it read this Safe. Name it to read it alone.",
+                    })
+                })
+        }
+    }))
+    .buffered(4)
+    .collect()
+    .await
+}
+
+#[cfg(test)]
+mod closed_perps_tests {
+    use super::*;
+
+    /// A closing is shown only where the positions were read just now and none is open.
+    #[test]
+    fn a_closing_is_shown_only_where_the_positions_were_read() {
+        let closed = |coin: &str| crate::hl_closed::Closed {
+            coin: coin.into(),
+            closed_ms: 1,
+            how: crate::hl_closed::How::StopLoss,
+            oid: None,
+            tid: None,
+            excess: false,
+        };
+        let records = [(
+            "base".to_owned(),
+            vec![
+                closed("ETH"),
+                closed("BTC"),
+                closed("xyz:NVDA"),
+                closed("abc:X"),
+            ],
+        )];
+        let open = [serde_json::json!({"safe": "base", "coin": "BTC"})];
+        let read = [
+            (("base".to_owned(), String::new()), true),
+            (("base".to_owned(), "xyz".to_owned()), false),
+        ]
+        .into();
+        let mut answer = serde_json::json!({});
+        closed_perps_in(&records, &open, &read).put(&mut answer);
+        let shown = answer["closed_perps"].as_array().unwrap();
+        assert_eq!(
+            (shown.len(), &shown[0]["coin"]),
+            (1, &serde_json::json!("ETH"))
+        );
+        let not_read: Vec<_> = answer["perp_positions_not_read"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["perp_dex"].as_str().unwrap())
+            .collect();
+        assert_eq!(not_read, ["abc", "xyz"]);
+        assert_eq!(
+            answer["perp_positions_read"],
+            serde_json::json!([{"safe": "base", "perp_dex": ""}])
+        );
+    }
+}
+
 /// List_actions says what `kind` means beside the list.
 #[cfg(test)]
 mod list_actions_kind_meaning_tests {
@@ -4713,6 +5153,29 @@ pub(crate) fn listed_amount_unit(action: &str) -> Option<&'static str> {
 mod pending_module_tests;
 
 impl Service {
+    /// The perp positions that are gone, with how each was closed, from the order check's record.
+    fn closed_perps(
+        &self,
+        core_accounts: &[crate::reads::hypercore::ManagedCore],
+        open: &[serde_json::Value],
+    ) -> ClosedPerps {
+        let state = self.state_dir();
+        let records = core_accounts
+            .iter()
+            .map(|scope| {
+                (
+                    scope.safe.clone(),
+                    crate::hl_closed::load(&state, scope.safe_address),
+                )
+            })
+            .collect::<Vec<_>>();
+        closed_perps_in(
+            &records,
+            open,
+            &crate::reads::hypercore::perp_dexes_read(core_accounts),
+        )
+    }
+
     /// Each open Hyperliquid order, from the orders already read, with whether Orbit placed it
     /// (local records only: no read).
     fn hyperliquid_open_orders(
@@ -4795,6 +5258,10 @@ pub(crate) fn review_next(status: &str, result: Option<&str>, veto_window: bool)
         "executing" | "broadcast_pending" => Some(
             "The owner approved and Orbit is sending it; it may already have gone through. Don't prepare or send it again; call get_confirmation again shortly, and if it still says this, check list_executions first.".into(),
         ),
+        // Signed, and refused only because the agent wallet couldn't pay the gas.
+        "unresolved" if result.is_some_and(|r| r.contains(crate::error::GAS_REFUSED_MARK)) => Some(
+            "The network refused it because the agent wallet couldn't pay the gas, and it may still go through. Tell the owner the agent wallet needs gas on this network. Don't prepare or send it again until get_confirmation shows the result; this review can't be approved again.".into(),
+        ),
         "unresolved" => Some(
             "Sent, outcome not confirmed yet. Orbit keeps checking. Don't prepare or send it again, and this review can't be approved again; get_confirmation shows the result when it settles. Tell the owner nothing is needed from them yet.".into(),
         ),
@@ -4853,6 +5320,13 @@ mod review_next_tests {
         let unknown = review_next("unresolved", Some("send task failed"), false).unwrap();
         assert!(unknown.contains("outcome not confirmed yet"));
         assert!(unknown.contains("this review can't be approved again"));
+        #[cfg(feature = "write")]
+        {
+            let why = crate::error::send_refused_for_gas_sentence("base");
+            let gas = review_next("unresolved", Some(&why), false).unwrap();
+            assert!(gas.contains("needs gas on this network"), "{gas}");
+            assert!(gas.contains("Don't prepare or send it again"), "{gas}");
+        }
         let kept = Some(r#"{"kept_for_reading":1,"rule":"x.nav_stale_safe"}"#);
         let page = review_next("pending", kept, false).unwrap();
         assert!(
@@ -4887,5 +5361,37 @@ mod review_next_tests {
         let waiting = Some(r#"{"status":"sent_waiting_for_hyperliquid"}"#);
         let waiting = review_next("executed", waiting, false).unwrap();
         assert!(waiting.contains("may have gone through"), "{waiting}");
+    }
+}
+
+#[cfg(test)]
+mod every_safe_tests {
+    use super::*;
+
+    async fn eight(each_s: u64) -> (Vec<serde_json::Value>, std::time::Duration) {
+        let names = (1..=8).map(|n| format!("safe-{n}")).collect();
+        let started = tokio::time::Instant::now();
+        let answers = each_within(names, EVERY_SAFE_WITHIN, |name| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(each_s)).await;
+            serde_json::json!({"safe": name})
+        })
+        .await;
+        (answers, started.elapsed())
+    }
+
+    /// Eight Safes with a slow feed: all are read when the time allows, and otherwise the answer
+    /// comes at the limit and names each Safe it didn't reach.
+    #[tokio::test(start_paused = true)]
+    async fn eight_safes_with_a_slow_feed_answer_within_the_limit() {
+        let (answers, took) = eight(8).await;
+        assert!(answers.iter().all(|a| a["error"].is_null()), "{answers:?}");
+        assert_eq!(took.as_secs(), 16);
+
+        let (answers, took) = eight(15).await;
+        assert_eq!(took, EVERY_SAFE_WITHIN);
+        for (i, answer) in answers.iter().enumerate() {
+            assert_eq!(answer["safe"], format!("safe-{}", i + 1));
+            assert_eq!(answer["error"] == "not_read", i >= 4, "{answer}");
+        }
     }
 }

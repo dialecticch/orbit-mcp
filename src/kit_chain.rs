@@ -153,6 +153,16 @@ pub static EXISTING_SAFE_NETWORKS: std::sync::LazyLock<Vec<KitChain>> =
             .collect()
     });
 
+/// [`network_by_key`] by EIP-155 id: every network Orbit knows, HyperEVM included. For a name, a
+/// link or a setting of a network. Whether a new Safe can be set up there is another question
+/// ([`new_setup_availability`]).
+pub fn network_by_id(chain_id: u64) -> Option<&'static KitChain> {
+    SUPPORTED
+        .iter()
+        .chain(EXISTING_SAFE_NETWORKS.iter())
+        .find(|c| c.chain_id == chain_id)
+}
+
 /// Network recognition does not grant new-Safe deployment capability.
 /// Canonicalization is delegated to makinax; the "which enriched row" search
 /// is this product's own (it must return a [`KitChain`], which carries the
@@ -340,16 +350,17 @@ pub fn canonicalize(raw: &str) -> String {
     makinax::ext::chains::canonicalize(raw)
 }
 
-/// The row for a config key or alias, if Orbit supports DEPLOYING to it.
+/// The row for a config key or alias, only if it is in the default setup: HyperEVM is not, although
+/// a Safe can be set up there. For a name, a link or a setting use [`network_by_key`].
 /// Filtered to [`SUPPORTED`] on purpose — see [`network_by_key`] for
 /// existing-Safe recognition over the full known set.
-pub fn by_key(raw: &str) -> Option<&'static KitChain> {
+pub fn default_setup_by_key(raw: &str) -> Option<&'static KitChain> {
     let key = makinax::ext::chains::canonicalize(raw);
     SUPPORTED.iter().find(|c| c.key == key)
 }
 
-/// The row for an EIP-155 id, if Orbit supports DEPLOYING to it.
-pub fn by_id(chain_id: u64) -> Option<&'static KitChain> {
+/// [`default_setup_by_key`] by EIP-155 id. For anything else use [`network_by_id`].
+pub fn default_setup_by_id(chain_id: u64) -> Option<&'static KitChain> {
     SUPPORTED.iter().find(|c| c.chain_id == chain_id)
 }
 
@@ -460,7 +471,7 @@ pub(crate) static PUBLIC_FOR_TESTS: std::sync::Mutex<Vec<String>> =
 
 /// Agreed x402 `network` string, or `None` (do not invent).
 pub fn x402_network_name(chain_id: u64) -> Option<&'static str> {
-    by_id(chain_id).and_then(|c| c.x402_network)
+    default_setup_by_id(chain_id).and_then(|c| c.x402_network)
 }
 
 /// Safe tx-service slug for a chain id, from the full known set — whether
@@ -663,17 +674,35 @@ mod tests {
         }
     }
 
+    /// Every known network is found by its id, and nothing else is.
+    #[test]
+    fn a_known_network_is_found_by_id() {
+        for p in makinax::ext::chains::KNOWN {
+            assert_eq!(
+                network_by_id(p.chain_id).map(|c| c.key),
+                network_by_key(p.key).map(|c| c.key),
+                "{}",
+                p.key
+            );
+        }
+        assert_eq!(network_by_id(999).map(|c| c.key), Some("hyperevm"));
+        assert!(network_by_id(42161).is_none());
+    }
+
     #[test]
     fn only_base_and_mainnet_are_supported() {
-        assert!(by_key("base").is_some());
-        assert!(by_key("mainnet").is_some());
-        assert_eq!(by_key("ethereum").map(|c| c.key), Some("mainnet"));
+        assert!(default_setup_by_key("base").is_some());
+        assert!(default_setup_by_key("mainnet").is_some());
+        assert_eq!(
+            default_setup_by_key("ethereum").map(|c| c.key),
+            Some("mainnet")
+        );
         assert_eq!(canonicalize("ethereum"), "mainnet");
         assert_eq!(canonicalize("OPTimism"), "optimism");
-        assert!(by_key("optimism").is_none());
-        assert!(by_key("arbitrum").is_none());
-        assert!(by_id(10).is_none());
-        assert!(by_id(42161).is_none());
+        assert!(default_setup_by_key("optimism").is_none());
+        assert!(default_setup_by_key("arbitrum").is_none());
+        assert!(default_setup_by_id(10).is_none());
+        assert!(default_setup_by_id(42161).is_none());
         assert_eq!(supported_keys(), vec!["mainnet", "base"]);
     }
 

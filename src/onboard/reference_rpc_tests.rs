@@ -1333,3 +1333,112 @@ fn a_settled_block_is_recent_for_an_hour() {
     assert!(is_recent(now, now) && is_recent(now + 5, now));
     assert!(is_recent(now - 3_600, now) && !is_recent(now - 3_601, now));
 }
+
+/// A reference whose settled block (90, 18 minutes old) is older than the Safe, made in block 95.
+fn before_the_wallet(owners: Vec<Address>) -> Stub {
+    let s = endpoint(0x11, owners);
+    {
+        let mut st = s.lock().unwrap();
+        st.made_at = Some((SAFE, 95));
+        st.final_block = Some((90, 1_080));
+        st.timestamp = chrono::Utc::now().timestamp().unsigned_abs();
+    }
+    s
+}
+
+fn new_with(got: NewWallet) -> Option<(Vec<Address>, u64)> {
+    match got {
+        NewWallet::New { owners, .. } => owners,
+        NewWallet::NotNew => panic!("the settled block has no contract there"),
+    }
+}
+
+#[tokio::test]
+async fn a_wallet_newer_than_the_settled_block_is_read_at_a_recent_one() {
+    let (a, b) = (
+        before_the_wallet(vec![OWNER]),
+        before_the_wallet(vec![OWNER]),
+    );
+    b.lock().unwrap().head = 98;
+    references(&[a, b]).await;
+    // The settled-block rule itself is unchanged: it has no answer yet.
+    assert!(agreed_owner_set("base", SAFE, 1).await.is_err());
+    let NewWallet::New {
+        owners,
+        settled_age_s: Some(age),
+    } = new_wallet_owners("base", SAFE).await
+    else {
+        panic!("a new wallet, and how old the settled block is");
+    };
+    assert_eq!(owners, Some((vec![OWNER], 1)));
+    assert!((1_080..1_200).contains(&age), "{age}");
+}
+
+/// Both are read at the lower of their newest blocks, never each at its own.
+#[tokio::test]
+async fn the_recent_block_is_one_both_references_have() {
+    let (a, b) = (
+        before_the_wallet(vec![OWNER]),
+        before_the_wallet(vec![OWNER]),
+    );
+    a.lock().unwrap().owners_from = Some((99, vec![ATTACKER]));
+    b.lock().unwrap().head = 98;
+    references(&[a, b]).await;
+    assert_eq!(
+        new_with(new_wallet_owners("base", SAFE).await),
+        Some((vec![OWNER], 1))
+    );
+}
+
+#[tokio::test]
+async fn one_reference_alone_does_not_confirm_a_new_wallet() {
+    references(&[before_the_wallet(vec![OWNER])]).await;
+    assert_eq!(new_with(new_wallet_owners("base", SAFE).await), None);
+    // Nor two, when one of them answers from an old newest block.
+    let old = before_the_wallet(vec![OWNER]);
+    old.lock().unwrap().timestamp -= NEWEST_BLOCK_MAX_AGE_S + 60;
+    references(&[before_the_wallet(vec![OWNER]), old]).await;
+    assert_eq!(new_with(new_wallet_owners("base", SAFE).await), None);
+}
+
+#[tokio::test]
+async fn references_that_differ_do_not_confirm_a_new_wallet() {
+    for other in [
+        before_the_wallet(vec![ATTACKER]),
+        before_the_wallet(vec![OWNER, ATTACKER]),
+        {
+            let s = before_the_wallet(vec![OWNER]);
+            s.lock().unwrap().owners.insert(SAFE, (vec![OWNER], 2));
+            s
+        },
+    ] {
+        references(&[
+            before_the_wallet(vec![OWNER]),
+            before_the_wallet(vec![OWNER]),
+            other,
+        ])
+        .await;
+        assert_eq!(new_with(new_wallet_owners("base", SAFE).await), None);
+    }
+}
+
+/// A read of the settled block that failed never counts as "no contract there".
+#[tokio::test]
+async fn a_failed_read_at_the_settled_block_is_not_a_new_wallet() {
+    let refused = || {
+        let s = before_the_wallet(vec![OWNER]);
+        s.lock().unwrap().withhold_code = true;
+        s
+    };
+    references(&[refused(), refused()]).await;
+    assert_eq!(new_wallet_owners("base", SAFE).await, NewWallet::NotNew);
+}
+
+/// Once one reference has the wallet at the settled block, only that block counts.
+#[tokio::test]
+async fn a_wallet_at_the_settled_block_is_never_read_at_a_newer_one() {
+    let has_it = before_the_wallet(vec![OWNER]);
+    has_it.lock().unwrap().made_at = Some((SAFE, 80));
+    references(&[before_the_wallet(vec![OWNER]), has_it]).await;
+    assert_eq!(new_wallet_owners("base", SAFE).await, NewWallet::NotNew);
+}

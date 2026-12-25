@@ -141,7 +141,7 @@ export interface CheckoutPendingNotice extends Omit<NeedItem, "kind" | "open" | 
   technical: CheckoutPendingTechnical;
 }
 /** `NeedItem.open`: adds "changes" (the Changes-to-approve tray). */
-export type NeedItemOpenV015 = NonNullable<NeedItem["open"]> | "changes";
+export type NeedItemOpenV015 = NonNullable<NeedItem["open"]> | "changes" | "activity";
 /**
  * `technical` of a `waiting` Activity entry for a proposed but unexecuted checkout
  * (`GET /api/owner/activity`). `safe` is the machine name; local records only.

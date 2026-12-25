@@ -858,6 +858,9 @@ async fn run() -> eyre::Result<()> {
             })
         })
         .collect::<eyre::Result<_>>()?;
+    // Before the first record: Orbit brings protection back only where both are there, so a process
+    // that ends between the two would otherwise stay off.
+    orbit_mcp::watchdog_autostart::note_ran_here(&state_dir);
     orbit_mcp::watchdog_runtime::record(
         &state_dir,
         &config_digest,

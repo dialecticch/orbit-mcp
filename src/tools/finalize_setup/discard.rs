@@ -186,6 +186,33 @@ impl Service {
     }
 }
 
+/// A new first setup takes the place of `old`, whose signed transaction may still run: its binding is
+/// kept with the discarded ones, so Orbit can finish setup with it if it is the one that ran.
+pub(super) fn keep_replaced(
+    state: &Path,
+    machine: &str,
+    old: &Binding,
+    bytes: &[u8],
+) -> Result<(), McpError> {
+    let digest = crate::onboard::batch_show::digest(&old.preimage).map_err(err)?;
+    if !old.is_first_setup()
+        || old.finalized
+        || !crate::onboard::setup_send::may_run(
+            state,
+            old.chain_id,
+            old.safe,
+            old.preimage.nonce,
+            digest,
+        )
+    {
+        return Ok(());
+    }
+    let aside = discarded_dir(state, machine);
+    std::fs::create_dir_all(&aside).map_err(err)?;
+    let _ = crate::perms::harden_dir(&aside);
+    crate::perms::write_private(&aside.join(format!("{digest:x}.binding.json")), bytes).map_err(err)
+}
+
 /// Move one file into the discarded folder; absent is fine.
 fn set_aside(from: &Path, to: &Path) -> Result<(), McpError> {
     match std::fs::rename(from, to) {
@@ -259,6 +286,7 @@ pub(crate) fn discard_waiting_setup(
     )?;
     presentations.retire_digest(digest);
     std::fs::remove_file(&pointer).map_err(err)?;
+    crate::onboard::setup_send::forget_fee(state, binding.chain_id);
     Ok(Discarded {
         digest,
         nonce: binding.preimage.nonce,
@@ -390,8 +418,8 @@ impl Service {
     /// The newer batch at the same nonce can then never run; its signing requests are closed and
     /// its saved review stays, read as superseded.
     ///
-    /// `Ok(None)` when no discarded batch matches, or the live root is the waiting batch's own
-    /// (`pending_root`). No chain read unless a discarded batch exists.
+    /// `Ok(None)` when no discarded batch matches, or the waiting batch (whose root is
+    /// `pending_root`) is the one that ran. No chain read unless a discarded batch exists.
     pub(crate) async fn finish_from_discarded_setup(
         &self,
         machine: &str,
@@ -411,10 +439,18 @@ impl Service {
                 live_module_root(&provider, cfg.module).await?
             }
         };
-        if pending_root == Some(live) {
-            return Ok(None);
-        }
-        let Some((digest, bytes)) = discarded_with_root(&state, machine, cfg, live)? else {
+        let waiting = if pending_root == Some(live) {
+            let Ok(bytes) = std::fs::read(binding_path(&state, machine)) else {
+                return Ok(None);
+            };
+            Some(serde_json::from_slice::<Binding>(&bytes).map_err(err)?)
+        } else {
+            None
+        };
+        let Some((digest, bytes)) = self
+            .earlier_setup_that_ran(machine, cfg, live, waiting.as_ref())
+            .await?
+        else {
             return Ok(None);
         };
         restore_discarded(&state, machine, digest, &bytes, self.presentations())?;
@@ -436,6 +472,119 @@ impl Service {
         );
         Ok(Some(with_earlier_setup_note(done)))
     }
+}
+
+impl Service {
+    /// The discarded or replaced setup that made `live` the Safe's permissions. `None`: there is
+    /// none, or `waiting` ran.
+    ///
+    /// Two setups can carry the same permissions and differ in their other calls. Then the
+    /// permissions don't say which one ran, only the Safe's own record of the executed approval
+    /// does. Without that record nothing is activated.
+    pub(super) async fn earlier_setup_that_ran(
+        &self,
+        machine: &str,
+        cfg: &crate::settings::MachineConfig,
+        live: B256,
+        waiting: Option<&Binding>,
+    ) -> Result<Option<(B256, Vec<u8>)>, McpError> {
+        let state = self.settings().state_dir();
+        let waiting = waiting.filter(|b| b.root == live && b.is_first_setup());
+        let own = waiting
+            .map(|b| crate::onboard::batch_show::digest(&b.preimage).map_err(err))
+            .transpose()?;
+        let mut earlier = discarded_with_root(&state, machine, cfg, live)?;
+        earlier.retain(|(digest, _)| Some(*digest) != own);
+        if earlier.is_empty() || (own.is_none() && earlier.len() == 1) {
+            return Ok(earlier.pop());
+        }
+        let providers = self.providers();
+        let provider = providers.get(&cfg.chain).map_err(err)?;
+        let endpoints = providers.endpoints(&cfg.chain).unwrap_or_default();
+        // The newer one first: it may have run after an earlier one.
+        let mut unread_nonce = None;
+        // Whether another read can still name the one that ran.
+        let mut may_change = false;
+        if let Some(b) = waiting {
+            match observe_owner_outcome_kept(
+                Some(&state),
+                provider,
+                endpoints,
+                &b.preimage,
+                b.from_block,
+            )
+            .await?
+            {
+                Observed::Executed(_) => return Ok(None),
+                Observed::Unknown { .. } => unread_nonce = Some(b.preimage.nonce),
+                // The permissions are live, so a nonce that hasn't moved is an old answer.
+                Observed::Pending => may_change = true,
+                Observed::NeverRan | Observed::Reverted(_) => {}
+            }
+        }
+        let mut ran: Option<(u64, (B256, Vec<u8>))> = None;
+        for (digest, bytes) in earlier {
+            let b: Binding = serde_json::from_slice(&bytes).map_err(err)?;
+            let observed = observe_owner_outcome_kept(
+                Some(&state),
+                provider,
+                endpoints,
+                &b.preimage,
+                b.from_block,
+            )
+            .await?;
+            may_change |= matches!(observed, Observed::Unknown { .. } | Observed::Pending);
+            // One approval at most runs at a Safe nonce, so this one's run also answers for an
+            // unread waiting one at the same nonce, and for no other.
+            if let Observed::Executed(run) = observed
+                && unread_nonce.is_none_or(|n| n == b.preimage.nonce)
+                && ran.as_ref().is_none_or(|(at, _)| run.block_number > *at)
+            {
+                ran = Some((run.block_number, (digest, bytes)));
+            }
+        }
+        match ran {
+            Some((_, found)) => Ok(Some(found)),
+            None if !may_change && unread_nonce.is_none() => Err(McpError::invalid_params(
+                WHICH_SETUP_UNKNOWN,
+                Some(serde_json::json!({
+                    "code": "which_setup_ran_unknown",
+                    "retry": false,
+                    "nothing_changed": true,
+                    "owner_words": WHICH_SETUP_UNKNOWN,
+                    "next": "Tell the owner exactly that. Never say that waiting or trying again helps, and never name one of the two setups as active.",
+                })),
+            )),
+            None => Err(McpError::internal_error(
+                WHICH_SETUP_UNCONFIRMED,
+                Some(serde_json::json!({
+                    "code": "which_setup_ran_unconfirmed",
+                    "retry": true,
+                    "nothing_changed": true,
+                    "owner_words": WHICH_SETUP_UNCONFIRMED,
+                    "next": "Call run_quick_setup for this network with this Safe again in a minute. Never tell the owner which setup is active until then.",
+                })),
+            )),
+        }
+    }
+}
+
+/// Two setups with the same permissions, and the Safe ran neither approval: the same calls came
+/// from somewhere else, and no later read can tell the two apart.
+pub(crate) const WHICH_SETUP_UNKNOWN: &str = "Your Safe has the permissions of two setups you prepared, but it carried out neither approval, so Orbit can't tell which one is active. It hasn't turned on either, and waiting won't change that.";
+
+/// Two setups with the same permissions, and no proof yet which one ran.
+pub(crate) const WHICH_SETUP_UNCONFIRMED: &str = "One of your setups went through, but Orbit couldn't confirm yet which one, so it hasn't turned on either. Try again in a minute.";
+
+/// The status of a newer review while the earlier setup is the active one.
+pub(crate) const EARLIER_SETUP_ACTIVE: &str = "Your earlier setup went through, not this one. Show the owner `earlier_setup`: how the two differ. Then run_quick_setup for this network finishes setup with the one that ran.";
+
+/// The setup asked for isn't the one that ran.
+pub(super) fn another_setup_ran() -> McpError {
+    refuse(
+        "earlier_setup_ran",
+        "Your earlier setup went through, not this one. Continue setup, and Orbit finishes with the one that ran.",
+    )
 }
 
 /// A first setup batch is never prepared for a Safe that already has permissions: it would sit
@@ -493,26 +642,27 @@ fn has_discarded(state: &Path, machine: &str) -> bool {
     })
 }
 
-/// The discarded first setup binding for this Safe whose root is `live`, with
-/// its bytes. Every candidate must be this Safe's own unfinished first setup
+/// The discarded first setup bindings for this Safe whose root is `live`, with
+/// their bytes. Every candidate must be this Safe's own unfinished first setup
 /// and be filed under its own transaction hash; anything else is skipped.
 fn discarded_with_root(
     state: &Path,
     machine: &str,
     cfg: &crate::settings::MachineConfig,
     live: B256,
-) -> Result<Option<(B256, Vec<u8>)>, McpError> {
+) -> Result<Vec<(B256, Vec<u8>)>, McpError> {
     if live == B256::ZERO {
-        return Ok(None);
+        return Ok(vec![]);
     }
     let chain_id =
         crate::chain::chain_id_for(&cfg.chain).ok_or_else(|| err("Unknown setup chain"))?;
     let mut entries: Vec<PathBuf> = match std::fs::read_dir(discarded_dir(state, machine)) {
         Ok(entries) => entries.flatten().map(|e| e.path()).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(err(e)),
     };
     entries.sort();
+    let mut found = Vec::new();
     for path in entries {
         let Some(stem) = path
             .file_name()
@@ -545,9 +695,9 @@ fn discarded_with_root(
         {
             continue;
         }
-        return Ok(Some((digest, bytes)));
+        found.push((digest, bytes));
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// Put a discarded binding back as the finalization pointer and its saved

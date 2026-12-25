@@ -30,6 +30,7 @@ use crate::{
         mandate::parse_amount,
         matrix::{MatrixInput, matrix_verdict},
         sources::{SeveritySource, StalenessSource},
+        what_fits,
     },
     safety::audit_log::{AuditLog, AuditOutcome},
     settings::{MachineConfig, Settings},
@@ -186,6 +187,10 @@ impl PipelineCtx {
         }
         let rehearsal = self.rehearsal.open()?;
         if !Arc::ptr_eq(&self.indexer, &rehearsal) {
+            rehearsal
+                .lock()
+                .unwrap()
+                .settle_wallet_histories(&self.settings);
             seed_rehearsal(&self.indexer, &rehearsal, self.settings.machines.keys());
             ctx.indexer = rehearsal;
         }
@@ -230,7 +235,7 @@ fn seed_rehearsal<'a>(
     }
 }
 
-fn seed_flag(machine: &str) -> String {
+pub(crate) fn seed_flag(machine: &str) -> String {
     format!("rehearsal_seed:{machine}")
 }
 
@@ -1554,6 +1559,65 @@ fn unrecorded_transfer(action: &str) -> Option<crate::policy::engine::HarvestRef
     })
 }
 
+/// [`crate::feed::PositionFeed::exit_notes`] of the packages that govern the position, each once.
+fn exit_notes(
+    ctx: &PipelineCtx,
+    machine: &str,
+    position_id: Option<&str>,
+    is_increase: bool,
+    starts_exit: bool,
+) -> Vec<String> {
+    let mut notes: Vec<String> = Vec::new();
+    for p in position_id
+        .map(|pid| governing_positions(ctx, machine, pid))
+        .unwrap_or_default()
+    {
+        for note in p.exit_notes(is_increase, starts_exit) {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+    }
+    notes
+}
+
+/// A governing curator says that a request on this position pays the lower of two values.
+pub(crate) fn pays_the_lower_value(ctx: &PipelineCtx, machine: &str, position_id: &str) -> bool {
+    governing_positions(ctx, machine, position_id)
+        .iter()
+        .filter_map(|p| p.exit_queue.as_ref())
+        .any(|q| q.pays_the_lower_value == Some(true))
+}
+
+/// The position's data from the feeds of the packages that govern it. A package that only mentions
+/// the position never speaks for it.
+fn governing_positions(
+    ctx: &PipelineCtx,
+    machine: &str,
+    position_id: &str,
+) -> Vec<crate::feed::PositionFeed> {
+    let feed_packages = match ctx
+        .provenance
+        .read()
+        .unwrap()
+        .get(machine)
+        .map(|prov| prov.scope(Some(position_id)))
+    {
+        Some(crate::packages::provenance::FeedScope::Governed { feed_packages }) => feed_packages,
+        _ => return Vec::new(),
+    };
+    feed_packages
+        .iter()
+        .filter_map(|pkg| {
+            ctx.feed
+                .get(machine, pkg)?
+                .positions
+                .get(position_id)
+                .cloned()
+        })
+        .collect()
+}
+
 pub fn feed_facts(
     ctx: &PipelineCtx,
     machine: &str,
@@ -1700,17 +1764,17 @@ fn spend_incomplete_reason(unscalable: &[String]) -> String {
     }
 }
 
-/// The global 24h deployment reading, for a fleet on G1.
+/// The global deployment reading for the 24 h before `now`, for a fleet on G1.
 ///
 /// A view over the per-safe ledgers, which remain the source of truth. Internal bridges between
 /// governed safes are excluded: moving capital between our own safes deploys nothing.
-fn global_counters_for(
+fn global_counters_at(
     ctx: &PipelineCtx,
     g1: &crate::policy::global::GlobalMandate,
+    now: i64,
+    reads: &DayReads<'_>,
 ) -> Result<crate::policy::g1_runtime::GlobalSpend> {
     use std::collections::BTreeMap;
-    let now = chrono::Utc::now().timestamp();
-    let guard = ctx.indexer.lock().unwrap();
 
     // M5: where an internal bridge may land: each governed Safe's own address on its network.
     let governed_safes: std::collections::BTreeSet<(u64, alloy::primitives::Address)> = g1
@@ -1734,7 +1798,7 @@ fn global_counters_for(
         let removed = !ctx.settings.machines.contains_key(safe);
         let removed_unreadable =
             || crate::policy::g1_runtime::REMOVED_SAFE_STILL_SIGNED.to_string();
-        let rows = match guard.spends_since(safe, now - 86_400) {
+        let rows = match reads.spends_since(safe, now - 86_400) {
             Ok(rows) => rows,
             Err(e) if removed => {
                 tracing::warn!(safe, error = %e, "G1 spend for a removed safe is unreadable");
@@ -1745,7 +1809,7 @@ fn global_counters_for(
         };
         let (spent, corrupt) = net_spend_window(
             &rows,
-            |ref_id| guard.charge_ts(safe, ref_id).ok().flatten(),
+            |ref_id| reads.charge_ts(safe, ref_id).ok().flatten(),
             now - 86_400,
         );
         if removed && !corrupt.is_empty() {
@@ -1766,7 +1830,7 @@ fn global_counters_for(
         // token amount, whose units differ. It stays left out once the send has arrived.
         let (internal_raw, ops) = internal_bridge_charges(
             &rows,
-            |ref_id| guard.get_operation(ref_id).ok().flatten(),
+            |ref_id| reads.operation(ref_id),
             ctx.settings.machines.get(safe).map(|m| m.safe),
             &governed_safes,
         );
@@ -1780,11 +1844,7 @@ fn global_counters_for(
         // against a 6-dp safe would understate its spend by 10^12. Omitting the safe would understate
         // the aggregate too, so the aggregate is poisoned instead (`aggregate_spend` treats a missing
         // contributor correctly).
-        let scale = guard
-            .latest_snapshot(safe)
-            .ok()
-            .flatten()
-            .and_then(|r| r.nav_decimals);
+        let scale = reads.scale(safe);
         match g1_contributor(safe, spent, scale) {
             Ok(row) => per_safe.push(row),
             Err(_) if removed => unscalable.push(removed_unreadable()),
@@ -1803,7 +1863,7 @@ fn global_counters_for(
     // or be unreadable, the aggregate is incomplete (fail closed).
     if let Some(scope) = &g1.overlay_scope {
         for safe in scope.pending.keys() {
-            match guard.spends_since(safe, now - 86_400) {
+            match reads.spends_since(safe, now - 86_400) {
                 Ok(rows) if rows.is_empty() => {}
                 Ok(_) => unscalable
                     .push(crate::policy::g1_runtime::REMOVED_SAFE_STILL_SIGNED.to_string()),
@@ -1817,6 +1877,220 @@ fn global_counters_for(
     Ok(crate::policy::g1_runtime::aggregate_spend(
         &per_safe, &internal, unscalable,
     ))
+}
+
+/// What the signed limits' Safes spent in the 24 h before `now`, in `decimals`, and why that total is
+/// not complete, if it isn't. The check of an action and every display of what is left read it here.
+fn fleet_day(
+    ctx: &PipelineCtx,
+    g1: &crate::policy::global::GlobalMandate,
+    decimals: u8,
+    now: i64,
+    reads: &DayReads<'_>,
+) -> (Option<U256>, Option<String>) {
+    let global = match global_counters_at(ctx, g1, now, reads) {
+        Ok(global) => global,
+        Err(e) => {
+            tracing::warn!(error = %e, "global spend aggregation failed — reading marked incomplete (increases fail closed)");
+            return (
+                None,
+                Some(format!("fleet 24h spend aggregation failed: {e}")),
+            );
+        }
+    };
+    // A partial fleet aggregate must poison the reading, not shrink it: a safe dropped for a
+    // missing accounting scale would make the global cap bind against a knowingly smaller sum.
+    let why = global
+        .is_incomplete()
+        .then(|| spend_incomplete_reason(&global.unscalable));
+    match crate::portfolio::Signed::parse_units(&global.spent_24h, decimals) {
+        Ok(v) => (Some(v), why),
+        Err(e) => {
+            // The per-safe counter is strictly smaller than the fleet total under G1; keeping it silently
+            // is the same fail-open as dropping a safe. Mark incomplete.
+            tracing::warn!(
+                error = %e,
+                spent = %global.spent_24h,
+                "global 24h spend does not convert at this safe's decimals — reading marked incomplete (increases fail closed)"
+            );
+            let why = format!(
+                "the fleet 24h spend ({}) does not convert at this safe's decimals: {e}",
+                global.spent_24h
+            );
+            (None, Some(why))
+        }
+    }
+}
+
+/// What counts against `machine`'s daily limit in the 24 h before `now`: every Safe of the signed
+/// overall limits, or this Safe alone under limits of its own. `Err` when any part can't be read:
+/// a smaller sum is never returned. With a later `now` it says what will still count by then, if
+/// nothing else is spent.
+pub(crate) fn day_used(
+    ctx: &PipelineCtx,
+    machine: &str,
+    decimals: u8,
+    now: i64,
+) -> std::result::Result<U256, String> {
+    let g1 = ctx.mandates.active_global();
+    let guard = ctx.indexer.lock().unwrap();
+    day_used_at(
+        ctx,
+        g1.as_ref(),
+        machine,
+        decimals,
+        now,
+        &DayReads::new(&guard, now),
+    )
+}
+
+fn day_used_at(
+    ctx: &PipelineCtx,
+    g1: Option<&crate::policy::global::GlobalMandate>,
+    machine: &str,
+    decimals: u8,
+    now: i64,
+    reads: &DayReads<'_>,
+) -> std::result::Result<U256, String> {
+    if let Some(g) = g1 {
+        return match fleet_day(ctx, g, decimals, now, reads) {
+            (Some(spent), None) => Ok(spent),
+            (_, why) => Err(why.unwrap_or_default()),
+        };
+    }
+    let rows = reads
+        .spends_since(machine, now - 86_400)
+        .map_err(|e| e.to_string())?;
+    let (spent, incomplete) = net_spend_window(
+        &rows,
+        |ref_id| reads.charge_ts(machine, ref_id).ok().flatten(),
+        now - 86_400,
+    );
+    if incomplete.is_empty() {
+        Ok(spent)
+    } else {
+        Err(incomplete.join("; "))
+    }
+}
+
+/// When room under a daily `limit` comes back if nothing else is spent, and how much each time: the
+/// next `count` times. The same total as [`day_used`], taken as of each time a charge leaves, from
+/// one reading of the ledger. Room only grows while nothing is spent, so each next time is found
+/// by halving.
+pub(crate) fn day_frees_up(
+    ctx: &PipelineCtx,
+    machine: &str,
+    decimals: u8,
+    limit: U256,
+    now: i64,
+    count: usize,
+) -> std::result::Result<Vec<(i64, U256)>, String> {
+    use crate::policy::room;
+    let g1 = ctx.mandates.active_global();
+    let safes = match &g1 {
+        Some(g) => g.mandate.safes.clone(),
+        None => vec![machine.to_owned()],
+    };
+    let guard = ctx.indexer.lock().unwrap();
+    let reads = DayReads::new(&guard, now);
+    let mut leaves = std::collections::BTreeSet::new();
+    for safe in &safes {
+        let rows = reads
+            .spends_since(safe, now - 86_400)
+            .map_err(|e| e.to_string())?;
+        // The window holds a charge for its whole last second.
+        leaves.extend(rows.iter().map(|r| r.ts_unix + 86_401).filter(|t| *t > now));
+    }
+    let leaves: Vec<i64> = leaves.into_iter().collect();
+    let left = |at| {
+        let used = day_used_at(ctx, g1.as_ref(), machine, decimals, at, &reads)?;
+        Ok::<_, String>(room::left(limit, used).unwrap_or_default())
+    };
+    let mut before = left(now)?;
+    let mut frees = Vec::new();
+    let mut from = 0;
+    while frees.len() < count {
+        // The first time in `from..` with more room than before.
+        let (mut low, mut high) = (from, leaves.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if left(leaves[middle])? > before {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        let Some(at) = leaves.get(low) else { break };
+        let then = left(*at)?;
+        frees.push((*at, then - before));
+        before = then;
+        from = low + 1;
+    }
+    Ok(frees)
+}
+
+/// The ledger's rows of the 24 h before a time, each read once. Later times see the same rows less
+/// those that have left by then.
+struct DayReads<'a> {
+    store: &'a IndexerStore,
+    since: i64,
+    rows: std::cell::RefCell<std::collections::HashMap<String, Vec<crate::indexer::SpendRow>>>,
+    charges: std::cell::RefCell<std::collections::HashMap<(String, String), Option<i64>>>,
+    operations: std::cell::RefCell<
+        std::collections::HashMap<String, Option<crate::indexer::store::OperationRow>>,
+    >,
+    scales: std::cell::RefCell<std::collections::HashMap<String, Option<u8>>>,
+}
+
+impl<'a> DayReads<'a> {
+    fn new(store: &'a IndexerStore, now: i64) -> Self {
+        Self {
+            store,
+            since: now - 86_400,
+            rows: Default::default(),
+            charges: Default::default(),
+            operations: Default::default(),
+            scales: Default::default(),
+        }
+    }
+
+    /// `since` is never before the time this was made for.
+    fn spends_since(&self, safe: &str, since: i64) -> Result<Vec<crate::indexer::SpendRow>> {
+        debug_assert!(since >= self.since);
+        let mut kept = self.rows.borrow_mut();
+        if !kept.contains_key(safe) {
+            let rows = self.store.spends_since(safe, self.since)?;
+            kept.insert(safe.to_owned(), rows);
+        }
+        let rows = kept.get(safe).into_iter().flatten();
+        Ok(rows.filter(|r| r.ts_unix >= since).cloned().collect())
+    }
+
+    fn charge_ts(&self, safe: &str, ref_id: &str) -> Result<Option<i64>> {
+        let key = (safe.to_owned(), ref_id.to_owned());
+        if let Some(ts) = self.charges.borrow().get(&key) {
+            return Ok(*ts);
+        }
+        let ts = self.store.charge_ts(safe, ref_id)?;
+        self.charges.borrow_mut().insert(key, ts);
+        Ok(ts)
+    }
+
+    fn operation(&self, ref_id: &str) -> Option<crate::indexer::store::OperationRow> {
+        let mut kept = self.operations.borrow_mut();
+        kept.entry(ref_id.to_owned())
+            .or_insert_with(|| self.store.get_operation(ref_id).ok().flatten())
+            .clone()
+    }
+
+    /// The decimals of the Safe's accounting currency, as its latest snapshot has them.
+    fn scale(&self, safe: &str) -> Option<u8> {
+        let mut kept = self.scales.borrow_mut();
+        *kept.entry(safe.to_owned()).or_insert_with(|| {
+            let row = self.store.latest_snapshot(safe).ok().flatten()?;
+            row.nav_decimals
+        })
+    }
 }
 
 /// What every Safe the signed limits name, and the acting one, sent to `recipient` in the last 24 h,
@@ -2212,6 +2486,69 @@ async fn refuse_short_bridge(
     )))
 }
 
+/// A bridge whose minimum gives up more than the module allows for this bridge is refused before the
+/// test run, with both figures and the smallest minimum that fits. It is the module's own rule, and
+/// like the module it applies only while the module isn't open. A mode or limit that can't be read
+/// decides nothing: the test run does, as before.
+async fn refuse_bridge_over_loss(
+    ctx: &PipelineCtx,
+    cfg: &MachineConfig,
+    order: &crate::writes::build::BridgeOrderArgs,
+    amount: U256,
+    minimum: U256,
+) -> Result<()> {
+    let Ok(provider) = ctx.providers.get(&cfg.chain) else {
+        return Ok(());
+    };
+    let module = crate::chain::module::IMakinaXModule::new(cfg.module, provider);
+    let (mode, limit) = (
+        module.operatingMode(),
+        module.getMaxBridgeLossBps(order.bridge_id),
+    );
+    let within = std::time::Duration::from_secs(4);
+    let Ok((Ok(mode), Ok(limit))) =
+        tokio::time::timeout(within, async { tokio::join!(mode.call(), limit.call()) }).await
+    else {
+        return Ok(());
+    };
+    match bridge_loss_words(&crate::portfolio::mode_label(mode), amount, minimum, limit) {
+        Some(words) => Err(Error::InvalidParams(words)),
+        None => Ok(()),
+    }
+}
+
+/// The refusal for a USDC bridge that accepts a larger loss than `limit_bps`, or `None` when it fits
+/// or the module doesn't check it (`mode` "OPEN", or one Orbit doesn't know).
+pub(crate) fn bridge_loss_words(
+    mode: &str,
+    amount: U256,
+    minimum: U256,
+    limit_bps: U256,
+) -> Option<String> {
+    if !matches!(mode, "FENCED" | "WALLED") {
+        return None;
+    }
+    let whole = U256::from(10_000u64);
+    let kept = whole.checked_sub(limit_bps)?;
+    let smallest = amount.checked_mul(kept)?.div_ceil(whole);
+    if minimum >= smallest {
+        return None;
+    }
+    let accepted = limit_refusal::loss_bps(amount, minimum)?;
+    let limit = u64::try_from(limit_bps).ok()?;
+    // CCTP carries USDC only, which has 6 decimals.
+    let usdc = |raw| crate::onboard::swap_exec::units(raw, 6);
+    Some(format!(
+        "This move would accept a loss of up to {}, and the limit for a move to another network is \
+         {}. Nothing was sent. Of {} USDC, at least {} USDC has to arrive: give that as the minimum. \
+         If the bridge's fee is higher than that, only the Safe owner can change the limit.",
+        crate::refusals::bps_words(accepted),
+        crate::refusals::bps_words(limit),
+        usdc(amount),
+        usdc(smallest),
+    ))
+}
+
 /// The words for a bridge larger than the Safe's balance.
 pub(crate) fn short_bridge_words(held: U256, decimals: Option<u8>, symbol: Option<&str>) -> String {
     match (decimals, symbol) {
@@ -2422,6 +2759,7 @@ pub async fn resolve_call(
                 minimum,
                 order.cctp_finality()?,
             )?;
+            refuse_bridge_over_loss(ctx, cfg, &order, amount, minimum).await?;
             let source = ctx.providers.get(&cfg.chain)?;
             let destination = ctx.providers.get(&order.dest_chain)?;
             let (block, _) = crate::bridges::metadata_rpc::verify_route(
@@ -3159,6 +3497,8 @@ fn governed_chain_nav(
         }
         // A transfer that landed on (or left) this Safe after its saved reading is not in that reading:
         // the chain's figure is unknown until re-read. An ops-table check, no live read.
+        // `reading_misses_a_transfer` isn't needed: what it adds is either already unknown above (settled
+        // without a stored value) or still in the balances, which makes a share larger, never smaller.
         let read_at = chrono::DateTime::parse_from_rfc3339(&doc.as_of)
             .ok()?
             .timestamp();
@@ -3201,6 +3541,23 @@ fn governed_chain_nav(
             .iter()
             .filter(|b| b.dest_chain_id == id)
         {
+            // Arrived, and counted by the Safe that received it: adding it again would refuse too
+            // early. If that Safe's figure above is from before the arrival, it still belongs here.
+            if let Some(there) = &b.counted_there {
+                let safe = settings.machines.get(&there.machine).map(|m| m.safe);
+                let read_at = docs
+                    .iter()
+                    .filter(|d| canonical_chain(&d.chain).ok().map(|c| c.1) == Some(id))
+                    .filter(|d| settings.machines.get(&d.machine).map(|m| m.safe) == safe)
+                    .map(|d| d.block)
+                    .max();
+                if read_at.is_some_and(|block| block < there.block) {
+                    let value = there.value.humanize(doc.nav.decimals?);
+                    total = total + Signed::parse_humanized(&value, GLOBAL_SCALE).ok()?;
+                    found = true;
+                }
+                continue;
+            }
             let (Some(v), Some(d), Some(true)) =
                 (b.value_raw, doc.nav.decimals, b.valuation_complete)
             else {
@@ -3849,7 +4206,37 @@ async fn global_gate(
         perp: gathered.perp.clone(),
     };
     let (denial, rules) = crate::policy::global_eval::evaluate_global(g1, &facts);
+    // Words only: what the total this share was compared with leaves out.
+    let denial = denial.map(|d| {
+        use crate::policy::left_out::{OnItsWay, explain};
+        let on_its_way: Vec<OnItsWay> = roll_up
+            .nav
+            .in_flight_double_count_risk
+            .ops
+            .iter()
+            .filter_map(|op| {
+                OnItsWay::from_op(op, |safe| {
+                    let doc = docs.iter().find(|doc| doc.machine == safe)?;
+                    Some((
+                        doc.chain.as_str(),
+                        doc.nav.currency.as_str(),
+                        doc.nav.decimals?,
+                    ))
+                })
+            })
+            .collect();
+        // Only a Safe on HyperEVM can have money on Hyperliquid.
+        let leaves_out_hyperliquid = !facts.is_core_order
+            && !facts.core_spot
+            && docs
+                .iter()
+                .any(|doc| crate::chain::chain_id_for(&doc.chain) == Some(999));
+        explain(d, leaves_out_hyperliquid, &on_its_way)
+    });
     provenance.other_safes_unconfirmed = other_safes_unconfirmed;
+    provenance.position_limit = crate::policy::overlay_scope::resolve(g1, &canonical_chain)
+        .ok()
+        .and_then(|overlay| crate::policy::global_eval::position_limit(g1, overlay, &facts));
     // A1: "Orbit is reading it again" makes it so, for the stale Safes run here.
     if !dev
         && let crate::policy::global_eval::NavBasis::Degraded { stale_held, .. } = &facts.basis
@@ -3895,10 +4282,38 @@ pub(crate) fn policy_error_value(e: Error) -> serde_json::Value {
             remediation,
         })
         .unwrap_or_default(),
+        // The sentence stays plain; the measurement and the next step have their own fields.
+        Error::CoreTransferRefused {
+            ref reason_code,
+            ref technical,
+            ref next,
+            ..
+        } => serde_json::json!({
+            "error": "policy_evaluation_failed",
+            "explanation": e.to_string(),
+            "reason_code": reason_code,
+            "technical": technical,
+            "next": next
+                .as_deref()
+                .unwrap_or(core_transfer::refusal_next(reason_code).0),
+        }),
         e => {
             serde_json::json!({ "error": "policy_evaluation_failed", "explanation": e.to_string() })
         }
     }
+}
+
+/// The name of the currency a Safe counts in, as its last reading has it for these decimals.
+fn counted_in(ctx: &PipelineCtx, machine: &str, decimals: u8) -> Option<String> {
+    let store = ctx.indexer.lock().unwrap();
+    let row = store.latest_snapshot(machine).ok().flatten()?;
+    (row.nav_decimals == Some(decimals)).then_some(row.nav_currency)
+}
+
+/// A figure of the overall limits in a Safe's own decimals, rounded down.
+fn in_units(global: U256, decimals: u8) -> Option<U256> {
+    let less = crate::portfolio::exposure::GLOBAL_SCALE.checked_sub(decimals)?;
+    Some(global / U256::from(10u64).pow(U256::from(less)))
 }
 
 /// Fold a G1 global-cap denial into the per-action verdict.
@@ -3937,6 +4352,38 @@ pub async fn policy_for(
     sim: &SimulationResult,
     dev: bool,
 ) -> Result<PolicyResult> {
+    policy_with(ctx, machine, cfg, call, built, sim, dev, None).await
+}
+
+/// One step of a move that is only planned: figures of the saved reading in place of a simulation's,
+/// and what the steps before it would already have used. Only this module can make one, and nothing
+/// that sends takes one.
+struct Planned {
+    /// Taken by the check.
+    facts: Option<GatheredFacts>,
+    /// Counted against the daily limit by the steps before, in this Safe's units.
+    spent: U256,
+    /// Actions of the steps before.
+    actions: u64,
+    /// Filled by the check: what each limit leaves, and from what amount the owner is asked.
+    rooms: Option<Vec<what_fits::Room>>,
+    review: Option<(crate::policy::mandate::ReviewMode, U256)>,
+}
+
+/// [`policy_for`], or the same check for a [`Planned`] step. A plan changes nothing: it isn't recorded
+/// as a decision, measures no earlier action again, and leaves the loss brake's record alone (whoever
+/// asks about a plan says how the brake stands).
+#[allow(clippy::too_many_arguments)]
+async fn policy_with(
+    ctx: &PipelineCtx,
+    machine: &str,
+    cfg: &MachineConfig,
+    call: &CallSpec,
+    built: &BuiltCall,
+    sim: &SimulationResult,
+    dev: bool,
+    mut planned: Option<&mut Planned>,
+) -> Result<PolicyResult> {
     // Which schema governs this fleet decides which mandate the engine evaluates. Resolved once,
     // here, so no downstream code re-derives it.
     let schema = ctx.mandates.schema_state();
@@ -3974,7 +4421,14 @@ pub async fn policy_for(
     //
     // The facts (and with them the operating mode this lookup keys on) are confirmed first, so no
     // mandate is chosen from a mode the connection could fake.
-    let gathered = gather_facts(ctx, machine, cfg, call, built, sim, dev).await?;
+    let before = planned.as_ref().map(|p| (p.spent, p.actions));
+    let mut gathered = match &mut planned {
+        Some(p) => p
+            .facts
+            .take()
+            .ok_or_else(|| Error::Config("a planned step has no figures".into()))?,
+        None => gather_facts(ctx, machine, cfg, call, built, sim, dev).await?,
+    };
     // A Safe the limits named before it existed is covered only if its module counts value in the
     // currency the limits were signed in. Otherwise only exits run on it, as on a mixed fleet,
     // until the owner signs new limits.
@@ -4005,38 +4459,22 @@ pub async fn policy_for(
     // per-safe ledgers stay the source; this replaces only the reading the cap compares against,
     // converted into the executing safe's accounting decimals.
     if let Some(g) = &g1 {
-        match global_counters_for(ctx, g) {
-            Ok(global) => {
-                // A partial fleet aggregate must poison the reading, not shrink it: a safe dropped for a
-                // missing accounting scale would make the global cap bind against a knowingly smaller sum.
-                if global.is_incomplete() {
-                    counters.spend_incomplete = Some(spend_incomplete_reason(&global.unscalable));
-                }
-                match crate::portfolio::Signed::parse_units(
-                    &global.spent_24h,
-                    gathered.ccy_decimals,
-                ) {
-                    Ok(v) => counters.spent_24h_raw = v,
-                    Err(e) => {
-                        // The per-safe counter is strictly smaller than the fleet total under G1; keeping it silently
-                        // is the same fail-open as dropping a safe. Mark incomplete.
-                        counters.spend_incomplete = Some(format!(
-                            "the fleet 24h spend ({}) does not convert at this safe's decimals: {e}",
-                            global.spent_24h
-                        ));
-                        tracing::warn!(
-                            error = %e,
-                            spent = %global.spent_24h,
-                            "global 24h spend does not convert at this safe's decimals — reading marked incomplete (increases fail closed)"
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                counters.spend_incomplete =
-                    Some(format!("fleet 24h spend aggregation failed: {e}"));
-                tracing::warn!(error = %e, "global spend aggregation failed — reading marked incomplete (increases fail closed)")
-            }
+        let (spent, why) = {
+            let now = chrono::Utc::now().timestamp();
+            let guard = ctx.indexer.lock().unwrap();
+            fleet_day(
+                ctx,
+                g,
+                gathered.ccy_decimals,
+                now,
+                &DayReads::new(&guard, now),
+            )
+        };
+        if let Some(v) = spent {
+            counters.spent_24h_raw = v;
+        }
+        if why.is_some() {
+            counters.spend_incomplete = why;
         }
         // The recipient's daily total is the fleet's too, under the same document. One that can't be
         // read in full is not there, which the cap refuses.
@@ -4060,20 +4498,29 @@ pub async fn policy_for(
             };
         }
     }
+    if let Some((spent, actions)) = before {
+        counters.spent_24h_raw = counters.spent_24h_raw.saturating_add(spent);
+        counters.actions_last_hour += actions;
+        counters.actions_last_day += actions;
+    }
     // Re-measure held actions first, so a loss found now is in the window this check evaluates
     // (and its hold is lifted).
-    if let Some(cfg) = ctx.settings.machines.get(machine) {
+    if before.is_none()
+        && let Some(cfg) = ctx.settings.machines.get(machine)
+    {
         breaker::remeasure_holds(ctx, machine, cfg).await;
     }
-    counters.breaker = breaker_with(
-        ctx,
-        machine,
-        &mandate,
-        gathered.nav_raw,
-        gathered.breaker_cooldown_s,
-        chrono::Utc::now().timestamp(),
-    )?
-    .map(|status| status.state);
+    if before.is_none() {
+        counters.breaker = breaker_with(
+            ctx,
+            machine,
+            &mandate,
+            gathered.nav_raw,
+            gathered.breaker_cooldown_s,
+            chrono::Utc::now().timestamp(),
+        )?
+        .map(|status| status.state);
+    }
     // An outstanding unmeasured action on this position. Retryable holds are re-measured first;
     // an unreadable ledger holds increases (fails closed), never exits.
     if let Some(pid) = gathered.position_id.as_deref() {
@@ -4150,17 +4597,30 @@ pub async fn policy_for(
     let feed_refused = ctx
         .severity
         .feed_refusal(machine, gathered.position_id.as_deref());
-    let mut result = crate::policy::engine::evaluate_with_reasons(
-        &mandate,
-        &facts,
-        &counters,
-        tier,
-        severity,
-        severity_res.unverified_reason(),
-        severity_res.not_covered(),
-        feed_refused.as_deref(),
-        &sim.operating_mode,
+    let evaluate = |facts: &ActionFacts<'_>| {
+        crate::policy::engine::evaluate_with_reasons(
+            &mandate,
+            facts,
+            &counters,
+            tier,
+            severity,
+            severity_res.unverified_reason(),
+            severity_res.not_covered(),
+            feed_refused.as_deref(),
+            &sim.operating_mode,
+        )
+    };
+    let mut result = evaluate(&facts);
+    // How the position is left, said before money goes in and with the request to take it out.
+    // Words only: no rule reads them.
+    let notes = exit_notes(
+        ctx,
+        machine,
+        gathered.position_id.as_deref(),
+        result.classification == "increase",
+        facts.starts_exit,
     );
+    result.warnings.extend(notes);
     // On a mixed fleet only an exit goes on to be decided; every other action stops here with the plain fix.
     if let Some(refusal) = &mixed_refusal
         && !mixed_fleet_permits(result.classification)
@@ -4176,6 +4636,7 @@ pub async fn policy_for(
     // G1: the caps that divide by global NAV. Runs alongside the per-action evaluation above,
     // first-deny-wins, and both rule lists are merged into one record so an operator sees every rule that ran.
     let mut other_safes_unconfirmed = false;
+    let mut position_limit = None;
     if let Some(g) = &g1 {
         let (global_denial, global_rules, provenance) = global_gate(
             ctx,
@@ -4191,6 +4652,9 @@ pub async fn policy_for(
         other_safes_unconfirmed = provenance
             .as_ref()
             .is_some_and(|p| p.other_safes_unconfirmed);
+        position_limit = provenance
+            .as_ref()
+            .and_then(|p| in_units(p.position_limit?, facts.ccy_decimals));
         if let Some(p) = provenance {
             // Provenance rides the result: when a cap denies, "against what NAV, measured when" is
             // answerable from the same object that carries the refusal.
@@ -4225,6 +4689,83 @@ pub async fn policy_for(
         );
     }
 
+    if let Some(p) = &mut planned {
+        p.rooms = what_fits::rooms(&mandate, &facts, &counters, position_limit);
+        p.review = what_fits::review_above(&mandate, &counters, facts.ccy_decimals);
+    }
+    // A limit that refused also says how much would fit. A Hyperliquid order's limits come from its
+    // account, and a borrow's from what it leaves behind, so nothing is said there.
+    let refused_by = match &result.verdict {
+        Verdict::Deny { rule, .. }
+            if before.is_none() && !gathered.is_core_order && !gathered.is_debt_position =>
+        {
+            what_fits::by_amount(rule, position_limit)
+        }
+        _ => None,
+    };
+    let fits = match refused_by {
+        None => None,
+        Some(false) => Some(what_fits::NO_AMOUNT.to_owned()),
+        Some(true) => {
+            let rooms = what_fits::rooms(&mandate, &facts, &counters, position_limit);
+            let mut named = None;
+            if let Some((tight, others)) = rooms.as_deref().and_then(|r| r.split_first()) {
+                // The amount goes through the whole check once before it is named.
+                let mut refused = None;
+                if !tight.left.is_zero() {
+                    let mut smaller = facts;
+                    smaller.position_value_after_raw =
+                        what_fits::position_after(&smaller, tight.left);
+                    smaller.notional_raw = Some(tight.left);
+                    gathered.position_value_after_raw = smaller.position_value_after_raw;
+                    gathered.notional_raw = smaller.notional_raw;
+                    if let Verdict::Deny { explanation, .. } = evaluate(&smaller).verdict {
+                        refused = Some(explanation);
+                    } else if let Some(g) = &g1 {
+                        refused = global_gate(ctx, machine, cfg, g, &gathered, true, dev)
+                            .await
+                            .0
+                            .map(|d| d.explanation);
+                    }
+                }
+                if refused.is_none() {
+                    let more = (tight.rule == "caps.daily_deployment")
+                        .then(|| {
+                            let d = gathered.ccy_decimals;
+                            let limit = parse_amount(&mandate.caps.daily_deployment, d).ok()?;
+                            let now = chrono::Utc::now().timestamp();
+                            let frees = day_frees_up(ctx, machine, d, limit, now, 1).ok()?;
+                            let (at, raw) = *frees.first()?;
+                            // Never more than the next limit leaves.
+                            let next = others.first().map(|r| r.left - tight.left);
+                            Some((at, next.map_or(raw, |n| raw.min(n))))
+                        })
+                        .flatten();
+                    let review =
+                        what_fits::review_above(&mandate, &counters, gathered.ccy_decimals);
+                    named = Some(what_fits::sentence(
+                        tight,
+                        more,
+                        review,
+                        gathered.ccy_decimals,
+                        counted_in(ctx, machine, gathered.ccy_decimals).as_deref(),
+                    ));
+                } else {
+                    named = refused.as_deref().map(what_fits::other_reason);
+                }
+            }
+            Some(named.unwrap_or_else(|| what_fits::NOT_CHECKED.to_owned()))
+        }
+    };
+    if let Some(fits) = fits
+        && let Verdict::Deny { explanation, .. } = &mut result.verdict
+    {
+        for words in std::iter::once(explanation).chain(&mut result.limit_in_words) {
+            let stop = if words.ends_with('.') { "" } else { "." };
+            words.push_str(&format!("{stop} {fits}"));
+        }
+    }
+
     // Facts no reference could double-check are marked, never refused. The other Safes' HyperCore count too.
     let unconfirmed = gathered
         .facts_unconfirmed
@@ -4237,6 +4778,9 @@ pub async fn policy_for(
     // serialize, and `stamp` is the only constructor.
     let result = result.stamp(stamp);
 
+    if before.is_some() {
+        return Ok(result);
+    }
     ctx.audit.record(
         "policy",
         machine,
@@ -4425,6 +4969,7 @@ async fn send_gate(
     ctx: &PipelineCtx,
     machine: &str,
     cfg: &MachineConfig,
+    only_closes: bool,
 ) -> Option<(
     crate::writes::execute::ExecuteBlocker,
     String,
@@ -4462,6 +5007,7 @@ async fn send_gate(
         &crate::onboard::reference_rpc::configured_safe_addresses(&ctx.settings, &cfg.chain),
         crate::onboard::reference_reads::Tuning::from_fork(&ctx.settings.fork),
         false,
+        only_closes,
     )
     .await;
     match checked {
@@ -4727,7 +5273,11 @@ pub async fn simulate_with_policy(
     let transfer_amount_line = transfer_plan_sim
         .as_ref()
         .and_then(core_transfer::amount_line);
-    let transfer_notes = transfer_plan_sim.map(|plan| plan.notes).unwrap_or_default();
+    let mut transfer_notes = transfer_plan_sim.map(|plan| plan.notes).unwrap_or_default();
+    // Said before the money goes, and only here: the send doesn't wait for this read.
+    if core_transfer::is_perp_deposit(ctx, machine, call) {
+        transfer_notes.extend(core_transfer::way_back_note(ctx, machine, cfg.safe).await);
+    }
     let policy_value = Some(
         match crate::heap_future::on_heap(|| {
             policy_for(
@@ -4844,7 +5394,10 @@ pub async fn simulate_with_policy(
     // The live-send connection gate, checked (and run on demand) here too, so "Ready" is never
     // followed by a refusal for it.
     let gate = if matches!(target, crate::writes::ExecTarget::Mainnet) && !cfg.safe.is_zero() {
-        crate::heap_future::on_heap(|| send_gate(ctx, machine, cfg)).await
+        crate::heap_future::on_heap(|| {
+            send_gate(ctx, machine, cfg, core_perp::only_closes(cfg, &built, &sim))
+        })
+        .await
     } else {
         None
     };
@@ -5074,6 +5627,29 @@ async fn execution_policy(
     Ok(policy)
 }
 
+/// An action that spends, once its limits allow it, first looks at sends that were given up and
+/// may have arrived since (`reliability::late_sends`). True when that changed what counts, so the
+/// limits are decided again. A close, or anything else that doesn't spend, never waits for it.
+async fn late_sends_changed_limits(
+    ctx: &PipelineCtx,
+    policy: Option<&crate::policy::PolicyResult>,
+    target: ExecTarget,
+    key: &str,
+) -> bool {
+    let spends = policy.is_some_and(|p| {
+        crate::reliability::late_sends::asked_by(p.classification, p.declared_exit_evidenced)
+            && !matches!(p.verdict, Verdict::Deny { .. })
+    });
+    if !spends || !matches!(target, ExecTarget::Mainnet) {
+        return false;
+    }
+    let now = chrono::Utc::now().timestamp();
+    crate::heap_future::on_heap(|| {
+        crate::reliability::late_sends::before_limits(&ctx.indexer, &ctx.providers, key, now)
+    })
+    .await
+}
+
 /// A retry's newly required review is never covered by the earlier allow. The caller must
 /// return to the normal proposal path; nothing is sent here.
 pub(crate) fn retry_policy_gate(verdict: Option<&Verdict>) -> Result<()> {
@@ -5122,6 +5698,9 @@ async fn execute_with_policy_inner(
     // A retry of an action that already went through (or may be in flight) is answered from the
     // ledger before anything that can refuse it for a reason that no longer matters (expired
     // receipt, re-quote, setup check). No reservation or audit side effect runs first.
+    // Keep it before the first wait: `execute_action` stops this call when its time is up, and a
+    // repeat of a queued action must be answered even then. Its timeout answer looks only at the
+    // row under this key, not at the one under the review's id.
     let request_digest = request_digest(call);
     if let Some(earlier) = earlier_answer(ctx, machine, core, &request_digest)? {
         return Ok(earlier);
@@ -5248,6 +5827,12 @@ async fn execute_with_policy_inner(
         )
     })
     .await?;
+    if late_sends_changed_limits(ctx, policy.as_ref(), core.target, &core.idempotency_key).await {
+        policy = crate::heap_future::on_heap(|| {
+            execution_policy(ctx, machine, cfg, call, &built, &facts_sim, false)
+        })
+        .await?;
+    }
     // The transfer preflight, with the before-balances the later Core read is judged against.
     let mut transfer_plan =
         crate::heap_future::on_heap(|| core_transfer::gather(ctx, machine, cfg, call, &facts_sim))
@@ -5333,8 +5918,36 @@ async fn execute_with_policy_inner(
                     // The review remembers where the caller asked to execute; approval must not silently reroute to a dev fork.
                     target: core.target.label().to_string(),
                 };
-                let (pending, inserted) =
-                    preserve_pending_review(&ctx.indexer, pending, protected)?;
+                if !protected {
+                    // The same request sent twice at once: the second one gets the first's review.
+                    let there = {
+                        let guard = ctx.indexer.lock().unwrap();
+                        let there = guard.insert_pending_for_key(
+                            &pending,
+                            &core.idempotency_key,
+                            &request_digest,
+                        )?;
+                        if there.is_none() {
+                            close_refused_attempt(&guard, &core.idempotency_key, now);
+                        }
+                        there
+                    };
+                    if let Some((review, asked)) = there {
+                        return repeat_of_queued(
+                            ctx,
+                            machine,
+                            core,
+                            &request_digest,
+                            &review,
+                            &asked,
+                        );
+                    }
+                }
+                let (pending, inserted) = if protected {
+                    preserve_pending_review(&ctx.indexer, pending, protected)?
+                } else {
+                    (pending, true)
+                };
                 if !inserted {
                     return Ok(ExecOutcome::PendingConfirmation {
                         pending_id: pending.id,
@@ -5402,12 +6015,7 @@ async fn execute_with_policy_inner(
         let _ = ctx
             .receipts
             .verify_and_consume(&core.sim_receipt, receipt_key, 0);
-        refreshed = ExecuteArgsCore {
-            sim_receipt: facts_sim.sim_receipt.id.clone(),
-            idempotency_key: core.idempotency_key.clone(),
-            initiator: core.initiator.clone(),
-            target: core.target,
-        };
+        refreshed = core.with_receipt(&facts_sim.sim_receipt.id);
         &refreshed
     } else {
         core
@@ -5426,6 +6034,7 @@ async fn execute_with_policy_inner(
             &facts_sim.operating_mode,
             facts_sim.gas_budget.as_ref(),
             Some(request_digest.as_str()),
+            core_perp::only_closes(cfg, &built, &facts_sim),
         )
     })
     .await
@@ -5487,12 +6096,7 @@ async fn execute_with_policy_inner(
             })
             .await?;
             sent_from_ms = now_unix_ms();
-            let retried = ExecuteArgsCore {
-                sim_receipt: facts_sim.sim_receipt.id.clone(),
-                idempotency_key: core.idempotency_key.clone(),
-                initiator: core.initiator.clone(),
-                target: core.target,
-            };
+            let retried = core.with_receipt(&facts_sim.sim_receipt.id);
             crate::heap_future::on_heap(|| {
                 run_execute(
                     ctx,
@@ -5505,6 +6109,7 @@ async fn execute_with_policy_inner(
                     &facts_sim.operating_mode,
                     facts_sim.gas_budget.as_ref(),
                     Some(request_digest.as_str()),
+                    core_perp::only_closes(cfg, &built, &facts_sim),
                 )
             })
             .await
@@ -5687,6 +6292,13 @@ async fn confirm_on_core(
                 // spot.
                 let safe = cfg.safe;
                 let record = sent.clone();
+                let group = core_transfer::send_group_in(
+                    &ctx.indexer.lock().unwrap(),
+                    machine,
+                    &result.idempotency_key,
+                    &sent,
+                    sent_unix,
+                );
                 crate::heap_future::on_heap(|| {
                     core_transfer::confirm_dex_move_after_send(
                         &sent,
@@ -5694,9 +6306,9 @@ async fn confirm_on_core(
                         attempts,
                         crate::broadcast_outcome::RECONCILE_DELAY,
                         move || {
-                            let record = record.clone();
+                            let (record, group) = (record.clone(), group.clone());
                             async move {
-                                core_transfer::read_dex_move_ledger(safe, &record, sent_unix).await
+                                core_transfer::read_dex_move_ledger(safe, &record, group).await
                             }
                         },
                     )
@@ -5889,9 +6501,167 @@ pub(crate) fn persist_core_order(indexer: &IndexerStore, result: &ExecutionResul
 
 /// Identity of the request a key was first used for. The requested call, not the resolved one:
 /// a swap re-quotes, and the retry asks for the same thing.
-fn request_digest(call: &CallSpec) -> String {
+pub(crate) fn request_digest(call: &CallSpec) -> String {
     let bytes = serde_json::to_vec(call).unwrap_or_default();
     format!("{:x}", alloy::primitives::keccak256(bytes))
+}
+
+fn key_reused() -> Error {
+    // The caller's input, not Orbit's configuration.
+    Error::InputRefused {
+        code: "idempotency_key_reused",
+        message: "This request key was already used for a different action. Nothing was sent; use a new key for this one."
+            .into(),
+    }
+}
+
+/// The key's action ran, or may have, and this request isn't word for word the same. It can still be
+/// the same action: a swap asked for again has a new quote.
+fn key_already_ran() -> Error {
+    Error::InputRefused {
+        code: "idempotency_key_reused",
+        message: "An action already ran under this key. Nothing was sent by this call. If this is \
+                  the same action, don't send it again; check the position or balance. Use a new \
+                  key only if the user wants a second, different action."
+            .into(),
+    }
+}
+
+/// Whether it is certain that nothing of review `id` reaches the chain any more: it ended before any
+/// send, the network can no longer take the send, or it undid it. `closed`: the review's own status
+/// says that it ended before any send, which counts only when no row speaks of one.
+fn is_over_for_good(ctx: &PipelineCtx, id: &str, closed: bool) -> Result<bool> {
+    use crate::reliability::{first_send, status as st};
+    let store = ctx.indexer.lock().unwrap();
+    let ran = store.get_execution(id)?;
+    if ran.as_ref().is_some_and(|row| row.status == "reverted") {
+        return Ok(true);
+    }
+    Ok(match store.get_operation(id)? {
+        Some(op) => {
+            let decided = matches!(
+                op.status.as_str(),
+                st::REVERTED | st::CANCELLED | st::NOT_EXECUTED_ATTESTED
+            );
+            // Any other status proves nothing: `not_on_chain` can still turn up, and
+            // `rpc_unavailable` can't tell whether a send went out.
+            (decided && first_send::of(&op).is_none()) || store.can_no_longer_arrive(id)
+        }
+        None => ran.is_none() && closed,
+    })
+}
+
+/// The refusal for a request that differs from the one queued under its key. While that one can
+/// still run or arrive, a new key would send the same action twice.
+fn other_request_under_key(ctx: &PipelineCtx, review: &PendingConfirmation) -> Result<Error> {
+    let sent = ctx.indexer.lock().unwrap().sent_review(&review.id)?;
+    let status = sent.map_or(review.status.as_str(), |s| s.status);
+    let lapsed = review.expires_unix < chrono::Utc::now().timestamp();
+    Ok(match status {
+        "executed" => key_already_ran(),
+        "pending" if lapsed => key_reused(),
+        "failed" | "expired" | "objected" | "rejected" | "dropped"
+            if is_over_for_good(ctx, &review.id, status != "dropped")? =>
+        {
+            key_reused()
+        }
+        _ => Error::InputRefused {
+            code: "queued_action_open",
+            message: format!(
+                "An action is already queued under this key as `{}` and is still open. Nothing was \
+                 sent by this call. If this is the same action, don't send it under a new key: both \
+                 could run. Look it up with get_confirmation and this pending_id. Use a new key only \
+                 if the user wants a second, different action.",
+                review.id
+            ),
+        },
+    })
+}
+
+/// The answer to a repeat of an action that was queued for approval or a waiting period: the
+/// review that is already there, or what became of it. Never a second one.
+fn repeat_of_queued(
+    ctx: &PipelineCtx,
+    machine: &str,
+    core: &ExecuteArgsCore,
+    digest: &str,
+    review: &PendingConfirmation,
+    asked: &str,
+) -> Result<ExecOutcome> {
+    if review.machine != machine || review.target != core.target.label() {
+        return Err(key_reused());
+    }
+    if asked != digest {
+        return Err(other_request_under_key(ctx, review)?);
+    }
+    // It ran: its own record answers, under the review's id.
+    let ran = ctx.indexer.lock().unwrap().get_execution(&review.id)?;
+    if let Some(row) = ran {
+        let mut result: ExecutionResult = serde_json::from_str(&row.result_json).map_err(|e| {
+            Error::Internal(eyre::eyre!(
+                "{}",
+                crate::redact::scrub(&format!("stored execution result corrupt: {}", e))
+            ))
+        })?;
+        result.duplicate = true;
+        return Ok(ExecOutcome::Executed(result));
+    }
+    if let Some((tx, status)) = crate::writes::execute::already_broadcast(&ctx.indexer, &review.id)?
+    {
+        return Err(crate::writes::execute::in_flight_refusal(
+            &review.id,
+            tx.as_deref(),
+            &status,
+        ));
+    }
+    let id = &review.id;
+    let lapsed = review.expires_unix < chrono::Utc::now().timestamp();
+    let over = |what: &str| Error::InputRefused {
+        code: "queued_action_closed",
+        message: format!(
+            "This action was queued as `{id}` and {what}. Nothing was sent by this call. If the \
+             user still wants it, prepare it again with a new idempotency key."
+        ),
+    };
+    match review.status.as_str() {
+        "pending" if !lapsed => Ok(ExecOutcome::PendingConfirmation {
+            pending_id: id.clone(),
+            reason: format!("already queued, not queued again: {}", review.reason),
+            approve_hint: review_hint(
+                match review.mode.as_str() {
+                    "veto_window" => crate::policy::mandate::ReviewMode::VetoWindow,
+                    _ => crate::policy::mandate::ReviewMode::ExplicitApproval,
+                },
+                review.resolve_after,
+                &core.target,
+            ),
+        }),
+        "pending" | "expired" if is_over_for_good(ctx, id, true)? => {
+            Err(over("it ran out of time before it was approved"))
+        }
+        "objected" | "rejected" if is_over_for_good(ctx, id, true)? => {
+            Err(over("the user said no to it"))
+        }
+        "executing" => Err(Error::InputRefused {
+            code: "queued_action_running",
+            message: format!(
+                "This action was queued as `{id}` and is being run right now. It isn't queued \
+                 again. Look it up with get_confirmation and this pending_id."
+            ),
+        }),
+        "failed" if is_over_for_good(ctx, id, true)? => {
+            Err(over("it failed; get_confirmation says why"))
+        }
+        "dropped" if is_over_for_good(ctx, id, false)? => Err(over("the network never took it")),
+        _ => Err(Error::InputRefused {
+            code: "queued_action_unresolved",
+            message: format!(
+                "This action was queued as `{id}` and may have been sent. Don't send it again under \
+                 a new key. Look it up with get_confirmation and this pending_id, and check the \
+                 position or balance."
+            ),
+        }),
+    }
 }
 
 /// What the ledger already says about this key, if anything. Same two reads `writes::execute`
@@ -5903,14 +6673,6 @@ fn earlier_answer(
     core: &ExecuteArgsCore,
     digest: &str,
 ) -> Result<Option<ExecOutcome>> {
-    // The caller's input, not Orbit's configuration.
-    let reused = || {
-        Error::InputRefused {
-        code: "idempotency_key_reused",
-        message: "This request key was already used for a different action. Nothing was sent; use a new key for this one."
-            .into(),
-    }
-    };
     let row = ctx
         .indexer
         .lock()
@@ -5920,7 +6682,7 @@ fn earlier_answer(
         let ran = crate::writes::run_on::recorded(&row.result_json);
         let asked = crate::writes::RunOn::from_target(core.target);
         if row.machine != machine || ran.is_some_and(|r| r != asked) {
-            return Err(reused());
+            return Err(key_reused());
         }
         let stored: serde_json::Value = serde_json::from_str(&row.result_json).unwrap_or_default();
         if stored
@@ -5928,7 +6690,11 @@ fn earlier_answer(
             .and_then(|d| d.as_str())
             .is_some_and(|d| d != digest)
         {
-            return Err(reused());
+            return Err(if row.status == "reverted" {
+                key_reused()
+            } else {
+                key_already_ran()
+            });
         }
         let mut result: ExecutionResult = serde_json::from_str(&row.result_json).map_err(|e| {
             Error::Internal(eyre::eyre!(
@@ -5938,6 +6704,14 @@ fn earlier_answer(
         })?;
         result.duplicate = true;
         return Ok(Some(ExecOutcome::Executed(result)));
+    }
+    let queued = ctx
+        .indexer
+        .lock()
+        .unwrap()
+        .pending_by_agent_key(&core.idempotency_key)?;
+    if let Some((review, asked)) = queued {
+        return repeat_of_queued(ctx, machine, core, digest, &review, &asked).map(Some);
     }
     if let Some((tx, status)) =
         crate::writes::execute::already_broadcast(&ctx.indexer, &core.idempotency_key)?
@@ -6152,6 +6926,15 @@ pub(crate) fn record_operation_outcome(
             detail["activity_provenance"]["module"] = serde_json::json!(cfg.module);
         }
     }
+    #[cfg(feature = "write")]
+    if matches!(call, CallSpec::Swap { .. }) && crate::reliability::is_resolvable(status) {
+        let before = ctx
+            .indexer
+            .lock()
+            .unwrap()
+            .get_operation(&core.idempotency_key);
+        crate::writes::open_like::keep_tokens(&mut detail, before.ok().flatten().as_ref());
+    }
     let detail_json = serde_json::to_string(&detail).unwrap_or(detail_json);
     let row = crate::indexer::store::OperationRow {
         id: core.idempotency_key.clone(),
@@ -6343,6 +7126,64 @@ pub(crate) fn expired_on_arrival(state_dir: &std::path::Path, id: &str, now: i64
     }
 }
 
+/// What an expired simulation was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpiredCall {
+    /// Exactly this call, as it would be built now.
+    Same,
+    /// A swap whose quote has expired too.
+    NewQuote,
+    /// Another call, or nothing Orbit can tell.
+    Other,
+}
+
+/// Whether `receipt` is the simulation of exactly this call. It only reads: the receipt isn't used
+/// up, and nothing is reserved or recorded.
+pub(crate) async fn expired_call(
+    ctx: &PipelineCtx,
+    machine: &str,
+    call: &CallSpec,
+    receipt: &str,
+    from: Address,
+    run_on: crate::writes::RunOn,
+) -> ExpiredCall {
+    // Asked before resolving, which would fetch another quote.
+    if let CallSpec::Swap {
+        quote_id: Some(id), ..
+    } = call
+        && matches!(
+            ctx.quotes.get_fresh(id, machine),
+            Err(Error::QuoteStale { .. })
+        )
+    {
+        return ExpiredCall::NewQuote;
+    }
+    let same = async {
+        let ctx = &ctx.for_run(run_on)?;
+        let cfg = ctx.cfg(machine)?;
+        let lib = ctx.lib(machine)?;
+        let resolved =
+            crate::heap_future::on_heap(|| resolve_call(ctx, machine, cfg, call)).await?;
+        if resolved.requote.is_some() {
+            return Ok(ExpiredCall::NewQuote);
+        }
+        let built = build_governed_call(
+            ctx,
+            machine,
+            cfg,
+            lib,
+            &resolved.call,
+            resolved.claim.as_ref(),
+        )?;
+        ctx.receipts.peek(
+            receipt,
+            crate::writes::build::call_key(&cfg.chain, machine, from, &built),
+        )?;
+        Ok::<_, Error>(ExpiredCall::Same)
+    };
+    same.await.unwrap_or(ExpiredCall::Other)
+}
+
 /// Replace the caller's receipt with the fresh facts simulation only when the caller's receipt
 /// is for this exact call and merely outlived its window.
 pub(crate) fn substitute_stale_receipt(window: &Result<()>, same_call: bool) -> bool {
@@ -6363,6 +7204,8 @@ async fn run_execute(
     gas_budget: Option<&crate::writes::gas::GasBudget>,
     // The request this key is first used for, written with the ledger row.
     request_digest: Option<&str>,
+    // What the execute-time simulation shows of the order (`core_perp::only_closes`).
+    only_closes: bool,
 ) -> Result<ExecutionResult> {
     let subscription_provenance = ctx
         .provenance
@@ -6436,6 +7279,7 @@ async fn run_execute(
         gas_budget,
         &subscription_provenance,
         request_digest,
+        only_closes,
     )
     .await;
     if let Some((hold, spend)) = hold {
@@ -6455,7 +7299,14 @@ async fn run_execute(
             before.as_ref(),
             after.as_ref().map(Option::as_ref).map_err(|_| ()),
         ) {
-            HoldAction::Discard => store.discard_policy_reservation(machine, key).map(|_| ()),
+            HoldAction::Discard => {
+                // A mined revert is over: there is nothing left to note.
+                let wrote = end == AttemptEnd::Failed
+                    && after
+                        .as_ref()
+                        .is_ok_and(|after| probe_written(before.as_ref(), after.as_ref()));
+                crate::reliability::first_send::give_back(&store, machine, key, wrote)
+            }
             // Charged even if reconcile released a shared hold meanwhile.
             HoldAction::Commit => store.commit_attempt_spend(&spend),
             HoldAction::Keep => Ok(()),
@@ -6544,6 +7395,15 @@ fn pending_review_id(
     )
     .map_err(Error::Config)?;
     Ok(core.idempotency_key.clone())
+}
+
+/// An earlier attempt under this key was refused, and the action is queued now: the old entry no
+/// longer says what became of it. One that may have been sent stays as it is.
+#[cfg(feature = "write")]
+fn close_refused_attempt(store: &IndexerStore, key: &str, now: i64) {
+    if let Err(e) = crate::reliability::settle::settle_requeued(store, key, now) {
+        tracing::warn!(op = %key, error = %e, "the refused attempt of a queued action stays open");
+    }
 }
 
 /// Protected operation IDs are also review IDs. Preserve the first scheduled review atomically,
@@ -6688,7 +7548,11 @@ pub(crate) fn keep_for_reading(rule: &str, result_json: Option<&str>) -> Option<
 #[cfg(feature = "write")]
 pub(crate) fn review_status_after_error(e: &Error) -> (&'static str, &'static str) {
     match e {
-        Error::BroadcastUnknown(_) => ("unresolved", "ReviewUnresolved"),
+        // Signed and refused for want of gas: it may still arrive, and an action prepared again
+        // would go out beside it under another key.
+        Error::BroadcastUnknown(_) | Error::SendRefusedForGas { .. } => {
+            ("unresolved", "ReviewUnresolved")
+        }
         _ => ("failed", "ReviewFailed"),
     }
 }
@@ -6708,7 +7572,7 @@ pub(crate) fn acting_reading_is_old(
                 now,
                 ctx.settings.mcp.poll_interval_s,
                 &row.nav,
-            ) || crate::portfolio::transfer_landed_since(&ctx.indexer, machine, chain, row.ts_unix)
+            ) || crate::portfolio::reading_misses_a_transfer(&ctx.indexer, &row, chain)
         }
         _ => true,
     }
@@ -7075,7 +7939,12 @@ async fn run_confirmed_inner(
     }
     if pending.expires_unix < now {
         let guard = ctx.indexer.lock().unwrap();
-        guard.set_pending_status(pending_id, "expired", None)?;
+        if !guard.expire_pending(pending_id)? {
+            return Err(Error::InvalidParams(format!(
+                "pending confirmation `{pending_id}` changed meanwhile; nothing was sent by this \
+                 call. Read it again."
+            )));
+        }
         let _ = guard.record_review_event(
             &pending.machine,
             pending_id,
@@ -7337,7 +8206,7 @@ async fn run_confirmed_inner(
         return Err(err);
     }
 
-    let policy = policy_for(
+    let mut policy = policy_for(
         ctx,
         &machine,
         cfg,
@@ -7347,6 +8216,9 @@ async fn run_confirmed_inner(
         matches!(target, ExecTarget::Dev),
     )
     .await?;
+    if late_sends_changed_limits(ctx, Some(&policy), target, pending_id).await {
+        policy = policy_for(ctx, &machine, cfg, &call, &built, &sim, false).await?;
+    }
     if let Verdict::Deny {
         rule,
         explanation,
@@ -7427,6 +8299,16 @@ async fn run_confirmed_inner(
     // to dev). Mainnet authorization (non-dev signer + active mandate, not paused) is re-checked
     // inside execute.
     let core = confirmed_core(pending_id, sim.sim_receipt.id.clone(), target);
+    // What the person approved, in the review's own words: saved with the send.
+    crate::writes::sent_words::keep_line(
+        &core.sim_receipt,
+        &crate::owner::needs_you::review_words(
+            &pending,
+            &cfg.chain,
+            &crate::owner::needs_you::CtxLookup(ctx),
+        ),
+        chrono::Utc::now().timestamp(),
+    );
     // The approval path gates too. The queued call was gated when proposed, but a review window is
     // minutes to hours long and these facts change by transaction (a route can be de-registered, a
     // mode can change, an operator can be removed). Scoped to the call's own lane it is a dozen
@@ -7493,6 +8375,7 @@ async fn run_confirmed_inner(
         &sim.operating_mode,
         sim.gas_budget.as_ref(),
         None,
+        core_perp::only_closes(cfg, &built, &sim),
     )
     .await;
     // An approved HyperCore order is recorded like one sent without a review: the order block goes
@@ -7616,10 +8499,21 @@ async fn run_confirmed_inner(
             breaker::record_observation(&exec_ctx, &machine, cfg, r, &sim).await;
         }
         Err(e) => {
+            // Whatever the error says, the send's own row decides whether something may be out. A
+            // ledger that doesn't answer proves nothing.
+            // A signed send that was given up counts as well, while it can still arrive.
+            let may_be_out = !matches!(
+                crate::writes::execute::may_be_out(&exec_ctx.indexer, pending_id),
+                Ok(None)
+            );
             let guard = ctx.indexer.lock().unwrap();
             // An unknown send outcome is `unresolved`, with the same advice the agent route gives:
             // the send may still land, so the review never reads as failed.
-            let (status, kind) = review_status_after_error(e);
+            let (status, kind) = if may_be_out {
+                ("unresolved", "ReviewUnresolved")
+            } else {
+                review_status_after_error(e)
+            };
             guard.set_pending_status(pending_id, status, Some(&e.to_string()))?;
             let mut ev = serde_json::json!({ "phase": "execution", "reason": e.to_string() });
             if status == "unresolved" {
@@ -7834,6 +8728,24 @@ pub const BREAKER_UNVERIFIABLE_OPEN_TRIP: &str = "circuit breaker: a loss-check 
      still run. Whether it can clear can't be checked just now, because the portfolio value \
      couldn't be read";
 
+/// The charge second behind the first time room comes back. A time that can't be read is left out;
+/// what is left today has its own reading and stays.
+fn first_free(frees: std::result::Result<Vec<(i64, U256)>, String>) -> Option<i64> {
+    match frees {
+        Ok(frees) => frees.first().map(|(at, _)| at - 86_400),
+        Err(e) => {
+            tracing::warn!(error = %e, "when the daily limit frees up couldn't be read");
+            None
+        }
+    }
+}
+
+/// Said when what is left of the daily limit can't be read. Without the reason, which can change
+/// from one reading to the next: every new text in the warnings becomes an event.
+pub const DAY_UNREAD: &str = "Orbit couldn't check how much of the daily limit is left, because the \
+     spending of the last 24 hours couldn't be read in full. Actions that add money are refused \
+     until it can be; exits still run.";
+
 /// Compact policy block for get_portfolio. Spends are stored in accounting-ccy raw units, so
 /// the cap is parsed at the machine's real ccy decimals; this costs provider round-trips (the
 /// accounting currency and its decimals: up to two eth_calls, only on machines with a mandate).
@@ -7855,24 +8767,8 @@ pub async fn portfolio_policy_block(
     let now = chrono::Utc::now().timestamp();
     // Resolved before the indexer lock, as `counters_for` does.
     let fleet_wide = cadence_is_fleet_wide(ctx);
-    let (spent, pending, pending_reviews, oldest_charge_ts, actions_hour, actions_day) = {
+    let (pending, pending_reviews, actions_hour, actions_day) = {
         let guard = ctx.indexer.lock().unwrap();
-        let spends = guard
-            .spends_since(machine, now - 86_400)
-            .unwrap_or_default();
-        let mut spent = U256::ZERO;
-        let mut oldest: Option<i64> = None;
-        for s in &spends {
-            let Ok(v) = s.notional_raw.parse::<U256>() else {
-                continue;
-            };
-            if s.kind == "release" {
-                spent = spent.saturating_sub(v);
-            } else {
-                spent += v;
-                oldest = Some(oldest.map_or(s.ts_unix, |o: i64| o.min(s.ts_unix)));
-            }
-        }
         // Visible pending reviews (compact: the doc has a 4KB budget).
         let reviews: Vec<serde_json::Value> = guard
             .list_pending(Some(machine), now)
@@ -7892,10 +8788,8 @@ pub async fn portfolio_policy_block(
         // These are counts an operator reads to decide whether anything is waiting on them: a failed
         // query must not render as `0`. `None` becomes the `unverifiable` sentinel below.
         (
-            spent,
             guard.count_pending_confirmations(machine, now).ok(),
             reviews,
-            oldest,
             // The count the binding check makes, in the scope it makes it (every Safe under the signed G1 limits).
             if fleet_wide {
                 guard.executions_since_all(now - 3_600).ok()
@@ -7922,9 +8816,24 @@ pub async fn portfolio_policy_block(
         }
         Err(_) => None,
     };
-    let remaining_raw = ccy_decimals
-        .and_then(|d| parse_amount(&m.caps.daily_deployment, d).ok())
-        .map(|cap| cap.saturating_sub(spent));
+    // As the check of an action counts it. A day that can't be read in full shows no figure.
+    let limit =
+        ccy_decimals.and_then(|d| Some((d, parse_amount(&m.caps.daily_deployment, d).ok()?)));
+    let mut day_unread = false;
+    let mut remaining_raw = None;
+    let mut frees_from = None;
+    if let Some((d, cap)) = limit {
+        match day_used(ctx, machine, d, now) {
+            Ok(used) => {
+                remaining_raw = Some(cap.saturating_sub(used));
+                frees_from = first_free(day_frees_up(ctx, machine, d, cap, now, 1));
+            }
+            Err(e) => {
+                tracing::warn!(machine, error = %e, "what is left of the daily limit couldn't be read");
+                day_unread = true;
+            }
+        }
+    }
     let remaining = ccy_decimals
         .zip(remaining_raw)
         .map(|(d, r)| crate::portfolio::humanize_u256(r, d));
@@ -7935,12 +8844,20 @@ pub async fn portfolio_policy_block(
         &m,
         remaining_raw,
         ccy_decimals,
-        oldest_charge_ts,
+        frees_from,
         actions_hour,
         actions_day,
         feed_age,
         now,
     );
+    derived["budget_scope"] = serde_json::json!(if ctx.mandates.active_global().is_some() {
+        "all_safes"
+    } else {
+        "this_safe"
+    });
+    if day_unread && let Some(w) = derived["warnings"].as_array_mut() {
+        w.push(serde_json::json!(DAY_UNREAD));
+    }
     // Which actions the cadence counts, so a reader of one Safe's figure knows it is every Safe's
     // when the limits are fleet-wide.
     if let Some(cadence) = derived.get_mut("cadence").and_then(|c| c.as_object_mut()) {
@@ -8011,6 +8928,8 @@ pub async fn portfolio_policy_block(
                         "position {pid}: the curator rates its own product (self_issued). A disclosure to mention to the user; there is no on-chain cross-check of the rate, and the curator's market data is what Orbit uses."
                     )));
                 }
+                // `exit_words` isn't here: it carries a time and a count, and every new text in this
+                // list becomes an event. get_market_context and the simulation say it.
                 if p.liquidity
                     .as_ref()
                     .and_then(|l| l.exit_capacity_24h.as_ref())
@@ -8343,6 +9262,16 @@ fn emit_derived_transitions(ctx: &PipelineCtx, machine: &str, derived: &serde_js
             .to_string(),
             ts_unix: Some(now),
         });
+}
+
+#[cfg(test)]
+fn global_counters_for(
+    ctx: &PipelineCtx,
+    g1: &crate::policy::global::GlobalMandate,
+) -> Result<crate::policy::g1_runtime::GlobalSpend> {
+    let now = chrono::Utc::now().timestamp();
+    let guard = ctx.indexer.lock().unwrap();
+    global_counters_at(ctx, g1, now, &DayReads::new(&guard, now))
 }
 
 /// Which backend simulate_action runs on ([`simulate_backend`]).
@@ -9168,6 +10097,79 @@ mod tests {
         assert!(expired_on_arrival(dir.path(), "sim_unknown", 1_050).is_ok());
     }
 
+    /// A new simulation comes only with the receipt of exactly this call from exactly this wallet,
+    /// and asking doesn't use the receipt up.
+    #[tokio::test]
+    async fn an_expired_simulation_is_known_by_its_exact_call() {
+        use crate::writes::RunOn;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = receipt_gate_ctx(dir.path()).await;
+        let from = Address::repeat_byte(5);
+        let call = raw_call("0xdeadbeef");
+        let (cfg, lib) = (ctx.cfg("demo").unwrap(), ctx.lib("demo").unwrap());
+        let built = build_governed_call(&ctx, "demo", cfg, lib, &call, None).unwrap();
+        let key = crate::writes::build::call_key(&cfg.chain, "demo", from, &built);
+        let id = ctx.receipts.issue(key, 1).id;
+        let ask = |call: CallSpec, id: String, from: Address| {
+            let ctx = ctx.clone();
+            async move { expired_call(&ctx, "demo", &call, &id, from, RunOn::Live).await }
+        };
+        assert_eq!(ask(call.clone(), id.clone(), from).await, ExpiredCall::Same);
+        assert_eq!(
+            ask(raw_call("0xdeadbeee"), id.clone(), from).await,
+            ExpiredCall::Other
+        );
+        assert_eq!(
+            ask(call.clone(), id.clone(), Address::repeat_byte(6)).await,
+            ExpiredCall::Other
+        );
+        assert_eq!(
+            ask(call, "sim_unknown".into(), from).await,
+            ExpiredCall::Other
+        );
+        assert!(ctx.receipts.peek(&id, key).is_ok());
+    }
+
+    /// A swap whose quote has run out asks for a new quote and fetches none by itself.
+    #[tokio::test]
+    async fn an_expired_swap_asks_for_a_new_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = receipt_gate_ctx(dir.path()).await;
+        ctx.quotes = Arc::new(crate::quotes::QuoteStore::new(0));
+        let quote = crate::quotes::Quote {
+            adapter: "fake",
+            input_token: Address::repeat_byte(0xa1),
+            output_token: Address::repeat_byte(0xb2),
+            input_amount: U256::from(100u64),
+            expected_out: U256::from(1_000u64),
+            min_out: U256::from(995u64),
+            data: Default::default(),
+            execution_target: Address::repeat_byte(0x77),
+            approval_target: Address::repeat_byte(0x77),
+            price_impact_pct: None,
+            valid_hint_s: 30,
+            slippage_bps: 50,
+        };
+        let id = ctx.quotes.put("demo", quote);
+        let call = CallSpec::Swap {
+            quote_id: Some(id),
+            order: None,
+        };
+        let from = Address::repeat_byte(5);
+        assert_eq!(
+            expired_call(
+                &ctx,
+                "demo",
+                &call,
+                "sim_x",
+                from,
+                crate::writes::RunOn::Live
+            )
+            .await,
+            ExpiredCall::NewQuote
+        );
+    }
+
     /// Only a receipt for this exact call that outlived its window is replaced by the fresh facts simulation.
     #[test]
     fn a_stale_receipt_for_a_different_call_is_never_substituted() {
@@ -9317,6 +10319,7 @@ mod tests {
                 "walled",
                 None,
                 None,
+                false,
             )
             .await
             .unwrap_err();
@@ -9352,6 +10355,7 @@ mod tests {
                     "walled",
                     None,
                     None,
+                    false,
                 )
                 .await
                 .unwrap_err();
@@ -9378,6 +10382,7 @@ mod tests {
                 "walled",
                 None,
                 None,
+                false,
             )
             .await
             .unwrap_err();
@@ -9404,6 +10409,7 @@ mod tests {
                 "walled",
                 None,
                 None,
+                false,
             )
             .await
             .unwrap_err();
@@ -9430,6 +10436,7 @@ mod tests {
                 "walled",
                 None,
                 None,
+                false,
             )
             .await
             .unwrap_err();
@@ -9575,6 +10582,7 @@ mod tests {
                 "walled",
                 None,
                 None,
+                false,
             )
             .await
             .unwrap();
@@ -9608,6 +10616,7 @@ mod tests {
                 "walled",
                 None,
                 None,
+                false,
             )
             .await
             .unwrap_err();
@@ -10079,6 +11088,8 @@ kyber = 1
             state: "sent".into(),
             sent_unix: 1,
             tracking_gap: None,
+            arrived: false,
+            counted_there: None,
             value_raw: value.map(|v| serde_json::from_value(serde_json::json!(v)).unwrap()),
         }
     }
@@ -10334,6 +11345,40 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
              Add USDC or send a smaller amount."
         );
         assert!(!short_bridge_words(U256::ZERO, None, None).contains("ERC20"));
+        // 100 USDC with a limit of 0.01%: 99.99 has to arrive. 99.05 gives up 0.95%.
+        let bridge = |minimum: u64, limit: u64| {
+            bridge_loss_words(
+                "FENCED",
+                U256::from(100_000_000u64),
+                U256::from(minimum),
+                U256::from(limit),
+            )
+        };
+        assert_eq!(
+            bridge(99_050_000, 1).unwrap(),
+            "This move would accept a loss of up to 0.95%, and the limit for a move to another \
+             network is 0.01%. Nothing was sent. Of 100 USDC, at least 99.99 USDC has to arrive: \
+             give that as the minimum. If the bridge's fee is higher than that, only the Safe owner \
+             can change the limit."
+        );
+        // Exactly the module's own limit fits, one unit less doesn't.
+        assert_eq!(bridge(99_990_000, 1), None);
+        assert!(bridge(99_989_999, 1).unwrap().contains("up to 0.02%"));
+        assert!(bridge(99_999_999, 0).is_some() && bridge(100_000_000, 0).is_none());
+        // 100.000001 USDC: the module rounds up, so 99.990001 has to arrive.
+        let odd = |minimum: u64| {
+            let (amount, minimum) = (U256::from(100_000_001u64), U256::from(minimum));
+            bridge_loss_words("FENCED", amount, minimum, U256::from(1u64))
+        };
+        assert!(odd(99_990_000).unwrap().contains("at least 99.990001 USDC"));
+        assert_eq!(odd(99_990_001), None);
+        assert_eq!(bridge(0, 10_000), None);
+        // The module checks this limit in its two guarded modes only.
+        let in_mode =
+            |mode| bridge_loss_words(mode, U256::from(100u64), U256::from(1u64), U256::from(1u64));
+        assert!(in_mode("WALLED").is_some());
+        assert_eq!(in_mode("OPEN"), None);
+        assert_eq!(in_mode("UNKNOWN(7)"), None);
         let lz = resolve_call(
             &ctx,
             "demo",
@@ -11218,6 +12263,26 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             parse_amount("250000", 6).unwrap(),
             "min estimate binds"
         );
+        assert!(!facts.missing);
+
+        // A withdrawal queue with nothing ready gives the limit no figure. An amount of zero would
+        // refuse every deposit.
+        let queue: crate::feed::PositionFeed = serde_json::from_value(serde_json::json!({
+            "schema_version": "1", "position_id": PID, "chain_id": 8453u64,
+            "as_of": "2026-12-23T15:00:00Z", "ttl_s": 900, "risk_status": "normal",
+            "exit_queue": {"waiting_requests": 3, "fixed_wait_hours": 24,
+                "as_of": "2026-12-23T15:00:00Z"},
+        }))
+        .unwrap();
+        seed("pkg/a", queue.clone());
+        seed("pkg/b", queue);
+        let facts = feed_facts(&ctx, "demo", Some(PID), Address::ZERO, 6).expect("facts");
+        assert_eq!(facts.exit_capacity_raw, None);
+        // The simulation says it before a deposit and with a request, and for nothing else.
+        assert_eq!(exit_notes(&ctx, "demo", Some(PID), true, false).len(), 1);
+        assert_eq!(exit_notes(&ctx, "demo", Some(PID), false, true).len(), 1);
+        assert!(exit_notes(&ctx, "demo", Some(PID), false, false).is_empty());
+        assert!(exit_notes(&ctx, "demo", None, true, false).is_empty());
         assert!(!facts.missing);
 
         // Ungoverned position on the same machine: no facts at all.
@@ -12991,8 +14056,8 @@ mod governing_state_tests {
                                 .and_then(|r| r.split(['(', '<']).next())
                         })
                         .unwrap_or("<unknown>");
-                    // Sanctioned: the shared resolver itself, and `policy_for`'s per-chain arm.
-                    if !matches!(enclosing, "governing_mandate_from" | "policy_for") {
+                    // Sanctioned: the shared resolver itself, and `policy_with`'s per-chain arm.
+                    if !matches!(enclosing, "governing_mandate_from" | "policy_with") {
                         findings.push(format!("{name}:{} (in `{enclosing}`): {t}", i + 1));
                     }
                 }
@@ -13402,6 +14467,172 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             nav_decimals: Some(6),
         };
         ctx.indexer.lock().unwrap().insert_snapshot(&row).unwrap();
+    }
+
+    /// A normal transfer from Base has arrived, and the receiving network's connection is slow: it
+    /// answers from an older block, hasn't answered for an hour, or never said in which block the
+    /// money came. An ordinary increase on Base goes through each time, as with a good connection.
+    /// One past the limit is still refused as such, never because the total is unknown.
+    #[tokio::test]
+    async fn a_slow_connection_at_the_receiver_never_stops_trading_at_the_sender() {
+        for (case, noted, handed_over, receiver_block, receiver_nav, receiver_age) in [
+            ("good", "received_mint_unread@500", true, 500, "8000.00", 5),
+            (
+                "older block",
+                "received_mint_unread@500",
+                true,
+                499,
+                "5000.00",
+                5,
+            ),
+            (
+                "no answer",
+                "received_mint_unread@500",
+                true,
+                500,
+                "8000.00",
+                3_600,
+            ),
+            (
+                "block unknown",
+                "received_mint_unread",
+                false,
+                500,
+                "8000.00",
+                5,
+            ),
+        ] {
+            let mut settings = settings_one_usdc_safe();
+            let cfg = settings.machines["usdc_safe"].clone();
+            let mut receiver = cfg.clone();
+            receiver.chain = "mainnet".into();
+            receiver.safe = Address::repeat_byte(0x22);
+            settings
+                .machines
+                .insert("receiver".into(), receiver.clone());
+            let ctx =
+                crate::setup::requirements::tests_support::offline_pipeline_ctx(&settings).await;
+            let now = chrono::Utc::now().timestamp();
+            let op = |value: &str| serde_json::json!([{"op_id": "op", "value_raw": value}]);
+            let row = |machine: &str, block: u64, age: i64, nav: &str, g: serde_json::Value| {
+                crate::indexer::SnapshotRow {
+                    machine: machine.into(),
+                    block,
+                    ts_unix: now - age,
+                    nav: nav.into(),
+                    nav_currency: "USDC".into(),
+                    positions_json: "[]".into(),
+                    balances_json: "[]".into(),
+                    guardrails_json: g.to_string(),
+                    warnings_json: "[]".into(),
+                    nav_decimals: Some(6),
+                }
+            };
+            let sent = if handed_over {
+                let g = serde_json::json!({
+                    "in_flight_valuation": op("0"), "in_flight_in_balances": [],
+                    "in_flight_handed_over": op("3000000000"),
+                });
+                row("usdc_safe", 200, 10, "7000.00", g)
+            } else {
+                let g = serde_json::json!({
+                    "in_flight_valuation": op("3000000000"), "in_flight_in_balances": [],
+                });
+                row("usdc_safe", 200, 10, "10000.00", g)
+            };
+            let identity = serde_json::json!({"snapshot_identity": {
+                "chain": "mainnet", "safe": receiver.safe, "module": receiver.module,
+                "currency": Address::ZERO,
+            }});
+            let received = row(
+                "receiver",
+                receiver_block,
+                receiver_age,
+                receiver_nav,
+                identity,
+            );
+            let detail = serde_json::json!({
+                "bridge": "cctp_v2", "bridge_id": 3, "source_chain": "base",
+                "dest_chain": "mainnet", "dest_chain_id": 1, "input_token": cfg.safe,
+                "output_token": cfg.safe, "input_amount": "3000000000",
+                "min_output_amount": "3000000000", "output_amount": "3000000000",
+                "recipient": receiver.safe, "sent_block": 100, "sent_unix": now - 7_200,
+                "state": "sent", "settled_by": noted,
+            });
+            {
+                let store = ctx.indexer.lock().unwrap();
+                store.insert_snapshot(&sent).unwrap();
+                store.insert_snapshot(&received).unwrap();
+                store
+                    .record_operation(&crate::indexer::store::OperationRow {
+                        id: "op".into(),
+                        machine: "usdc_safe".into(),
+                        kind: "bridge".into(),
+                        status: "pending".into(),
+                        reason_code: None,
+                        reason: None,
+                        remediation: None,
+                        tx_hash: Some("0xabc".into()),
+                        detail_json: detail.to_string(),
+                        created_unix: now - 7_200,
+                        updated_unix: now - 30,
+                    })
+                    .unwrap();
+            }
+            let mut g1 = g1_concentration_20();
+            g1.mandate.safes.push("receiver".into());
+            // A reading left out for its age makes every share larger: that is the existing rule.
+            if case != "no answer" {
+                g1.chains.insert(
+                    "base".into(),
+                    crate::policy::global::ChainOverlay {
+                        max_nav_allocation_pct: Some(90),
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut facts = facts_9k_position();
+            facts.position_value_after_raw = Some(U256::from(1_000_000_000u64));
+            let (denial, _, _) =
+                global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, true, true).await;
+            assert!(denial.is_none(), "{case}: {denial:?}");
+
+            let (denial, _, _) = global_gate(
+                &ctx,
+                "usdc_safe",
+                &cfg,
+                &g1,
+                &facts_9k_position(),
+                true,
+                true,
+            )
+            .await;
+            let rule = denial.expect("past the limit").rule;
+            assert_eq!(rule, "global.caps.concentration", "{case}");
+        }
+    }
+
+    /// 20% of 10,000: the position limit handed to a refusal's words is what the overall check allows,
+    /// to the smallest unit.
+    #[tokio::test]
+    async fn the_overall_position_limit_named_is_the_one_checked() {
+        let settings = settings_one_usdc_safe();
+        let cfg = settings.machines["usdc_safe"].clone();
+        let ctx = crate::setup::requirements::tests_support::offline_pipeline_ctx(&settings).await;
+        seed_nav_10k(&ctx);
+        let g1 = g1_concentration_20();
+        let mut facts = facts_9k_position();
+        let (denial, _, provenance) =
+            global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, true, true).await;
+        assert_eq!(denial.unwrap().rule, "global.caps.concentration");
+        let limit = in_units(provenance.unwrap().position_limit.unwrap(), 6).unwrap();
+        assert_eq!(limit, U256::from(2_000_000_000u64));
+        for (value, passes) in [(limit, true), (limit + U256::from(1u64), false)] {
+            facts.position_value_after_raw = Some(value);
+            let (denial, _, _) =
+                global_gate(&ctx, "usdc_safe", &cfg, &g1, &facts, true, true).await;
+            assert_eq!(denial.is_none(), passes, "{value}: {denial:?}");
+        }
     }
 
     /// The facts the pipeline builds for a deposit taking a position to 9,000 USDC (90% of the
@@ -15638,6 +16869,10 @@ mod across_off_tests;
 #[cfg(test)]
 #[path = "cadence_scope_tests.rs"]
 mod cadence_scope_tests;
+#[cfg(test)]
+mod day_room_tests;
+
+pub mod check_move;
 
 #[cfg(test)]
 #[path = "no_market_data_warning_tests.rs"]
@@ -15776,6 +17011,26 @@ mod reviewed_send_tests {
             review_status_after_error(&Error::BroadcastUnknown("x".into())),
             ("unresolved", "ReviewUnresolved")
         );
+        // Signed, then refused for want of gas: it may still arrive.
+        let refused = Error::SendRefusedForGas {
+            chain: "base".into(),
+            have_wei: "1".into(),
+            need_wei: "2".into(),
+            idempotency_key: "pc_gas".into(),
+        };
+        assert_eq!(
+            review_status_after_error(&refused),
+            ("unresolved", "ReviewUnresolved")
+        );
+        // Not signed: nothing was sent.
+        assert_eq!(
+            review_status_after_error(&Error::OperatorGasShort {
+                chain: "base".into(),
+                have_wei: "1".into(),
+                need_wei: "2".into(),
+            }),
+            ("failed", "ReviewFailed")
+        );
         assert_eq!(
             review_status_after_error(&Error::InvalidParams("x".into())),
             ("failed", "ReviewFailed")
@@ -15814,7 +17069,8 @@ mod reviewed_send_tests {
         assert!(
             body.contains(r#"guard.set_pending_status(pending_id, "failed", Some(explanation))?;"#)
         );
-        assert!(body.contains("let (status, kind) = review_status_after_error(e);"));
+        assert!(body.contains("let (status, kind) = if may_be_out {"));
+        assert!(body.contains("review_status_after_error(e)"));
         assert!(
             body.contains(
                 "let _refresh = refresh_acting_reading(ctx, &machine, &cfg.chain).await;"

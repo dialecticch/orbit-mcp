@@ -274,6 +274,14 @@ impl Cursor {
     }
 }
 
+/// A send recorded as not sent that the network has after all (`operation_corrected`).
+pub const CORRECTED_EXECUTED: &str =
+    "An action Orbit had marked as not sent went through after all";
+pub const CORRECTED_REVERTED: &str =
+    "An action Orbit had marked as not sent reached the network after all, but failed there";
+pub const CORRECTED_PENDING: &str =
+    "A transfer Orbit had marked as not sent is on its way after all";
+
 /// Event names are the indexer's decoded event vocabulary, not instruction types.
 pub fn describe_event(kind: &str, payload: &Value, hash: &str) -> Value {
     let (category, label) = match kind {
@@ -335,6 +343,34 @@ pub fn describe_event(kind: &str, payload: &Value, hash: &str) -> Value {
         "Unsuspended" => (Some("safe_events"), "Module resumed"),
         "OperatorAdded" => (Some("safe_events"), "Operator added"),
         "OperatorRemoved" => (Some("safe_events"), "Operator removed"),
+        "ProtectionStartedAfterPayment" => (
+            Some("safe_events"),
+            "Protection was started after its payment arrived",
+        ),
+        "ProtectionStartedPaymentOpen" => (
+            Some("safe_events"),
+            "Protection was started; the earlier payment is still open",
+        ),
+        "ProtectionPaymentClosing" => (
+            Some("safe_events"),
+            "Orbit is closing a protection payment that is no longer needed, for the network fee",
+        ),
+        "ProtectionPaymentArrived" => (
+            Some("safe_events"),
+            "The earlier protection payment went through after all, so it wasn't closed",
+        ),
+        "ProtectionPaymentClosed" => (
+            Some("safe_events"),
+            "A protection payment that was no longer needed was closed; only the network fee was paid",
+        ),
+        "operation_corrected" => (
+            Some("safe_events"),
+            match payload.get("status").and_then(Value::as_str) {
+                Some("reverted") => CORRECTED_REVERTED,
+                Some("pending") => CORRECTED_PENDING,
+                _ => CORRECTED_EXECUTED,
+            },
+        ),
         "LossHoldsReset" => (Some("safe_events"), "Loss check holds lifted by the owner"),
         _ => (None, kind),
     };

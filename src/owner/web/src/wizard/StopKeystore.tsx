@@ -27,6 +27,9 @@ let heldBackup: Created | null = null, heldReconnect = false;
 export const keystoreBackupPending = () => heldBackup !== null || heldReconnect;
 export const clearKeystoreBackup = () => { heldBackup = null; heldReconnect = false; };
 
+/** How long Orbit may take to show the reconnected wallet (its slowest status read) before the screen says it hasn't. */
+export const RECONNECT_SHOWN_MS = 45_000;
+
 export function StopKeystore({
   onCreated,
   onPauseUpdates,
@@ -76,7 +79,12 @@ export function StopKeystore({
     }
   };
 
+  // Orbit can answer that nothing is wrong and still not have the wallet live. The screen goes once it does; a screen
+  // still here after a while says so and offers Try again, instead of "Activating…" for good.
+  const shown = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(shown.current), []);
   const resume = async () => {
+    clearTimeout(shown.current);
     setBusy(true); setError(null);
     try {
       const { consoleCall } = await import("../api");
@@ -85,6 +93,7 @@ export function StopKeystore({
       if (!["reloaded", "unchanged"].includes(report.config)) throw new Error("Orbit could not reload its configuration.");
       if (report.signer?.reloaded && !report.signer.wallet_built) throw new Error("The wallet is not active. Check the signer configuration.");
       heldBackup = null; heldReconnect = false;
+      shown.current = setTimeout(() => setError("The wallet is not active."), RECONNECT_SHOWN_MS);
       onCreated();
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }

@@ -24,6 +24,7 @@ pub mod recovery;
 pub mod resolve;
 pub mod selection;
 pub mod tracking;
+pub(crate) mod transfer_check;
 
 pub use makinax::ext::BridgeKind;
 pub use makinax::ext::bridges::{
@@ -35,18 +36,104 @@ pub use makinax::ext::bridges::{
 pub type PendingBridge = makinax::ext::bridges::PendingBridge<metadata::Route>;
 
 /// `settled_by` of a CCTP transfer whose message was received on the destination while its
-/// mint is not matched, as an earlier version noted it. The row stays pending until the
-/// mint is read.
+/// mint is not matched. The row stays pending until the mint is read.
 pub(crate) const RECEIVED_MINT_UNREAD: &str = "received_mint_unread";
 /// The same, with the search for the mint started again from the send, which happens once.
 pub(crate) const RECEIVED_MINT_SEARCHED_AGAIN: &str = "received_mint_searched_again";
 
+/// The same as [`RECEIVED_MINT_SEARCHED_AGAIN`], and the connection refuses the blocks to search.
+pub(crate) const RECEIVED_MINT_REFUSED: &str = "received_mint_refused";
+/// Refused as well, before the search was started again from the send.
+pub(crate) const RECEIVED_MINT_FIRST_REFUSED: &str = "received_mint_first_refused";
+
 /// Whether the message was received on the destination while the row still waits for its mint.
 pub(crate) fn arrived_mint_unread(p: &PendingBridge) -> bool {
+    arrival_mark(p).is_some()
+}
+
+/// The mark of a received message ([`RECEIVED_MINT_UNREAD`] and those after it)
+/// and, written behind an `@`, the destination block at which it was seen as received.
+pub(crate) fn arrival_mark(p: &PendingBridge) -> Option<(&'static str, Option<u64>)> {
+    let noted = p.settled_by.as_deref()?;
+    let (mark, block) = match noted.split_once('@') {
+        Some((mark, block)) => (mark, block.parse().ok()),
+        None => (noted, None),
+    };
+    [
+        RECEIVED_MINT_UNREAD,
+        RECEIVED_MINT_SEARCHED_AGAIN,
+        RECEIVED_MINT_REFUSED,
+        RECEIVED_MINT_FIRST_REFUSED,
+    ]
+    .into_iter()
+    .find(|m| *m == mark)
+    .map(|m| (m, block))
+}
+
+/// A transfer saved before its destination was connected can carry another name for that network
+/// ("hyperliquid" for HyperEVM). Connections are looked up by the configured name, so it takes that
+/// one. Only for the same network: a name that stands for a different one stays as it is.
+pub(crate) fn use_connected_name(p: &mut PendingBridge, settings: &crate::settings::Settings) {
+    let id = p.dest_chain_id;
+    if settings.rpc_urls.contains_key(&p.dest_chain)
+        || crate::chain::chain_id_for(&p.dest_chain) != Some(id)
+    {
+        return;
+    }
+    if let Some(name) = settings
+        .rpc_urls
+        .keys()
+        .find(|name| crate::chain::chain_id_for(name) == Some(id))
+    {
+        p.dest_chain = name.clone();
+    }
+}
+
+/// The connection refused the blocks this search needs next.
+pub(crate) fn note_search_refused(p: &mut PendingBridge) {
+    match arrival_mark(p) {
+        Some((RECEIVED_MINT_SEARCHED_AGAIN, _)) => note_arrival(p, RECEIVED_MINT_REFUSED, None),
+        Some((RECEIVED_MINT_UNREAD, _)) => note_arrival(p, RECEIVED_MINT_FIRST_REFUSED, None),
+        _ => {}
+    }
+}
+
+/// It answered again: the search goes on as before, and still starts again from the send if it
+/// hasn't yet.
+pub(crate) fn note_search_answered(p: &mut PendingBridge) {
+    match arrival_mark(p) {
+        Some((RECEIVED_MINT_REFUSED, _)) => note_arrival(p, RECEIVED_MINT_SEARCHED_AGAIN, None),
+        Some((RECEIVED_MINT_FIRST_REFUSED, _)) => note_arrival(p, RECEIVED_MINT_UNREAD, None),
+        _ => {}
+    }
+}
+
+pub(crate) fn arrival_search_refused(p: &PendingBridge) -> bool {
     matches!(
-        p.settled_by.as_deref(),
-        Some(RECEIVED_MINT_UNREAD | RECEIVED_MINT_SEARCHED_AGAIN)
+        arrival_mark(p),
+        Some((RECEIVED_MINT_REFUSED | RECEIVED_MINT_FIRST_REFUSED, _))
     )
+}
+
+/// Writes that mark. A block already noted stays: it is the first one that showed the arrival.
+pub(crate) fn note_arrival(p: &mut PendingBridge, mark: &str, seen_at: Option<u64>) {
+    let block = arrival_mark(p).and_then(|(_, block)| block).or(seen_at);
+    p.settled_by = Some(match block {
+        Some(block) => format!("{mark}@{block}"),
+        None => mark.into(),
+    });
+}
+
+/// A destination block whose state holds the money of a CCTP transfer for certain. `None` while
+/// nobody has seen it arrive, or the block isn't known.
+pub(crate) fn arrived_by_block(p: &PendingBridge) -> Option<u64> {
+    if p.state == BridgeState::Credited {
+        // The search stopped at the mint, so everything before its next block includes it.
+        return (p.bridge == BridgeKind::CctpV2.label())
+            .then_some(p.dest_scan_from?)
+            .and_then(|next| next.checked_sub(1));
+    }
+    arrival_mark(p)?.1
 }
 
 /// `settled_by` of a transfer the search found later, from the moment its row is written until the

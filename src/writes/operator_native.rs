@@ -268,7 +268,7 @@ pub(crate) fn row_detail(
         detail.get("delivery").and_then(serde_json::Value::as_str),
     ) {
         ("gas_route", Some("refunded")) => "gas_route_refunded",
-        ("gas_route", Some("failed")) => "gas_route_failed",
+        ("gas_route", Some("failed" | "failed_for_good")) => "gas_route_failed",
         _ => purpose,
     };
     let provenance = crate::activity::record(&serde_json::json!({ "kind": kind }), &tx.chain);

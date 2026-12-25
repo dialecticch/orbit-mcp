@@ -36,7 +36,7 @@ type Result<T> = std::result::Result<T, String>;
 
 /// [`fp::save`] on a blocking thread, so its record-lock wait never parks an
 /// async worker.
-async fn fp_save(state: &std::path::Path, key: &[u8], record: &Record) -> Result<()> {
+pub(super) async fn fp_save(state: &std::path::Path, key: &[u8], record: &Record) -> Result<()> {
     let (state, key, record) = (state.to_path_buf(), key.to_vec(), record.clone());
     tokio::task::spawn_blocking(move || fp::save(&state, &key, &record))
         .await
@@ -62,6 +62,11 @@ pub struct GetFundingPlanArgs {
     /// choice.
     #[serde(default)]
     pub chains: Option<Vec<String>>,
+    /// Only when the user asks for a new plan although the approved one is
+    /// waiting for lower costs: that plan's digest. The new plan takes its
+    /// place and its approval ends at once. Any other plan in force is kept.
+    #[serde(default)]
+    pub replace_waiting: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -84,6 +89,20 @@ enum Due {
     SourceShort(serde_json::Value),
     /// Outside the plan.
     Outside(Outside),
+    /// Costs more than the plan allows right now: it waits. `asked`: Relay was asked for this.
+    AbovePlan { why: String, asked: bool },
+    /// Relay priced the plan too high a moment ago and is asked again at `0`.
+    HeldUntil(i64),
+}
+
+/// A step that waits for lower costs. Only the agent reads it. Nothing in Orbit runs the plan by
+/// itself: the open owner page does, or the agent asks again, so the step says to.
+fn above_plan_step(id: &str, why: &str, next: Option<i64>) -> serde_json::Value {
+    json!({"id": id, "state": "waiting", "waits_for": "lower_fees", "next_check_at": next,
+    "why": match next {
+        Some(at) => format!("{why} Nothing was sent. Next check at {}.", super::plan_fee_wait::time(at)),
+        None => format!("{why} Nothing was sent. Check again later with the same plan; it goes on once costs are lower."),
+    }})
 }
 
 /// The words for a guardian line waiting on the agent's gas.
@@ -151,6 +170,8 @@ enum KeyState {
     Done,
     /// Executed and reverted or dropped: final, its fee paid.
     Reverted,
+    /// Cancelled with the user's approval: final, and the cancel's fee was paid.
+    Cancelled,
     /// Broadcast and not settled yet (or unreadable).
     InFlight,
     /// Never sent.
@@ -167,7 +188,10 @@ fn top_up_outcome(swap: Option<KeyState>, calls: &[KeyState], why: String) -> Ou
     if all.clone().any(|s| *s == KeyState::InFlight) {
         return Outcome::Unknown(why);
     }
-    if all.clone().any(|s| *s == KeyState::Reverted) {
+    if all
+        .clone()
+        .any(|s| matches!(s, KeyState::Reverted | KeyState::Cancelled))
+    {
         return Outcome::Failed(why, true);
     }
     if calls.iter().all(|s| *s == KeyState::Done) {
@@ -202,6 +226,9 @@ fn key_state(ctx: &crate::pipeline::PipelineCtx, key: &str) -> KeyState {
         Ok(Some(row)) => exec_key_state(&row.status),
         Ok(None) => match crate::writes::execute::already_broadcast(&ctx.indexer, key) {
             Ok(None) => KeyState::Unsent,
+            Ok(Some((_, status))) if status == crate::reliability::status::CANCELLED => {
+                KeyState::Cancelled
+            }
             _ => KeyState::InFlight,
         },
         Err(_) => KeyState::InFlight,
@@ -213,6 +240,9 @@ const TOP_UP_SWAP_ABOVE: &str =
     "Swapping for your agent's gas now costs more than the plan allows, so nothing was swapped.";
 const TOP_UP_SWAP_GONE: &str =
     "Your Safe no longer holds enough to swap for your agent's gas, so nothing was swapped.";
+const TOP_UP_CANCELLED: &str = "A step of the top-up for your agent's gas was cancelled with your approval, so the rest wasn't sent. If you still want it, ask your agent to prepare the top-up again.";
+/// The same while another send of it can still arrive.
+const TOP_UP_CANCELLED_WAITS: &str = "A step of the top-up for your agent's gas was cancelled. Another one is still being confirmed.";
 const TOP_UP_FIRST: &str = "Waits for your Safe to top up your agent's gas on Base first.";
 
 /// What a send path answered: only an outcome that may have left the wallet
@@ -223,6 +253,9 @@ enum Outcome {
     NotNeeded,
     /// Definitely nothing signed or sent: the line is priced again.
     NothingSent(String),
+    /// The Safe-paid top-up's swap costs more than approved right now, and nothing of the top-up
+    /// was sent: it waits for lower costs.
+    SwapAbovePlan,
     /// Something was signed and its outcome isn't known yet.
     Unknown(String),
     /// Ended for good without sending (reverted, never landed, needs a new price
@@ -252,16 +285,36 @@ fn kept_in_force(r: &Record, at: i64) -> bool {
     r.status(at) == Status::Active
 }
 
+/// The plan with what it waits for.
+fn plan_shown(r: &Record, at: i64) -> serde_json::Value {
+    let mut out = fp::public(r, at);
+    super::plan_fee_wait::describe(&mut out, r, at);
+    out
+}
+
+/// The user asked to replace exactly this approved plan, which waits for lower costs: the new one
+/// takes its place, so two are never valid at once. `refresh` alone never does: pages send it
+/// without a click.
+fn replaces_waiting(r: &Record, args: &GetFundingPlanArgs) -> bool {
+    args.replace_waiting
+        .as_deref()
+        .and_then(|d| d.parse::<B256>().ok())
+        == Some(r.digest)
+        && super::plan_fee_wait::waiting(r.digest)
+}
+
 /// Checked under the record lock against what is there now: a plan approved
-/// meanwhile is never replaced; any other only with exactly the steps judged
-/// before (their references move with them).
+/// meanwhile is never replaced (only `waiting`, the one the user asked to
+/// replace while it waits for lower costs); any other only with exactly the
+/// steps judged before (their references move with them).
 fn may_replace(
     current: Option<&Record>,
     open_before: &[(String, String)],
+    waiting: Option<B256>,
     at: i64,
 ) -> std::result::Result<(), String> {
     match current {
-        Some(c) if kept_in_force(c, at) => {
+        Some(c) if kept_in_force(c, at) && waiting != Some(c.digest) => {
             Err("A spending plan was just approved; read it again.".into())
         }
         Some(c) if open_attempts(c) != open_before => {
@@ -329,16 +382,24 @@ fn route_outcome(value: &Value) -> Outcome {
         // a deposit seen landed is done; a fresh broadcast, or one out of retries
         // and unseen, is being confirmed and is recovered under its reference
         // until its receipt is read. A deposit that landed but that Relay
-        // refunded or failed to deliver moved no gas there: ended for good, its
-        // fees paid.
+        // refunded, or can neither deliver nor refund, moved no gas there: ended
+        // for good, its fees paid.
         _ if value["delivery"] == "refunded" && value["source_confirmed"] == true => Outcome::Failed(
             "Relay couldn't deliver the gas and refunded your agent's wallet; only network fees were paid.".into(),
             true,
         ),
-        _ if value["delivery"] == "failed" && value["source_confirmed"] == true => Outcome::Failed(
-            RELAY_FAILED.into(),
-            true,
-        ),
+        _ if value["delivery"] == "failed_for_good" && value["source_confirmed"] == true => {
+            Outcome::Failed(RELAY_FAILED_FOR_GOOD.into(), true)
+        }
+        // Relay can still deliver or refund it: being confirmed, until the status read
+        // says the wait is over.
+        _ if value["delivery"] == "failed" && value["source_confirmed"] == true => {
+            if value["failed_wait_over"] == true {
+                Outcome::Failed(RELAY_FAILED.into(), true)
+            } else {
+                Outcome::Unknown(RELAY_MAY_STILL_DELIVER.into())
+            }
+        }
         _ if value["delivery"] == "delivered" && value["source_confirmed"] != false => {
             Outcome::Sent
         }
@@ -378,12 +439,23 @@ pub(crate) const RESIGN_NEW_LINK: &str = "That signature isn't from a wallet tha
 
 /// Networks passed while an approved plan is in force.
 pub(crate) const CHAINS_AFTER_PLAN: &str =
-    "The approved spending plan stays as it is; the networks you passed apply to the next plan.";
+    "The current spending plan stays as it is; the networks you passed apply to the next plan.";
 
-/// Relay's "failed" says the gas didn't arrive; whether it is refunded isn't
-/// known yet, so the words say to check.
+/// Relay's "failed", once Orbit no longer waits for it: whether it is refunded
+/// isn't known, so the words say to check.
 pub(crate) const RELAY_FAILED: &str =
     "The gas didn't arrive on the other network; check your agent's wallet for a refund.";
+
+/// Relay's "failed" while it can still deliver or refund.
+pub(crate) const RELAY_MAY_STILL_DELIVER: &str = "Relay couldn't deliver the gas yet; it may still arrive or be refunded. Orbit waits up to an hour before anything else is sent for it.";
+
+/// Neither delivered nor refunded, and Relay does nothing more on its own.
+pub(crate) const RELAY_FAILED_FOR_GOOD: &str = "The gas didn't arrive on the other network and Relay couldn't refund it; it needs Relay's support.";
+
+/// The line's words must not say that only fees were paid.
+fn refund_check(why: &str) -> bool {
+    why == RELAY_FAILED || why == RELAY_FAILED_FOR_GOOD
+}
 
 /// Why no spending plan was made, with a stable `code` (and whether trying
 /// again can help) for the owner page and the agent to route on. Refusals
@@ -429,7 +501,7 @@ impl std::fmt::Display for PlanRefused {
 }
 
 impl PlanRefused {
-    fn to_mcp(&self) -> McpError {
+    pub(crate) fn to_mcp(&self) -> McpError {
         let mut data = json!({});
         if let Some(code) = self.code {
             data["code"] = json!(code);
@@ -451,7 +523,7 @@ pub(crate) fn route_refused(name: &str, e: crate::gas_route::PlanError) -> PlanR
     let (message, code, retry) = match e {
         E::Underfunded(m) => (m.message, "source_gas_short", false),
         E::Reserve(m) => (m.message, "source_reserve_short", false),
-        E::AboveCap(m) => (m, "above_approved_plan", false),
+        E::AboveCap(m) | E::NeedAboveCap(m) => (m, "above_approved_plan", false),
         // Relay counts by the minute, so "in a moment" would be refused again.
         E::Transient(why) if why == crate::gas_route::relay::BUSY => (
             format!(
@@ -467,6 +539,7 @@ pub(crate) fn route_refused(name: &str, e: crate::gas_route::PlanError) -> PlanR
         ),
         // Not reached (the caller skips it); said plainly all the same.
         E::NothingToSend(m) => (m, "not_needed", false),
+        E::ByHand(m) => (m, "paid_by_hand", false),
         // A planning read sends nothing, and "right now" would contradict
         // retry: false, so neither is quoted.
         E::Other(m) => (
@@ -629,7 +702,12 @@ impl Service {
     /// or (before the Safe there exists) by the rule that planner applies.
     /// A spend that can't be priced makes no plan: nothing is approved with
     /// a part missing.
-    async fn funding_plan_lines(&self) -> std::result::Result<Vec<Line>, PlanRefused> {
+    /// `advice` gets one sentence per network whose fees are unusually high.
+    async fn funding_plan_lines(
+        &self,
+        advice: &std::sync::Mutex<Vec<String>>,
+        hand_back: Option<&str>,
+    ) -> std::result::Result<Vec<Line>, PlanRefused> {
         let ctx = self.pipeline();
         let operator = ctx
             .operator
@@ -681,6 +759,12 @@ impl Service {
             if chain != BASE
                 && let Some(routes) = &routes
             {
+                // The person sends the gas there themselves, unless this plan hands it back.
+                if hand_back != Some(chain.as_str())
+                    && crate::gas_route::by_hand::current(&ctx, &chain).holds()
+                {
+                    continue;
+                }
                 if crate::gas_route::pending_route_to(&ctx, chain_id, operator)
                     .map_err(|_| format!("Orbit couldn't check gas already on its way to {name}."))?
                     .is_some()
@@ -689,12 +773,12 @@ impl Service {
                 }
                 // The line's ceiling is the same need-at-the-ceiling the one Base figure
                 // funded; what is sent is the need then.
-                let (need, ceiling) = match self
+                let (need, ceiling, price) = match self
                     .setup_need_with_ceiling(&chain, operator, safe.as_ref().map(|s| s.0.as_str()))
                     .await
                 {
-                    Some((n, c)) => (Some(n), Some(c)),
-                    None => (None, None),
+                    Some(n) => (Some(n.need), Some(n.ceiling), n.price),
+                    None => (None, None, None),
                 };
                 match crate::gas_route::price_for_plan(
                     &self.pipeline(),
@@ -703,6 +787,7 @@ impl Service {
                     &chain,
                     need,
                     ceiling,
+                    price,
                 )
                 .await
                 {
@@ -728,6 +813,12 @@ impl Service {
                             top_up: None,
                         };
                         lines.push(line);
+                        // Only beside an amount: a network that needs nothing gets no advice.
+                        if price.is_some_and(|p| crate::setup::fees_unusually_high(&chain, p))
+                            && let Ok(mut said) = advice.lock()
+                        {
+                            said.push(super::operator_funding::high_fees_advice(&chain, false));
+                        }
                         if let Some(e) = short {
                             shorts.push((name.clone(), e));
                         }
@@ -1027,6 +1118,19 @@ impl Service {
         if swap_state == Some(KeyState::InFlight) {
             return Outcome::Unknown("The swap for your agent's gas is being confirmed.".into());
         }
+        // The user stopped it: nothing more of it goes out.
+        if swap_state
+            .iter()
+            .chain(call_states.iter())
+            .any(|s| *s == KeyState::Cancelled)
+        {
+            let why = if call_states.contains(&KeyState::InFlight) {
+                TOP_UP_CANCELLED_WAITS
+            } else {
+                TOP_UP_CANCELLED
+            };
+            return top_up_outcome(swap_state, &call_states, why.into());
+        }
         let left = call_states.iter().filter(|s| **s != KeyState::Done).count();
         let mut why: Option<String> = None;
         if let Some(swap) = &t.terms.swap
@@ -1069,8 +1173,14 @@ impl Service {
                 .await
                 {
                     Ok(()) => {}
+                    // Nothing was swapped. With no send of this top-up out either, it waits for a
+                    // price within the plan.
                     Err(super::base_gas_top_up::SwapStop::AboveCap) => {
-                        return Outcome::Failed(TOP_UP_SWAP_ABOVE.into(), false);
+                        return if call_states.iter().all(|s| *s == KeyState::Unsent) {
+                            Outcome::SwapAbovePlan
+                        } else {
+                            Outcome::Failed(TOP_UP_SWAP_ABOVE.into(), false)
+                        };
                     }
                     Err(super::base_gas_top_up::SwapStop::Failed) => {
                         why =
@@ -1174,7 +1284,8 @@ impl Service {
     pub(crate) fn get_funding_plan_existing(
         &self,
     ) -> std::result::Result<CallToolResult, McpError> {
-        let value = self.funding_plan_existing().map_err(|e| e.to_mcp())?;
+        let mut value = self.funding_plan_existing().map_err(|e| e.to_mcp())?;
+        super::plan_relay_word::note(&self.pipeline(), &mut value);
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &value,
         ))]))
@@ -1185,6 +1296,18 @@ impl Service {
         &self,
         args: GetFundingPlanArgs,
     ) -> std::result::Result<Value, PlanRefused> {
+        self.funding_plan_read_for(args, None).await
+    }
+
+    /// [`Self::funding_plan_read`]. With `hand_back` the owner asked on their page for a new
+    /// plan in which Orbit sends the gas on that network again: it is always made anew, also
+    /// in place of a plan in force, and is noted with the hold, which its approval ends.
+    pub(crate) async fn funding_plan_read_for(
+        &self,
+        args: GetFundingPlanArgs,
+        hand_back: Option<&str>,
+    ) -> std::result::Result<Value, PlanRefused> {
+        let replaces = |r: &Record| hand_back.is_some() || replaces_waiting(r, &args);
         let state = self.settings().state_dir();
         let key = self.funding_plan_key()?;
         let at = now();
@@ -1194,9 +1317,10 @@ impl Service {
         // The chosen networks. A plan in force is never changed by them; they apply
         // to the next plan.
         if let Some(r) = &current
-            && kept_in_force(r, at)
+            && (kept_in_force(r, at) || self.hand_back_waits(r, at))
+            && !replaces(r)
         {
-            let mut out = fp::public(r, at);
+            let mut out = plan_shown(r, at);
             if args.chains.is_some() {
                 out["chains_note"] = json!(CHAINS_AFTER_PLAN);
             }
@@ -1212,17 +1336,19 @@ impl Service {
         if let Some(r) = &current
             && args.refresh != Some(true)
             && !chosen_changed
+            && !replaces(r)
         {
-            return Ok(fp::public(r, at));
+            return Ok(plan_shown(r, at));
         }
         // No run is mid-send while its steps are judged and the plan replaced
         // (plan.lock, then record.lock, the run's own order).
         let _run = fp::lock(&state)?;
         let current = fp::load(&state, &key)?.filter(|r| !r.terms.lines.is_empty());
         if let Some(r) = &current
-            && kept_in_force(r, now())
+            && (kept_in_force(r, now()) || self.hand_back_waits(r, now()))
+            && !replaces(r)
         {
-            return Ok(fp::public(r, now()));
+            return Ok(plan_shown(r, now()));
         }
         // The old plan's steps still being confirmed: each is checked
         // through its own send path. A step proven final (landed, reverted,
@@ -1235,8 +1361,9 @@ impl Service {
             None => vec![],
         };
         let open_before = current.as_ref().map(open_attempts).unwrap_or_default();
+        let advice = std::sync::Mutex::new(vec![]);
         let lines = self
-            .with_chosen_connections(self.funding_plan_lines())
+            .with_chosen_connections(self.funding_plan_lines(&advice, hand_back))
             .await?;
         let operator = self.pipeline().operator.ok_or(NO_AGENT_WALLET)?;
         let record = with_carried(lines, &carried, operator, now())?;
@@ -1244,19 +1371,49 @@ impl Service {
         // meanwhile is never replaced; any other only with exactly the steps checked
         // above (their references move with them). The lock wait runs off the async
         // workers.
+        // Exactly the waiting plan the user asked to replace, no other approved one.
+        let waiting = current
+            .as_ref()
+            .filter(|r| {
+                replaces_waiting(r, &args) || hand_back.is_some() && kept_in_force(r, now())
+            })
+            .map(|r| r.digest);
+        if let Some(chain) = hand_back {
+            // Noted first: a plan that isn't noted ends no hold.
+            self.note_hand_back(chain, &record).await?;
+        }
         {
             let (state, key, record) = (state.clone(), key.clone(), record.clone());
             crate::heap_future::on_heap(|| {
                 tokio::task::spawn_blocking(move || {
                     fp::replace(&state, &key, &record, |current| {
-                        may_replace(current, &open_before, now())
+                        may_replace(current, &open_before, waiting, now())
                     })
                 })
             })
             .await
             .map_err(|_| fp::CHANGED.to_string())??;
         }
-        Ok(fp::public(&record, now()))
+        if let Some(ended) = waiting {
+            self.note_plan_replaced(ended, record.digest);
+        }
+        super::plan_fee_wait::note_advice(record.digest, advice.into_inner().unwrap_or_default());
+        Ok(plan_shown(&record, now()))
+    }
+
+    /// An approved plan that waited for lower costs ended for a new one: both go on record.
+    fn note_plan_replaced(&self, ended: B256, new: B256) {
+        self.pipeline().audit.record(
+            "replace_waiting_funding_plan",
+            "",
+            "local",
+            crate::safety::audit_log::AuditOutcome::PolicyEvaluated,
+            &json!({"ended_approval": ended, "new_plan": new}).to_string(),
+            None,
+            None,
+            None,
+            None,
+        );
     }
 
     /// The owner's approval, from the owner page only (owner token and same origin):
@@ -1393,7 +1550,22 @@ impl Service {
             None,
             None,
         );
-        Ok(fp::public(&record, now()))
+        // The approval is saved; only now does a hold end, and only on a network this very plan
+        // hands back. Stopped in between, it keeps holding.
+        let ctx = self.pipeline();
+        for line in &record.terms.lines {
+            if line.kind == Kind::GasRoute {
+                crate::gas_route::by_hand::lift_now(
+                    &ctx,
+                    &line.chain,
+                    crate::gas_route::by_hand::Lift::Approved(digest),
+                )
+                .await;
+            }
+        }
+        let mut out = fp::public(&record, now());
+        super::plan_relay_word::note(&ctx, &mut out);
+        Ok(out)
     }
 
     /// One line's fresh step from its own planner, within the line.
@@ -1434,6 +1606,18 @@ impl Service {
                 let Some(operator) = ctx.operator else {
                     return Due::Later("Your agent's wallet isn't set up.".into());
                 };
+                // Another wallet than the one approved ends the plan, whatever costs are now.
+                if line.recipient.is_some_and(|r| r != operator) {
+                    return Due::Outside(Outside::changed(format!(
+                        "Where the money goes on {} is outside the plan you approved.",
+                        crate::kit_chain::display_name(&line.chain)
+                    )));
+                }
+                match self.by_hand_due(record, line, operator).await {
+                    None => {}
+                    Some(Ok(())) => return Due::NotNeeded,
+                    Some(Err(why)) => return Due::Later(why),
+                }
                 match crate::gas_route::pending_route_to(&ctx, line.chain_id, operator) {
                     Ok(None) => {}
                     Ok(Some(_)) => return Due::Later("Gas is already on its way there.".into()),
@@ -1446,10 +1630,21 @@ impl Service {
                     | super::gas_route_tools::GasRoute::Catalog(r) => r,
                     _ => return Due::Later("The way to move gas can't be read right now.".into()),
                 };
+                let relay_pause =
+                    crate::gas_route::relay_pace::relay_wait_left(&routes.api_base).as_secs();
+                if let Some(at) = super::plan_fee_wait::held(
+                    record.digest,
+                    now(),
+                    i64::try_from(relay_pause).unwrap_or_default(),
+                ) {
+                    return Due::HeldUntil(at);
+                }
                 let machine = self.plan_safe(&line.chain).map(|s| s.0);
-                let need = self
-                    .setup_need(&line.chain, operator, machine.as_deref())
-                    .await;
+                // The need and the price it was worked out at, from one read.
+                let (need, price) = self
+                    .setup_need_with_ceiling(&line.chain, operator, machine.as_deref())
+                    .await
+                    .map_or((None, None), |n| (Some(n.need), n.price));
                 let args = super::gas_route_tools::PrepareGasRouteArgs {
                     to_chain: line.chain.clone(),
                     recipient: None,
@@ -1469,6 +1664,7 @@ impl Service {
                         |_, _, _| async move { need },
                         Some(cap),
                         None,
+                        price,
                     )
                     .await
                 {
@@ -1482,7 +1678,10 @@ impl Service {
                     },
                     Err(crate::gas_route::PlanError::NothingToSend(_)) => Due::NotNeeded,
                     Err(crate::gas_route::PlanError::AboveCap(why)) => {
-                        Due::Outside(Outside::cost(why))
+                        Due::AbovePlan { why, asked: true }
+                    }
+                    Err(crate::gas_route::PlanError::NeedAboveCap(why)) => {
+                        Due::AbovePlan { why, asked: false }
                     }
                     Err(
                         crate::gas_route::PlanError::Underfunded(short)
@@ -1508,6 +1707,7 @@ impl Service {
                     gas_price: line.gas_ceiling.and_then(|c| u128::try_from(c).ok()),
                     fee_budget: Some(line.fee_cap),
                     bid: None,
+                    replaces: None,
                 };
                 let plan = match crate::heap_future::on_heap(|| {
                     crate::writes::guardian_funding::prepare_within(&ctx, &identity, reviewed)
@@ -1606,6 +1806,9 @@ impl Service {
                             match crate::gas_route::status(&ctx, route.routes(), *id).await {
                                 Ok(value) => match route_outcome(&value) {
                                     settled @ (Outcome::Sent | Outcome::Failed(..)) => settled,
+                                    Outcome::Unknown(relay) if relay == RELAY_MAY_STILL_DELIVER => {
+                                        Outcome::Unknown(relay)
+                                    }
                                     _ => route_failure(why, Ok(true)),
                                 },
                                 Err(_) => route_failure(why, Ok(true)),
@@ -1729,7 +1932,10 @@ impl Service {
             return Err(fp::CHANGED.into());
         }
         let mut steps = vec![];
-        let ids: Vec<String> = record.terms.lines.iter().map(|l| l.id.clone()).collect();
+        let ids = super::plan_fee_wait::order(record.digest, &record.terms.lines);
+        // The networks this run leaves waiting for lower costs, and whether it saw their cost
+        // above the plan itself (the others wait for Relay's next price).
+        let mut above: Vec<(String, bool)> = vec![];
         'lines: for id in ids {
             let line = match record.may_send(&id, now(), &key) {
                 Ok(line) => line.clone(),
@@ -1768,7 +1974,7 @@ impl Service {
                         steps.push(json!({"id": id, "state": "not_needed"}));
                         continue;
                     }
-                    Outcome::NothingSent(_) => {
+                    Outcome::NothingSent(_) | Outcome::SwapAbovePlan => {
                         record.mark(&id, LineState::Waiting);
                         fp_save(&state, &key, &record).await?;
                     }
@@ -1780,7 +1986,7 @@ impl Service {
                                 at: now(),
                                 why: crate::redact::scrub(&why),
                                 fees_paid,
-                                refund_check: why == RELAY_FAILED,
+                                refund_check: refund_check(&why),
                             },
                         );
                         fp_save(&state, &key, &record).await?;
@@ -1789,6 +1995,11 @@ impl Service {
                     }
                     Outcome::Unknown(why) => {
                         steps.push(json!({"id": id, "state": "attempted", "why": crate::redact::scrub(&why)}));
+                        // This deposit landed; only Relay's part is open. It waits by itself for
+                        // up to an hour, and the other lines, protection's gas among them, go on.
+                        if why == RELAY_MAY_STILL_DELIVER {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -1811,6 +2022,20 @@ impl Service {
                     steps.push(agent_gas_wait_step(&id, &line.chain, funding));
                 }
                 Due::SourceShort(step) => steps.push(step),
+                Due::AbovePlan { why, asked } => {
+                    let next =
+                        asked.then(|| super::plan_fee_wait::relay_above(record.digest, &id, now()));
+                    steps.push(above_plan_step(&id, &why, next));
+                    above.push((line.chain.clone(), true));
+                }
+                Due::HeldUntil(at) => {
+                    steps.push(above_plan_step(
+                        &id,
+                        "Sending network fees was above the plan you approved at the last check.",
+                        Some(at),
+                    ));
+                    above.push((line.chain.clone(), false));
+                }
                 Due::Outside(outside) => {
                     steps.push(json!({"id": id, "state": "outside", "why": outside.detail}));
                     record.stop(outside);
@@ -1818,7 +2043,21 @@ impl Service {
                     break;
                 }
                 Due::Send(fresh, send) => {
-                    if let Err(outside) = fp::authorize(&line, &fresh) {
+                    let within = fp::authorize(&line, &fresh);
+                    // A cost above the line waits; anything else outside it ends the plan.
+                    if let Err(outside) = &within
+                        && outside.cost_rose
+                    {
+                        let next = (line.kind == Kind::GasRoute)
+                            .then(|| super::plan_fee_wait::relay_above(record.digest, &id, now()));
+                        steps.push(above_plan_step(&id, &outside.detail, next));
+                        above.push((line.chain.clone(), true));
+                        continue;
+                    }
+                    if line.kind == Kind::GasRoute {
+                        super::plan_fee_wait::relay_fits(record.digest);
+                    }
+                    if let Err(outside) = within {
                         // The figures that moved, for whoever reads the run.
                         steps.push(json!({"id": id, "state": "outside", "why": outside.detail,
                             "fresh": {"amount_raw": fresh.amount.to_string(),
@@ -1863,7 +2102,17 @@ impl Service {
                             // go on.
                             record.mark(&id, LineState::Waiting);
                             fp_save(&state, &key, &record).await?;
-                            steps.push(json!({"id": id, "state": "waiting", "why": crate::redact::scrub(&why)}));
+                            let mut step = json!({"id": id, "state": "waiting", "why": crate::redact::scrub(&why)});
+                            if let Some(code) = super::protection_tools::earlier_top_up_code(&why) {
+                                step["code"] = json!(code);
+                            }
+                            steps.push(step);
+                        }
+                        Outcome::SwapAbovePlan => {
+                            record.mark(&id, LineState::Waiting);
+                            fp_save(&state, &key, &record).await?;
+                            above.push((line.chain.clone(), true));
+                            steps.push(above_plan_step(&id, TOP_UP_SWAP_ABOVE, None));
                         }
                         Outcome::Failed(why, fees_paid) => {
                             record.mark(
@@ -1873,7 +2122,7 @@ impl Service {
                                     at: now(),
                                     why: crate::redact::scrub(&why),
                                     fees_paid,
-                                    refund_check: why == RELAY_FAILED,
+                                    refund_check: refund_check(&why),
                                 },
                             );
                             fp_save(&state, &key, &record).await?;
@@ -1895,7 +2144,8 @@ impl Service {
                 }
             }
         }
-        let mut out = fp::public(&record, now());
+        super::plan_fee_wait::note_run(record.digest, above);
+        let mut out = plan_shown(&record, now());
         out["steps"] = json!(steps);
         Ok(out)
     }
@@ -1916,9 +2166,13 @@ impl Service {
     /// the one call that carries it out.
     pub(crate) fn funding_plan_pointer(&self) -> Option<Value> {
         let record = self.current_plan()?;
+        if let Some(waits) = self.hand_back_pointer(&record, now()) {
+            return Some(waits);
+        }
         (record.status(now()) == Status::Active).then(|| {
             json!({"status": "active", "digest": record.digest,
                 "expires_at": record.terms.expires_at,
+                "waiting_for_lower_fees": plan_shown(&record, now())["waiting_for_lower_fees"],
                 "next": fp::RUN_NEXT, "next_call": "run_funding_plan"})
         })
     }
@@ -2018,13 +2272,14 @@ pub struct SubmitFundingPlanSignatureArgs {
 #[tool_router(router = funding_plan_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "LOCAL PLAN + READ. The one spending plan the owner approves once (on their page, or from chat with present_funding_plan_for_signing and the owner's signature) instead of approving each spend: per network, every spend Orbit may make while setting up (gas moved from Base to the agent's wallet on another network through Relay, the guardian's gas, package access), each with its destination and caps, and the reserve the agent keeps. Made from the existing planners' own quotes; sends nothing. To approve from chat, call present_funding_plan_for_signing and give the owner its sign link. refresh=true makes a new plan when the current one is not in force. chains names every network the owner chose for this setup, including ones with no connection yet (priced through Orbit's default); call it once at the start with all of them. A refusal's error data carries code (why) and retry (whether trying again can help). Then call run_funding_plan."
+        description = "LOCAL PLAN + READ. The one spending plan the owner approves once (on their page, or from chat with present_funding_plan_for_signing and the owner's signature) instead of approving each spend: per network, every spend Orbit may make while setting up (gas moved from Base to the agent's wallet on another network through Relay, the guardian's gas, package access), each with its destination and caps, and the reserve the agent keeps. Made from the existing planners' own quotes; sends nothing. To approve from chat, call present_funding_plan_for_signing and give the owner its sign link. refresh=true makes a new plan when the current one is not in force. replace_waiting names an approved plan that waits for lower costs, only when the user asks for a new one: it ends that approval at once. chains names every network the owner chose for this setup, including ones with no connection yet (priced through Orbit's default); call it once at the start with all of them. A refusal's error data carries code (why) and retry (whether trying again can help). Then call run_funding_plan."
     )]
     pub(crate) async fn get_funding_plan(
         &self,
         Parameters(args): Parameters<GetFundingPlanArgs>,
     ) -> std::result::Result<CallToolResult, McpError> {
-        let value = self.funding_plan_read(args).await.map_err(|e| e.to_mcp())?;
+        let mut value = self.funding_plan_read(args).await.map_err(|e| e.to_mcp())?;
+        super::plan_relay_word::note(&self.pipeline(), &mut value);
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &value,
         ))]))
@@ -2095,7 +2350,7 @@ impl Service {
     }
 
     #[tool(
-        description = "SIGNS AND MAY BROADCAST from Orbit's own wallet, only under the spending plan the owner approved (on their page or in chat). Carries out every part that is due now: each is priced again by its own planner, refused unless it fits its approved line (network, destination, source, amount, fees, reserve), and sent through its existing send path, which simulates first. Anything outside the plan stops the whole plan and sends nothing more; it then needs a new plan and approval. Parts not due yet wait. Call again after setup moves on, until the plan says everything is done."
+        description = "SIGNS AND MAY BROADCAST from Orbit's own wallet, only under the spending plan the owner approved (on their page or in chat). Carries out every part that is due now: each is priced again by its own planner, refused unless it fits its approved line (network, destination, source, amount, fees, reserve), and sent through its existing send path, which simulates first. A part that costs more than approved right now waits for lower costs (waiting_for_lower_fees says so and until when the approval is valid); anything else outside the plan stops the whole plan and sends nothing more; it then needs a new plan and approval. Parts not due yet wait. Call again after setup moves on, until the plan says everything is done."
     )]
     pub(crate) async fn run_funding_plan(
         &self,
@@ -2103,7 +2358,7 @@ impl Service {
     ) -> std::result::Result<CallToolResult, McpError> {
         // The plan's sends are a deep walk into simulate; it runs on the heap
         // (the console and the MCP router await this).
-        let value = crate::heap_future::on_heap(|| self.funding_plan_run())
+        let mut value = crate::heap_future::on_heap(|| self.funding_plan_run())
             .await
             .map_err(|e| {
                 // A busy plan means wait, not a stop.
@@ -2111,6 +2366,7 @@ impl Service {
                     .then(|| serde_json::json!({"code": "plan_busy", "retry": true}));
                 McpError::invalid_params(crate::redact::scrub(&e), data)
             })?;
+        super::plan_relay_word::note(&self.pipeline(), &mut value);
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &value,
         ))]))

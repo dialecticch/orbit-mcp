@@ -138,6 +138,7 @@ fn the_chosen_value_appears_in_the_settings_review() {
     let snapshot = with_settings(
         state.path(),
         "demo",
+        "base",
         None,
         &planned.calls,
         cfg.module,
@@ -163,6 +164,7 @@ fn the_chosen_value_appears_in_the_settings_review() {
     let again = with_settings(
         state.path(),
         "demo",
+        "base",
         Some(snapshot.clone()),
         &plan(Some(1800), CheckStatus::Missing, true).calls,
         cfg.module,
@@ -178,11 +180,29 @@ fn the_chosen_value_appears_in_the_settings_review() {
     );
     // No setter, or no root: unchanged.
     assert_eq!(
-        with_settings(state.path(), "demo", None, &[], cfg.module, Some(root)).unwrap(),
+        with_settings(
+            state.path(),
+            "demo",
+            "base",
+            None,
+            &[],
+            cfg.module,
+            Some(root)
+        )
+        .unwrap(),
         None
     );
     assert_eq!(
-        with_settings(state.path(), "demo", None, &planned.calls, cfg.module, None).unwrap(),
+        with_settings(
+            state.path(),
+            "demo",
+            "base",
+            None,
+            &planned.calls,
+            cfg.module,
+            None
+        )
+        .unwrap(),
         None
     );
 }

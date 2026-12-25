@@ -16,7 +16,7 @@ describe('paid access still being confirmed',()=>{
  });
  const src=(f:string)=>fs.readFileSync(new URL(f,import.meta.url),'utf8');
  it('the setup run is tried again by itself while it waits',()=>{
-  expect(src('./Wizard.tsx')).toMatch(/if\(!paidWait\|\|running\)return;const t=setTimeout\(\(\)=>void run\(\),PAID_WAIT_RETRY_MS\)/);
+  expect(src('./Wizard.tsx')).toMatch(/if\(!paidWait\|\|running\|\|secondRead\)return;const t=setTimeout\(\(\)=>void run\(\),PAID_WAIT_RETRY_MS\)/);
  });
  it('the review treats a paid_access_pending refusal as that wait, not as installing',()=>{
   const s=src('./SetupReview.tsx');

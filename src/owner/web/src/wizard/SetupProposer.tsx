@@ -1,6 +1,7 @@
 import {ProposerApprove,registrationFellBack} from './ProposerApprove';
 import {useEffect,useRef,useState} from 'react';
 import { Trouble } from "./Trouble";
+import {STEP_UNCONFIRMED,lostAnswer} from "../transport";
 import {PREPARATION_COPY} from "./envelope";
 import {ScopedOperation} from '../console/scopedOperation';
 import {Proposer} from './Proposer';
@@ -41,14 +42,14 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
   if((!needsRecording&&(!(canRegister||continueStopped)||!canGo))||live.running||live.awaitingConfirmation||live.runError)return;
   const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);
   try{await live.run();}
-  catch(e){if(operation.valid(ticket))setError((e as Error).message);}
+  catch(e){if(operation.valid(ticket))setError(lostAnswer(e)?STEP_UNCONFIRMED:(e as Error).message);}
   finally{if(operation.finish(ticket))setBusy(false);}
  };
  const exportBatch=async()=>{
   if(!transport||live.running||live.awaitingConfirmation)return;
   const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);
   try{await transport.selectTransport(context,'owner_export');if(operation.valid(ticket))live.recheck();}
-  catch(e){if(operation.valid(ticket))setError((e as Error).message);}
+  catch(e){if(operation.valid(ticket))setError(lostAnswer(e)?STEP_UNCONFIRMED:(e as Error).message);}
   finally{if(operation.finish(ticket))setBusy(false);}
  };
  const handoff=live.readiness?.handoff;
@@ -69,13 +70,14 @@ export function SetupProposer({context,live,transport}:{context:SetupContext;liv
  return <><Proposer stage={stage} safe={safe} operator={live.rail?.operator??null} readyToContinue={canRegister&&!needsRecording&&!serviceDown} stoppedContinue={continueStopped&&!serviceDown} owners={handoff?{operatorIsOwner:handoff.operator_is_owner??null,humanOwnerCount:handoff.human_owner_count??null}:null} ownersLoading={!live.status} exportOffered={exportPrimary} runFault={serviceFault(stage.status)?null:live.runFault??null} actions={serviceActions} onRecheck={()=>void live.checkRequestStatus()}
  approve={context.destination?.safe?<ProposerApprove safe={context.destination.safe} safeAddress={context.destination.address} chain={context.chain} chainId={context.chainId} owners={live.status?.predicted_safe?.owners??null} onOutcome={outcome=>{if(registrationFellBack(outcome))void exportBatch();}} onDone={()=>live.checkRequestStatus()}/>:null}/>
   {(live.preparationError===PREPARATION_COPY.save_safe||live.preparationError===PREPARATION_COPY.activate_safe)&&<Trouble sentence={live.preparationError}/>}
-  {live.runError&&<Trouble sentence="Setup stopped before finishing. Check the current status before continuing."/>}
+  {live.runError&&<Trouble sentence={live.runErrorLine??"Setup stopped before finishing. Check the current status before continuing."}/>}
+  {live.runWait&&(needsRecording||canRegister||continueStopped)&&<Trouble sentence={live.runWait}/>}
   {needsRecording&&<p className="wz-small">{deployed?'Your wallet and module are deployed. Resume to finish saving this setup; they will not be deployed again.':'Your wallet is created. Resume to finish saving this setup; it will not be created again.'}</p>}
-  {needsRecording&&!serviceDown&&<button className="wz-primary" disabled={busy||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>{live.running?'Resuming…':'Resume setup'}</button>}
-  {canRegister&&!needsRecording&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!live.canRun||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}
-  {continueStopped&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!canGo||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>Continue setup</button>}
+  {needsRecording&&!serviceDown&&<button className="wz-primary" disabled={busy||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>{live.running?'Resuming…':live.runWait?'Try again':'Resume setup'}</button>}
+  {canRegister&&!needsRecording&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!live.canRun||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>{live.runWait?'Try again':'Continue setup'}</button>}
+  {continueStopped&&!serviceDown&&!live.stopped&&<button className="wz-primary" disabled={busy||!canGo||live.running||live.awaitingConfirmation||!!live.runError} onClick={()=>void resume()}>{live.runWait?'Try again':'Continue setup'}</button>}
   {live.awaitingConfirmation&&<p className="wz-small" role="status">A setup request is still unconfirmed. Check its status before continuing.</p>}
-  {error&&<Trouble sentence="That step did not complete. Nothing was sent twice."/>}
+  {error&&(error===STEP_UNCONFIRMED?<Trouble sentence={error} primary={{label:"Check again",disabled:busy,onClick:()=>{setError(null);live.recheck();}}}/>:<Trouble sentence="That step did not complete. Nothing was sent twice."/>)}
   {/* The page checks by itself; the file route is a quiet alternative, not a second big button. */}
   {transport&&!needsRecording&&!serviceDown&&<p className="wz-small"><button className="wz-text-link" disabled={busy||live.running||live.awaitingConfirmation} onClick={()=>void exportBatch()}>{busy?'Saving…':'Approve with a file instead'}</button></p>}
  </>;

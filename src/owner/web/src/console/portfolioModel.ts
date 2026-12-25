@@ -21,7 +21,7 @@ export interface PortfolioSnapshot {
   nav: {amount: string; evm_amount?: string; currency: string; decimals?: number | null};
   idle_balances: {pricing_issue?:PricingIssue|null;indicative_value?:IndicativeValue|null;token: string; amount: string; registered_in?: string; address?: string; value?: string | null; quantity_unit?: string | null}[];
   positions: PortfolioPosition[];
-  bridges_in_flight?: {op_id: string; dest_chain: string; dest_chain_id?: number; state: string; value_raw?: string | null; bridge?: string; token?: string; amount_raw?: string; sent_unix?: number}[];
+  bridges_in_flight?: {op_id: string; dest_chain: string; dest_chain_id?: number; state: string; value_raw?: string | null; /** Whether `value_raw` is a real value; a 0 without it means no price. */valuation_complete?: boolean | null; bridge?: string; token?: string; amount_raw?: string; sent_unix?: number}[];
   warnings: string[];
   /** How this wallet's read went; `stale` = the fields are the last good value. */
   read?: {status:'fresh'|'stale'|'unread';observed_at:number|null;reason?:string|null} | null;
@@ -34,7 +34,7 @@ export interface PortfolioRow {
   counted?: boolean; countedNote?: string;
   venue?: 'evm' | 'core';
   exposureUsd?: bigint | null;
-  transit?: {opId:string;destinationChainId?:number;/** The token on its way, as Orbit names it. */token?:string};
+  transit?: {opId:string;destinationChainId?:number;/** The token on its way, as Orbit names it. */token?:string;/** Orbit's value is a real one, also when it is 0. */valued?:boolean};
   /** The protocol a position is at, as Orbit names it ("morpho"). */
   protocol?: string | null;
   transitCreditEligible?:boolean;
@@ -129,7 +129,7 @@ export function portfolioModel(doc: PortfolioSnapshot) {
     // Two transfers to one chain must stay tellable apart and matchable to Activity.
     const ref = bridge.op_id.length > 14 ? `${bridge.op_id.slice(0, 8)}…${bridge.op_id.slice(-4)}` : bridge.op_id;
     const sent = typeof bridge.sent_unix === 'number' && Number.isFinite(bridge.sent_unix) && bridge.sent_unix > 0 ? ` · Sent ${new Date(bridge.sent_unix * 1000).toLocaleDateString()}` : '';
-    rows.push({id: `bridge:${bridge.op_id}`, name: `Bridge to ${chainName(bridge.dest_chain)}`, detail: `In transit · Excluded from subtotal · ${String(bridge.state || 'sent').replace(/_/g, ' ')}${sent} · Ref ${ref}`, transit:{opId:bridge.op_id,destinationChainId:bridge.dest_chain_id,token:bridge.token}, quantity: null, value: rawValue(bridge.value_raw, doc.nav.decimals), category: 'transit', debt: false, holdingId: null, holdingLabel: null});
+    rows.push({id: `bridge:${bridge.op_id}`, name: `Bridge to ${chainName(bridge.dest_chain)}`, detail: `In transit · Excluded from subtotal · ${String(bridge.state || 'sent').replace(/_/g, ' ')}${sent} · Ref ${ref}`, transit:{opId:bridge.op_id,destinationChainId:bridge.dest_chain_id,token:bridge.token,valued:bridge.valuation_complete===true}, quantity: null, value: rawValue(bridge.value_raw, doc.nav.decimals), category: 'transit', debt: false, holdingId: null, holdingLabel: null});
   }
   const nonzeroRows = rows.filter(r => r.category !== 'spot' || r.value !== 0n || r.quantity === null || decimal(r.quantity.split(' ')[0]) !== 0n).sort(compareRows);
   const unpriced = rows.some(r => r.value === null);
@@ -270,12 +270,18 @@ export function chainAllocationModel(allocation?: ChainAllocation | null) {
 
 /** A small wallet that pays network fees. `role` says whose it is; without it the page can't place it. */
 export interface GasWallet {chain:string;address?:string;native:{symbol:string;amount:string};value?:string|null;role?:'agent'|'protection'}
+/** What Orbit doesn't know about a transfer from or to this wallet; missing when there is nothing to say. */
+export type TransferCheck='checking'|'not_found'|'unknown';
+/** A connected wallet the total leaves out. `safe` is its name, `chain` the network's name. */
+export interface LeftOutWallet {safe:string;display_name?:string|null;address?:string;chain?:string;reason?:string;/** `nothing_found` is no promise that it's empty. */holds?:'something'|'nothing_found'|'unknown'}
 export interface GlobalPortfolioSnapshot {
+ /** Set by this page: narrowed to the wallet chosen in the switcher. */
+ chosen?:true;
  core_accounts?:ManagedCore[];
  /** Not part of the total; absent on an Orbit without it. */
  gas_wallets?:GasWallet[];
- safes: (PortfolioSnapshot | {safe:string;error:string})[];
- global: {chain_allocation?:ChainAllocation;nav?:{amount?:string;conservative?:string;evm_amount?:string;partial?:boolean;in_flight_double_count_risk?:{amount:string;ops:{op_id:string;from_safe:string;to_safe:string}[]}};sleeves?:Sleeves;summary?:string[];warnings?:string[]};
+ safes: ((PortfolioSnapshot | {safe:string;error:string})&{transfer_check?:TransferCheck})[];
+ global: {left_out?:LeftOutWallet[];chain_allocation?:ChainAllocation;nav?:{amount?:string;conservative?:string;evm_amount?:string;partial?:boolean;in_flight_double_count_risk?:{amount:string;ops:{op_id:string;from_safe:string;to_safe:string}[]}};sleeves?:Sleeves;summary?:string[];warnings?:string[]};
 }
 // A virtual credit is usable only when the complete scope proves its destination
 // is outside the reported holdings and operation-level risk evidence agrees.
@@ -287,13 +293,16 @@ function externalTransitCredit(doc:GlobalPortfolioSnapshot,safe:PortfolioSnapsho
  if(!risk.ops.every(op=>typeof op.op_id==='string'&&typeof op.from_safe==='string'&&typeof op.to_safe==='string'))return false;
  if(risk.ops.some(op=>op.op_id===transit.opId&&op.from_safe===sourceName))return false;
  if((safe.bridges_in_flight??[]).filter(b=>b.op_id===transit.opId).length!==1)return false;
- return doc.safes.every(entry=>!('error' in entry)&&Number.isSafeInteger(entry.chain_id)&&entry.chain_id!>0&&!!entry.safe_address&&entry.chain_id!==transit.destinationChainId);
+ // A wallet the total leaves out may be where it arrives, just like one that couldn't be read.
+ return !leftOutWallets(doc).length&&doc.safes.every(entry=>!('error' in entry)&&Number.isSafeInteger(entry.chain_id)&&entry.chain_id!>0&&!!entry.safe_address&&entry.chain_id!==transit.destinationChainId);
 }
+/** The wallets the total leaves out; none on an Orbit that doesn't say. */
+export const leftOutWallets=(doc:GlobalPortfolioSnapshot):LeftOutWallet[]=>Array.isArray(doc.global.left_out)?doc.global.left_out.filter(w=>typeof w?.safe==='string'):[];
 /** Only wallets: Orbit also lists the empty place a first setup fills later, with no address and no value. A wallet whose
  *  value is missing counts as not read. */
 export function realWallets(doc:GlobalPortfolioSnapshot):GlobalPortfolioSnapshot {
  if(doc.safes.every(s=>'error' in s||!!s.nav))return doc;
- return {...doc,safes:doc.safes.flatMap(s=>'error' in s||s.nav?[s]:s.safe_address?[{safe:s.safe??s.machine??'',error:'no value'}]:[])};
+ return {...doc,safes:doc.safes.flatMap(s=>'error' in s||s.nav?[s]:s.safe_address?[{safe:s.safe??s.machine??'',error:'no value',...(s.transfer_check?{transfer_check:s.transfer_check}:{})}]:[])};
 }
 export function globalPortfolioModel(given: GlobalPortfolioSnapshot, now=Date.now()) {
  const doc=realWallets(given);

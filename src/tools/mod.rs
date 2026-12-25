@@ -59,6 +59,8 @@ mod bridge_claims;
 #[cfg(feature = "write")]
 pub(crate) mod bridge_eligibility;
 #[cfg(feature = "write")]
+pub(crate) mod by_hand_tools;
+#[cfg(feature = "write")]
 pub(crate) mod call_deadline;
 #[cfg(feature = "write")]
 mod checkout_package_change;
@@ -87,11 +89,14 @@ mod feature_scope;
 pub(crate) mod finalize_setup;
 #[cfg(feature = "write")]
 mod first_action_tools;
+#[cfg(feature = "write")]
+pub(crate) mod fresh_simulation;
 #[cfg(test)]
 mod funded_reading_tests;
 #[cfg(feature = "write")]
 pub(crate) mod funding_plan_tools;
 mod gas_health;
+mod paged_answer;
 /// The protection status read names a stopped watchdog by this sentence.
 #[cfg(feature = "write")]
 pub(crate) use gas_health::{PROTECTION_NOT_CHECKED, WATCHDOG_STOPPED, stuck_words};
@@ -141,13 +146,19 @@ pub(crate) mod perp_order;
 pub(crate) mod perp_stops;
 pub(crate) mod perp_tools;
 #[cfg(feature = "write")]
+pub(crate) mod plan_fee_wait;
+#[cfg(feature = "write")]
 mod plan_move_tools;
+#[cfg(feature = "write")]
+mod plan_relay_word;
 #[cfg(feature = "write")]
 pub(crate) mod proposal_journal;
 #[cfg(feature = "write")]
 mod protection_tools;
 #[cfg(feature = "write")]
 mod protective_orders;
+#[cfg(feature = "write")]
+mod restart_tools;
 #[cfg(feature = "write")]
 pub(crate) use protective_orders::{registry_read as protective_registry_read, resting_order_ids};
 #[cfg(feature = "write")]
@@ -156,6 +167,7 @@ mod read_tools;
 #[cfg(feature = "write")]
 pub(crate) mod setup_approval_tools;
 mod short_answer;
+mod similar_actions;
 pub(crate) mod tool_groups;
 mod value_history;
 mod vat_checkout_tools;
@@ -165,6 +177,8 @@ pub(crate) mod what_changed;
 pub(crate) use read_tools::WITHDRAW_AMOUNT_UNIT;
 #[cfg(all(test, feature = "write"))]
 pub(crate) use read_tools::{CLASS_AMOUNT_UNIT, listed_amount_unit};
+#[cfg(feature = "write")]
+mod disconnect_wallet;
 #[cfg(all(test, feature = "write"))]
 mod renewal_notice_tests;
 #[cfg(feature = "write")]
@@ -295,6 +309,9 @@ struct Inner {
     /// beside an old signer note.
     #[cfg(feature = "write")]
     signer: Arc<std::sync::RwLock<SignerState>>,
+    /// The wallet the settings name couldn't be built, so the next reload tries again.
+    #[cfg(feature = "write")]
+    signer_not_built: std::sync::atomic::AtomicBool,
     #[cfg(feature = "write")]
     tenderly: Option<TenderlyClient>,
     /// Everything the write pipeline needs (build, simulate, policy, execute/enqueue). Also handed
@@ -1224,11 +1241,9 @@ impl Service {
     /// The owner page's endpoint state, from the poller's last health read of the Safes on `chain`.
     #[cfg(feature = "write")]
     pub(crate) fn chain_reachability(&self, settings: &Settings, chain: &str) -> Option<bool> {
-        crate::portfolio::poller::chain_reachability(
-            settings,
-            &self.inner.poll_status.lock().unwrap(),
-            chain,
-        )
+        // A copy: judging reads setup records, and the poller waits for this lock.
+        let statuses = self.inner.poll_status.lock().unwrap().clone();
+        crate::portfolio::poller::chain_reachability(settings, &statuses, chain)
     }
 
     pub async fn new(settings: Settings) -> crate::Result<Self> {
@@ -1323,6 +1338,8 @@ impl Service {
         let indexer = Arc::new(Mutex::new(IndexerStore::open(
             &settings.mcp.position_index_db,
         )?));
+        // Before anything reads it: a name can stand for another wallet since the last start.
+        indexer.lock().unwrap().settle_wallet_histories(&settings);
         // Record once that a Safe was set up here, so removing it from the file later doesn't turn
         // the owner page's signatures off.
         #[cfg(feature = "write")]
@@ -1338,9 +1355,17 @@ impl Service {
         // The practice ledger opens on the first practice run, so a file that cannot be opened never
         // blocks boot. Refused here only when it would be the live index itself.
         #[cfg(feature = "write")]
-        let rehearsal = crate::pipeline::RehearsalLedger::lazy(
-            crate::indexer::separate_rehearsal_db_path(&settings.mcp.position_index_db)?,
-        );
+        let rehearsal_db =
+            crate::indexer::separate_rehearsal_db_path(&settings.mcp.position_index_db)?;
+        // An existing one learns whose history it holds now, before a name can change wallets.
+        #[cfg(feature = "write")]
+        if rehearsal_db.exists()
+            && let Ok(practice) = IndexerStore::open(&rehearsal_db)
+        {
+            practice.settle_wallet_histories(&settings);
+        }
+        #[cfg(feature = "write")]
+        let rehearsal = crate::pipeline::RehearsalLedger::lazy(rehearsal_db);
 
         // Installed-package registry and provenance map.
         let packages = crate::packages::registry::PackageRegistry::new(settings.registry_dir());
@@ -1373,11 +1398,16 @@ impl Service {
 
             // Build the wallet once if a signer is configured. Failure is non-fatal for read-only
             // operation: wallet stays `None` and writes refuse.
-            let wallet = match build_wallet(&settings.signer, settings.mcp.dev_mode).await {
-                Ok(w) => w,
+            let (wallet, signer_not_built) = match build_wallet(
+                &settings.signer,
+                settings.mcp.dev_mode,
+            )
+            .await
+            {
+                Ok(w) => (w, false),
                 Err(e) => {
                     tracing::warn!(error = %e, "signer construction failed; writes will be unavailable");
-                    None
+                    (None, true)
                 }
             };
             let operator_address = wallet
@@ -1491,6 +1521,7 @@ impl Service {
                 context: Mutex::new(DynamicContext {
                     default_machine: default,
                 }),
+                signer_not_built: signer_not_built.into(),
                 signer: Arc::new(std::sync::RwLock::new(SignerState {
                     info: signer_info,
                     wallet,
@@ -2574,11 +2605,10 @@ impl Service {
             // A transfer that landed after the snapshot makes it stale.
             Ok(Some(row)) => {
                 snapshot_needs_refresh(row.ts_unix, now, interval, &row.nav)
-                    || crate::portfolio::transfer_landed_since(
+                    || crate::portfolio::reading_misses_a_transfer(
                         &self.inner.indexer,
-                        machine,
+                        &row,
                         &cfg.chain,
-                        row.ts_unix,
                     )
             }
             _ => true, // absent → refresh
@@ -2968,14 +2998,22 @@ impl Service {
                 requires_restart.push(section);
             }
         }
-        // Rebuild the signer when `[signer]` changed. A failure leaves the previous signer in place and
-        // says so. Gated, with its binding, because the read-only build has no wallet types.
+        // Rebuild the signer when `[signer]` changed, or when the last try to build it failed: the file
+        // reads the same then. A failure leaves the previous signer in place and says so. Gated, with its
+        // binding, because the read-only build has no wallet types.
         #[cfg(feature = "write")]
         let mut signer_report = serde_json::Value::Null;
         #[cfg(not(feature = "write"))]
         let signer_report = serde_json::Value::Null;
         #[cfg(feature = "write")]
-        if changed.iter().any(|c| c == "signer") {
+        let signer_changed = changed.iter().any(|c| c == "signer");
+        #[cfg(feature = "write")]
+        if signer_changed
+            || self
+                .inner
+                .signer_not_built
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             match build_wallet(&fresh.signer, fresh.mcp.dev_mode).await {
                 Ok(w) => {
                     let operator_address = w.as_ref().and_then(|w| {
@@ -2986,6 +3024,9 @@ impl Service {
                     });
                     let info = describe_signer(&fresh.signer);
                     let built = w.is_some();
+                    self.inner
+                        .signer_not_built
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     *self.inner.signer.write().unwrap() = SignerState {
                         info,
                         wallet: w,
@@ -3003,10 +3044,20 @@ impl Service {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "new signer did not build; keeping the previous one");
+                    self.inner
+                        .signer_not_built
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    let kept = if self.signer_operator().is_some() {
+                        "the previous signer is still in place"
+                    } else {
+                        "no signer is in place"
+                    };
                     signer_report = serde_json::json!({
                         "reloaded": false,
-                        "kept": "the previous signer is still in place",
+                        "kept": kept,
                         "error": e.to_string(),
+                        // Not this reload's change: the signer couldn't be built before it either.
+                        "tried_again": !signer_changed,
                     });
                 }
             }
@@ -3117,6 +3168,14 @@ impl Service {
 
         // The makinaX tools read the same config: rebuilt from it before anything is swapped.
         let new_makinax = makinax_surface::build(&fresh).await;
+
+        // A name that stands for another wallet now starts a history of its own, before anything
+        // reads it under the new settings.
+        self.inner
+            .indexer
+            .lock()
+            .unwrap()
+            .settle_wallet_histories(&fresh);
 
         // Swap the shared state. Restart-only sections keep their old values in force; the swapped
         // settings still carry the new file contents so the report shows what a restart would apply.
@@ -3316,6 +3375,9 @@ impl Service {
         // Checkouts that ran, read again until settled.
         #[cfg(feature = "write")]
         self.spawn_checkout_settle_watch();
+        // Gas sent to another network, marked as finished once it is.
+        #[cfg(feature = "write")]
+        self.spawn_gas_route_finish_watch();
         // One Hyperliquid Core reading an hour per HyperEVM wallet, for `get_history`.
         self.spawn_core_history_watch();
         // A stop-loss given with a perp order, placed after the order fills.
@@ -3324,6 +3386,9 @@ impl Service {
         // Protection that ran here and stopped, for example when this computer restarted.
         #[cfg(feature = "write")]
         self.start_saved_protection();
+        // Protection the owner approved whose payment arrived after its request had ended.
+        #[cfg(feature = "write")]
+        self.spawn_approved_start_watch();
         // Paired browsers' pauses and inboxes are looked after from the start, not only from the
         // first agent call (nothing starts while no browser is paired).
         #[cfg(feature = "write")]
@@ -3348,6 +3413,8 @@ impl Service {
     pub fn start_saved_protection(&self) {
         #[cfg(unix)]
         crate::watchdog_autostart::at_orbit_start(self.settings().state_dir());
+        // A restart whose old process stopped late, or that Orbit's own end cut short.
+        self.spawn_restart_watch();
     }
 
     /// The signer as the background poller reads it: live, from the same cell `health_check` and `refresh_state` use.
@@ -3543,16 +3610,34 @@ impl Service {
             .machine_cfg(machine)
             .map(|m| crate::settings::describe_rootfile(m.rootfile.as_ref()))
             .unwrap_or_else(|_| "unknown".into());
+        let libraries = self.libraries();
+        let similar = libraries.get(machine).map_or_else(Vec::new, |library| {
+            similar_actions::similar(action, library.iter().map(|a| a.qualified_name.as_str()))
+        });
+        let close = if similar.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Similar names in it: {}. Orbit didn't choose one: read what it does in \
+                 list_actions before you use it.",
+                similar
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         McpError::invalid_params(
             format!(
                 "unknown action `{action}`: not in machine `{machine}`'s rootfile ({rootfile}) — \
                  the merkle whitelist is absolute; nothing outside it can be built, simulated, or \
-                 executed. Call list_actions (machine = `{machine}`) for the exact catalog."
+                 executed. Call list_actions (machine = `{machine}`) for the exact catalog.{close}"
             ),
             Some(serde_json::json!({
                 "code": "unknown_action",
                 "action": action,
                 "safe": machine,
+                "similar_actions": similar,
                 "rootfile": rootfile,
                 "remediation": "call list_actions for the catalog of whitelisted actions",
             })),
@@ -3638,12 +3723,7 @@ impl Service {
         let mut inline_note: Option<String> = None;
         // A transfer that landed after the saved reading makes it stale, so this read re-prices.
         let landed = cached.as_ref().is_some_and(|row| {
-            crate::portfolio::transfer_landed_since(
-                &self.inner.indexer,
-                machine,
-                &cfg.chain,
-                row.ts_unix,
-            )
+            crate::portfolio::reading_misses_a_transfer(&self.inner.indexer, row, &cfg.chain)
         });
         if crate::portfolio::needs_reread(
             cached.as_ref().map(|row| row.ts_unix),
@@ -4029,6 +4109,18 @@ pub struct ConfigureSafeArgs {
     /// that WOULD be written; nothing changes.
     #[serde(default)]
     pub apply_config: Option<bool>,
+    /// true: take one connected wallet that this Orbit never set up and can't
+    /// act for out of Orbit's list on this device, instead of connecting one.
+    /// Nothing happens on the network. Ask the user first and name the wallet;
+    /// never do it on your own idea. A wallet without Orbit's module can't be
+    /// connected again afterwards; say so before you ask. `safe` may then also
+    /// be its name from list_safes. Refused for a wallet set up with this
+    /// Orbit, for one with Orbit's module that the user confirmed with a
+    /// signature, for one where a key of this Orbit has a role, while something
+    /// is still open for it, once any limits were signed, or when anything
+    /// can't be checked.
+    #[serde(default)]
+    pub disconnect: Option<bool>,
 }
 
 /// One installed position whose debt declaration could not be read: the template is
@@ -4325,13 +4417,19 @@ pub struct GetHistoryArgs {
     /// "hourly" or "daily" (default "daily"). Ignored for view="events".
     pub resolution: Option<String>,
     /// "values" (default): NAV + per-position series. "events": what happened,
-    /// when, initiated by whom (from the synced event ledger).
+    /// when, initiated by whom (from the synced event ledger). A long list
+    /// comes in pages: `more` says so.
     pub view: Option<String>,
+    /// `next_cursor` of the previous page, for view="events". The window
+    /// stays the first page's; from and to are ignored.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetMarketContextArgs {
+    /// Safe name, or "*" for a short answer about every configured safe.
     #[serde(rename = "safe")]
     pub machine: Option<String>,
     /// #184: fetch the curator feed now. Omitted: fetch once when this
@@ -4346,6 +4444,10 @@ pub struct GetMarketContextArgs {
     /// `left_out` says what was left out.
     #[serde(default)]
     pub detail: Option<bool>,
+    /// `next_cursor` of the previous page. A long full answer comes in pages:
+    /// `more` says so. Only with detail=true.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -4465,10 +4567,9 @@ pub struct IncompleteOpsArgs {
     #[serde(rename = "safe")]
     pub machine: Option<String>,
     /// Only operations updated at/after this RFC3339 timestamp or unix seconds.
-    /// Default: 14 days ago.
+    /// Default: every one still open.
     pub since: Option<String>,
-    /// Cap on rows returned. Default 50, maximum 500 — the ledger grows
-    /// without limit, so this read is always bounded.
+    /// Cap on rows returned. Default and maximum 500.
     pub limit: Option<u32>,
     /// Pass true to also list the action attempts that never reached the
     /// chain (left out by default, with their count in `never_sent_left_out`).
@@ -4924,6 +5025,10 @@ pub struct PackageHealthArgs {
     /// Machine whose installed packages to health-check. Omit for default.
     #[serde(rename = "safe")]
     pub machine: Option<String>,
+    /// Pass true for the full reports. By default the answer is short:
+    /// everything found wrong is always in it, and `left_out` says what isn't.
+    #[serde(default)]
+    pub detail: Option<bool>,
 }
 
 /// `list_owner_targets` / `remove_owner_target`.
@@ -5309,7 +5414,7 @@ impl ServerHandler for Service {
              (target=fork) happens only when Orbit runs in developer mode (--dev); every \
              result says ran_on. \
              Call health_check first to see machines, signer, and gate state. \
-             Once setup is done the tool list is shorter: open_tools brings a group back, and every tool still works when called by name. \
+             Once setup is done the tool list is shorter: when a tool named by Orbit or a guide isn't in your list or isn't found, open_tools brings its group back. \
              Running on a schedule with no owner replying: get_guide orbit-operations, section \
              \"Running unattended\", says what you keep running yourself, including \
              renew_subscription once a day and agent and guardian gas. \
@@ -5906,6 +6011,11 @@ struct MachineHealth {
     /// ([`crate::portfolio::history_stale::catch_up_health_detail`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     past_activity_catch_up: Option<serde_json::Value>,
+    /// While this Safe's connection keeps refusing the older blocks Orbit searches for USDC
+    /// transfers sent before it knew this Safe; not blocking
+    /// ([`crate::portfolio::history_stale::older_transfers_health_detail`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    older_transfers: Option<serde_json::Value>,
     /// `not_readable` when this connection reads older activity but not older balances, so
     /// `past_activity: "readable"` and the loss check's note read as two facts. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5993,6 +6103,9 @@ pub(crate) struct MachineListEntry {
     /// The Safe was connected and Orbit can't confirm it is the user's (`connected_safe`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     ownership_not_confirmed: bool,
+    /// The Safe is connected but not set up with Orbit (`poller::not_set_up`), from an answered reading of its modules; left out when that isn't known. Never beside `ownership_not_confirmed`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    not_set_up: bool,
     module: String,
     rootfile_source: String,
     action_count: usize,

@@ -3,7 +3,8 @@
 // words; the record is behind "details".
 import {useEffect,useState} from 'react';
 import {OWNER_SIGNED_EVENT} from '../ownerSign';
-import {dropHold,holdAnswer,holdSending,pastWaiting,startHold,useReviewHold,useWithHeld} from './reviewHold';
+import {dropHold,holdAnswer,holdSending,pastWaiting,startHold,useReviewHold,useWithHeld,checkReview,useReviewCheck} from './reviewHold';
+import {lostAnswer} from '../transport';
 import {decideReview,resetLossLimit,hyperliquidNoticeSeen,hyperliquidResume,hyperliquidSelfTrading,type NeedItem} from '../api';
 import {chainName} from './ChainIcon';
 import {ReadableDetails} from './ReadableDetails';
@@ -42,12 +43,21 @@ const STALE='your limits couldn’t be checked against your latest balances';
 const REFUSED_WHAT:Record<string,string>={nav_stale_safe:STALE,nav_unread_safe:STALE,policy_denied:'it would go over one of your limits',
  sim_failed:'a check just before sending showed it wouldn’t go through'};
 export const REVIEW_REVERTED='Orbit sent this after your approval, but the network turned it down, so nothing changed. If you still want it, ask your agent to prepare it again; this approval can’t be used a second time.';
-export const REVIEW_DROPPED='Orbit didn’t send this after your approval: the network never took it, so nothing changed. If you still want it, ask your agent to prepare it again; this approval can’t be used a second time.';
+/** Rarely, an action that read as dropped or failed still arrives later; this line stays while the page is open, so it sends the owner to Activity first. */
+export const REVIEW_DROPPED='The network hasn’t taken this, so nothing has changed so far. Check Activity before you ask your agent to prepare it again; this approval can’t be used a second time.';
 // An approval refused or failed with no code Orbit names (a network failure included): the send may have gone (Product).
 export const APPROVE_UNCONFIRMED='Orbit couldn’t confirm what happened. Check Activity; don’t approve it again yet.';
+/** Read again after that, and Orbit still lists it as waiting. */
+export const APPROVE_STILL_WAITS='Orbit hasn’t sent this; it still waits for you. You can approve it again.';
 // A refusal only on a wallet's reading while the review stays approvable (Docs Writer).
 export const REVIEW_READING_RETRY='Not sent yet: your limits couldn’t be checked against your latest balances. Nothing was sent. You can approve it again; if it’s refused again, ask your agent.';
 export const REVIEW_NOT_SENT='Orbit didn’t send this after your approval. Nothing was sent. If you still want it, ask your agent to prepare it again; this approval can’t be used a second time.';
+// An approval of something Orbit had already dealt with (a second tab, a repeat): what became of it.
+export const REVIEW_ALREADY_SENT='This already went out. Don’t approve it again; Activity shows its result.';
+export const REVIEW_NOT_WAITING='This was no longer waiting for approval, so Orbit didn’t send it. If you still want it, ask your agent to prepare it again.';
+/** `failed` alone doesn't say whether it went out: the network may have undone it. */
+export const REVIEW_FAILED='This didn’t go through. Check Activity before you ask your agent to prepare it again; this approval can’t be used a second time.';
+const NOT_SENT_CODE=/^(policy_denied$|sim_failed$|refused:)/;
 export const reviewRefusedLine=(what:string)=>`Orbit didn’t send this after your approval: ${what}. Nothing was sent. If you still want it, ask your agent to prepare it again; this approval can’t be used a second time.`;
 
 /** The refusal key Orbit names on a 422 (Orbit Dev, 0.1.19 c2: {approved:false,error,code,retry?,rule?}):
@@ -63,7 +73,7 @@ export function refusalKey(body:{code?:unknown;rule?:unknown}|undefined):string 
 /** What the card says once an approval's answer is in. Outcome unknown (a 422 `broadcast_unknown`, or a 200
  * whose result.status is 'unknown_broadcast'; a 200 'pending' is sent, not yet mined): the send may be on chain, so never "nothing changed,
  * try again", and no second try. A refusal Orbit names after the signature: what it was. Anything else as today. */
-export function approveOutcome(r:{ok:true;body:unknown}|{ok:false;err:unknown}):{line:string|null;keep:boolean;done:boolean;ended?:boolean} {
+export function approveOutcome(r:{ok:true;body:unknown}|{ok:false;err:unknown}):{line:string|null;keep:boolean;done:boolean;ended?:boolean;/** Not known: read the list again before Approve comes back. */check?:boolean} {
  if(r.ok){
   const st=(r.body as {result?:{status?:unknown}}|null)?.result?.status;
   // The second: sent, and Hyperliquid hasn't confirmed the move yet.
@@ -79,24 +89,33 @@ export function approveOutcome(r:{ok:true;body:unknown}|{ok:false;err:unknown}):
   // The review as Orbit left it (Orbit Dev, 0.1.19 c2) decides whether Approve stays. 'pending': it can be
   // approved again, so Approve stays: the reading line for a reading refusal, today's line otherwise. 'unresolved': may land. 'failed': spent. 'executing': stranded, Orbit sweeps it back.
   const review=typeof err.body?.review==='string'?err.body.review:'';
-  if(review==='pending')return {line:key==='nav_stale_safe'||key==='nav_unread_safe'?REVIEW_READING_RETRY:DECIDE_FAILED,keep:false,done:false};
+  if(review==='pending'&&!lostAnswer(err))return {line:key==='nav_stale_safe'||key==='nav_unread_safe'?REVIEW_READING_RETRY:DECIDE_FAILED,keep:false,done:false};
   if(review==='unresolved')return {line:REVIEW_OUTCOME_UNKNOWN,keep:true,done:false};
   if(review==='executing')return {line:APPROVE_UNCONFIRMED,keep:false,done:false,ended:true};
-  if(review==='failed')return {line:REFUSED_WHAT[key]?reviewRefusedLine(REFUSED_WHAT[key]):REVIEW_NOT_SENT,keep:false,done:false,ended:true};
+  if(review==='failed')return {line:REFUSED_WHAT[key]?reviewRefusedLine(REFUSED_WHAT[key]):NOT_SENT_CODE.test(String(err.body?.code??''))?REVIEW_NOT_SENT:REVIEW_FAILED,keep:false,done:false,ended:true};
+  if(review==='executed')return {line:REVIEW_ALREADY_SENT,keep:true,done:false};
+  if(review==='broadcast_pending')return {line:REVIEW_SENT_UNCONFIRMED,keep:true,done:false};
+  if(review==='dropped')return {line:REVIEW_DROPPED,keep:true,done:false};
+  if(review==='expired'||review==='objected'||review==='rejected')return {line:REVIEW_NOT_WAITING,keep:false,done:false,ended:true};
+  // A state this page doesn't know: it may have gone out.
+  if(review&&review!=='pending')return {line:APPROVE_UNCONFIRMED,keep:false,done:false,check:true};
   if(key==='broadcast_unknown')return {line:REVIEW_OUTCOME_UNKNOWN,keep:true,done:false};
+  // Orbit couldn't read the review: only these codes prove that nothing was sent.
+  if(!review&&(err.body as {approved?:unknown}|undefined)?.approved===false&&!NOT_SENT_CODE.test(String(err.body?.code??'')))return {line:APPROVE_UNCONFIRMED,keep:false,done:false,check:true};
   if(REFUSED_WHAT[key])return {line:reviewRefusedLine(REFUSED_WHAT[key]),keep:false,done:false};
   // Orbit refused after the signature and says waiting won't change it: nothing was sent and this approval
   // is spent, so no "try again". A refusal that may pass on a retry keeps today's line.
   if((err.body as {retry?:unknown}|undefined)?.retry===false)return {line:REVIEW_NOT_SENT,keep:false,done:false};
  }
+ if(lostAnswer(err))return {line:APPROVE_UNCONFIRMED,keep:false,done:false,check:true};
  const code=(err?.body as {code?:unknown}|undefined)?.code;
- if(typeof code!=='string'||!code){const l=refusalLine(r.err,APPROVE_UNCONFIRMED);return {line:l,keep:false,done:false};}
+ if(typeof code!=='string'||!code){const l=refusalLine(r.err,APPROVE_UNCONFIRMED);return {line:l,keep:false,done:false,...(l===APPROVE_UNCONFIRMED?{check:true}:{})};}
  return {line:refusalLine(r.err,DECIDE_FAILED),keep:false,done:false};
 }
 
 export function ReviewActions({item,onDone,held=false,...look}:{item:NeedItem;onDone:()=>void;held?:boolean}&Look) {
  const id=item.review!.id;
- const h=useReviewHold(id),approving=h?.phase==='approving';
+ const h=useReviewHold(id),approving=h?.phase==='approving',check=useReviewCheck(id);
  const [busy,setBusy]=useState<'reject'|null>(null),[error,setError]=useState<string|null>(null);
  useEffect(()=>{
   if(!approving||typeof window==='undefined')return;
@@ -112,15 +131,18 @@ export function ReviewActions({item,onDone,held=false,...look}:{item:NeedItem;on
  },e=>{
   const o=approveOutcome({ok:false,err:e});
   holdAnswer(id,o.keep?{phase:'said',line:o.line}:{phase:'error',line:o.line,ended:o.ended});
+  if(o.check)void checkReview(id,APPROVE_STILL_WAITS);
  });};
  const reject=()=>{setBusy('reject');setError(null);dropHold(id);Promise.resolve().then(()=>decideReview(id,'reject')).then(()=>onDone(),e=>setError(refusalLine(e,DECIDE_FAILED))).finally(()=>setBusy(null));};
  if(h?.phase==='said')return <p role="status" className={look.v15?'v-need-note':'op-need-detail'}>{h.line}</p>;
- const failed=h?.phase==='error'?h.line:error;
+ const failed=(h?.phase==='error'?h.line:error)??(check?APPROVE_UNCONFIRMED:null);
+ // Off the list as far as Orbit's own answer goes: nothing left to check.
+ const again=check&&!(held&&check==='gone')&&<button type="button" className={cls(look)} disabled={check==='reading'} onClick={()=>void checkReview(id,APPROVE_STILL_WAITS)}>{check==='reading'?'Checking…':'Check again'}</button>;
  // Off the server's list, or refused after signing: only the line, nothing to press.
- if(failed&&(held||(h?.phase==='error'&&h.ended)))return <Fail look={look} text={failed}/>;
+ if(failed&&(held||(h?.phase==='error'&&h.ended)))return <><Fail look={look} text={failed}/>{again&&<div className={look.v15?'v-need-actions':'op-need-actions'}>{again}</div>}</>;
  if(held&&!approving)return null;
  return <><div className={look.v15?'v-need-actions':'op-need-actions'}>
-  <button type="button" className={cls(look,true)} disabled={approving||!!busy||held} onClick={approve}>{approving?'Approving…':'Approve'}</button>
+  {again||<button type="button" className={cls(look,true)} disabled={approving||!!busy||held} onClick={approve}>{approving?'Approving…':'Approve'}</button>}
   <Sep look={look}/>
   <button type="button" className={cls(look)} disabled={approving||!!busy||held} onClick={reject}>{busy==='reject'?'Rejecting…':'Reject'}</button>
  </div>{approving&&h?.sending&&<p role="status" className={look.v15?'v-need-note':'op-need-detail'}>{REVIEW_SENDING}</p>}{failed&&<Fail look={look} text={failed}/>}</>;
@@ -176,7 +198,7 @@ export function BatchActions({batch,...look}:{batch:NonNullable<NeedItem['batch'
 }
 
 /** `changes`: an unfinished set of changes to approve for one Safe. */
-export const OPEN_LABELS:Record<NeedItemOpenV015,string>={billing:'Open Billing',wallets:'Confirm approval keys',connections:'Open connections',protection:'Open protection',layout:'See the new layout',changes:'Review changes',hyperliquid:'Open Hyperliquid'};
+export const OPEN_LABELS:Record<NeedItemOpenV015,string>={billing:'Open Billing',wallets:'Confirm approval keys',connections:'Open connections',protection:'Open protection',layout:'See the new layout',changes:'Review changes',hyperliquid:'Open Hyperliquid',activity:'Open Activity'};
 /** Where a server item's button goes, `changes` included. */
 export function openTarget(item:NeedItem):NeedItemOpenV015|null {const o=(item as {open?:unknown}).open;return typeof o==='string'&&o in OPEN_LABELS?o as NeedItemOpenV015:null;}
 

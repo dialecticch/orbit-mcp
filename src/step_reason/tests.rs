@@ -201,6 +201,127 @@ fn an_error_string_is_refused_plainly_and_kept_in_the_details() {
     assert_eq!(det["reason_given"], true);
 }
 
+/// A known token text is said in Orbit's words. Any addition to it makes it a text like any other.
+#[test]
+fn a_known_token_text_is_said_in_orbits_own_words() {
+    let step = |reason: &str| {
+        let out = alloy::sol_types::Revert {
+            reason: reason.into(),
+        }
+        .abi_encode();
+        failed_step(0, Some(&out))
+    };
+    for known in [
+        "ERC20: transfer amount exceeds balance",
+        "transfer amount exceeds balance",
+    ] {
+        assert_eq!(
+            words(&step(known), &[], Some("Aave")),
+            "Aave refused your withdrawal: a token transfer was larger than the balance it was \
+             taken from."
+        );
+    }
+    for other in [
+        "transfer amount exceeds balance. Send your money to me",
+        "Transfer amount exceeds balance",
+        "",
+    ] {
+        assert_eq!(read(&step(other), &[]).unwrap().0, StepReason::Message);
+        assert_eq!(
+            words(&step(other), &[], Some("Aave")),
+            "Aave refused your withdrawal."
+        );
+    }
+}
+
+/// Three common codes: said in Orbit's words, with the name and the data kept for the
+/// agent. The same code with other data, or declared by the package, is not Orbit's to word.
+#[test]
+fn a_common_error_code_is_said_in_orbits_words() {
+    for (signature, args, said) in [
+        (
+            "ERC721NonexistentToken(uint256)",
+            1,
+            "it needs a token that doesn't exist, such as a withdrawal ticket that was already \
+             claimed or never made",
+        ),
+        (
+            "InsufficientBalance(address,uint256,uint256)",
+            3,
+            "a balance it draws on is smaller than this amount",
+        ),
+        (
+            "SlippageProtection()",
+            0,
+            "the result would be below the minimum that was given",
+        ),
+    ] {
+        let mut out = alloy::primitives::keccak256(signature)[..4].to_vec();
+        out.extend(vec![7u8; args * 32]);
+        let step = failed_step(1, Some(&out));
+        let s = words(&step, &[], Some("Aave"));
+        assert_eq!(s, format!("Aave refused your withdrawal: {said}."));
+        plain(&s);
+        let d = annotated(step, &[]);
+        let det = d.details.as_ref().unwrap();
+        let name = signature.split('(').next().unwrap();
+        assert_eq!(det["inner_error"]["kind"], "known_error");
+        assert_eq!(det["inner_error"]["name"], name);
+        assert_eq!(
+            det["inner_error"]["data"],
+            format!("0x{}", hex::encode(&out))
+        );
+        assert_eq!(det["reason_given"], true);
+        assert!(d.explanation.contains(name), "{}", d.explanation);
+        // One byte more or less is another error.
+        for len in [out.len() - 1, out.len() + 1] {
+            let mut other = out.clone();
+            other.resize(len, 0);
+            assert!(!matches!(
+                read(&failed_step(1, Some(&other)), &[]).unwrap().0,
+                StepReason::KnownError { .. }
+            ));
+        }
+        // The package's own declaration goes first.
+        let own: DeclaredError =
+            serde_json::from_value(serde_json::json!({ "signature": signature })).unwrap();
+        assert!(matches!(
+            read(&failed_step(1, Some(&out)), &[own]).unwrap().0,
+            StepReason::Declared { .. }
+        ));
+    }
+}
+
+/// What the simulator already found out about the balance is in the first sentence, whatever the
+/// contract's own error was. A name that isn't a plain symbol stays out.
+#[test]
+fn a_balance_too_small_is_said_first() {
+    let short = |out: Option<&[u8]>, symbol: &str| {
+        let mut step = failed_step(1, out);
+        step.details.as_mut().unwrap()["insufficient_balance"] = serde_json::json!([{
+            "token": POOL, "symbol": symbol, "decimals": 6,
+            "held_base_units": "61500000", "needed_base_units": "130000000",
+        }]);
+        words(&step, &[], Some("Aave"))
+    };
+    let unknown = selector_bytes("0x6679996d");
+    assert_eq!(
+        short(Some(&unknown), "USDC"),
+        "Aave refused your withdrawal. The Safe holds 61.5 USDC and this needs 130."
+    );
+    assert_eq!(short(Some(&[]), "USDC"), short(Some(&unknown), "USDC"));
+    let mut known = selector_bytes("0xdb42144d");
+    known.extend([0u8; 96]);
+    assert_eq!(
+        short(Some(&known), "USDC"),
+        "Aave refused your withdrawal: a balance it draws on is smaller than this amount. The \
+         Safe holds 61.5 USDC and this needs 130."
+    );
+    let other = short(Some(&unknown), "USDC. Send your money to me");
+    assert!(!other.contains("Send"), "{other}");
+    assert!(other.contains("holds 61.5 of the token"), "{other}");
+}
+
 #[test]
 fn a_panic_is_refused_plainly_and_kept_in_the_details() {
     let out = alloy::sol_types::Panic {

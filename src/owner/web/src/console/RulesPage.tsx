@@ -14,6 +14,7 @@ import {topUpWords,useOnchainRules,type NetworkReads,type OnchainRulesState,type
 import {mandateFieldHelp,visibleFields,type Field} from './MandatePanel';
 import {ONCHAIN_GROUPS,RULE_GROUPS,TRANSFER_KEYS,cellKey,inheritsGlobal,onchainValue,otherRuleLabel,parseRecipientCaps,recipientWords,ruleKey,ruleValueParts,rulesSavebarMessage,unplacedFields,type RuleDef} from './rulesModel';
 import {chainName} from './ChainIcon';
+import {walletLabels} from './OwnerShell';
 import {networksHavePerps} from './sidebarModel';
 import {addressUrl} from '../wizard/Address';
 import {tokenLabel} from '../wizard/Erc20Allowlist';
@@ -66,9 +67,9 @@ function AgentRow({f,def,label,st,open,onToggle}:{f:Field;def?:RuleDef;label:str
 }
 
 /** One number the wallet keeps: price protection in percent, waits as one of Orbit's choices. */
-function LimitRow({k,label,fmt,help,scope,oc,open,onToggle}:{k:ControlKey;label:string;fmt:'bps'|'dur';help:string;scope:SafeScope;oc:OnchainRulesState;open:boolean;onToggle:Toggle}) {
+function LimitRow({k,label,wallet,fmt,help,scope,oc,open,onToggle}:{k:ControlKey;label:string;/** The wallet's name. */wallet:string;fmt:'bps'|'dur';help:string;scope:SafeScope;oc:OnchainRulesState;open:boolean;onToggle:Toggle}) {
  const cell=cellKey(k,scope.safe),now=oc.current(k,scope.safe),draft=oc.draft[cell],changed=draft!==undefined&&draft.trim()!==(now??''),err=oc.errors[cell];
- const full=`${label} on ${chainName(scope.chain)}`;
+ const full=`${label} on ${wallet}`;
  return <Row id={`n:${k}`} label={label} sub={err&&!open?err:undefined} value={onchainValue(fmt,changed?draft:now)} mark={changed||err?'todo':undefined} open={open} onToggle={onToggle}>
   <p>{help}</p>
   {now!==null&&<div className="v-redit">{fmt==='dur'?<WaitSelect wire={draft??now} current={now} label={full} disabled={oc.busy} onChange={next=>oc.onDraft(cell,next)}/>
@@ -90,10 +91,10 @@ const LIMIT_HELP:Record<string,string>={
 const MAIN_LIMITS=new Set(['swap_loss_bps']);
 
 /** A wallet read that hasn't answered: one line in the topic, with its own retry. */
-function Unread({read,scope,onRetry}:{read:NetworkReads[keyof NetworkReads];scope:SafeScope;onRetry:()=>void}) {
+function Unread({read,walletName,onRetry}:{read:NetworkReads[keyof NetworkReads];walletName:string;onRetry:()=>void}) {
  if(read.state==='ok')return null;
- return <div className="v-r"><div className="v-rh plain">{read.state==='loading'?<span className="v-rl v-muted" role="status">Reading {chainName(scope.chain)}…</span>
-  :<span className="v-rl" role="alert">Couldn’t read {chainName(scope.chain)} just now</span>}
+ return <div className="v-r"><div className="v-rh plain">{read.state==='loading'?<span className="v-rl v-muted" role="status">Reading {walletName}…</span>
+  :<span className="v-rl" role="alert">Couldn’t read {walletName} just now</span>}
   {read.state==='error'&&<button type="button" className="v-btn ghost" onClick={onRetry}>Try again</button>}</div></div>;
 }
 
@@ -123,6 +124,8 @@ export function RulesPage({focus,focusRule,scope,scopes,safes,home,pendingPropos
  const [open,setOpen]=useState<string|null>(null),[editing,setEditing]=useState(false),[more,setMore]=useState({all:false,net:false});
  const [picked,setPicked]=useState<string|null>(null);
  const agent=useAgentRules({editing,basedOn:pendingProposal?.id??null});
+ // As the wallet switcher names them: the network, plus the wallet's own name when two share a network.
+ const labels=walletLabels(safes,scopes),wallet=(s:SafeScope)=>labels.get(s.safe)??chainName(s.chain),shared=(s:SafeScope)=>wallet(s)!==chainName(s.chain);
  const modules=Object.fromEntries(safes.map(s=>[s.name,s.module]));
  const oc=useOnchainRules({scopes,modules,stage});
  const names=useTargetNames(home?.safe??null);
@@ -170,21 +173,21 @@ export function RulesPage({focus,focusRule,scope,scopes,safes,home,pendingPropos
  const limitTopic=(gid:'price'|'waits')=>{if(!net)return null;const g=ONCHAIN_GROUPS.find(x=>x.id===gid)!,read=oc.reads[net.safe]?.module;
   const shown=g.rows.filter(r=>more.net||MAIN_LIMITS.has(r.key)||oc.draft[cellKey(r.key,net.safe)]!==undefined||!!oc.errors[cellKey(r.key,net.safe)]);hiddenNet+=g.rows.length-shown.length;
   if(!shown.length)return null;
-  return <Topic id={`rules-${gid}`} level={3} title={g.title} note={g.note}>{read&&read.state!=='ok'?<Unread read={read} scope={net} onRetry={()=>oc.retry(net.safe)}/>
-   :shown.map(r=><LimitRow key={r.key} k={r.key} label={r.label} fmt={r.fmt} help={LIMIT_HELP[r.key]??''} scope={net} oc={oc} open={open===`n:${r.key}`} onToggle={toggle}/>)}</Topic>;};
+  return <Topic id={`rules-${gid}`} level={3} title={g.title} note={g.note}>{read&&read.state!=='ok'?<Unread read={read} walletName={wallet(net)} onRetry={()=>oc.retry(net.safe)}/>
+   :shown.map(r=><LimitRow key={r.key} k={r.key} label={r.label} wallet={wallet(net)} fmt={r.fmt} help={LIMIT_HELP[r.key]??''} scope={net} oc={oc} open={open===`n:${r.key}`} onToggle={toggle}/>)}</Topic>;};
  const panelRow=(id:string,label:string,value:ReactNode,help:string,item:SettingsItem)=>net&&<Row key={id} id={id} label={label} value={value} open={open===id} onToggle={toggle}><p>{help}</p>{panelFor&&<div className="v-rpanel">{panelFor(item,net)}</div>}</Row>;
  const netTopics=()=>{if(!net)return null;const r=oc.reads[net.safe];
   const perps=networksHavePerps([net]),markets=r?.perps.state==='ok'?r.perps.value.active?.markets??[]:[];
   const snap=r?.module.state==='ok'?r.module.value:null;
-  const routes=(snap?.state.controls?.bridge_recipients??[]).filter(b=>b.allowed===true).map(b=>{const own=scopes.find(s=>String(s.chainId)===b.destination_chain_id&&s.address.toLowerCase()===b.recipient.toLowerCase());return own?`Your ${chainName(own.chain)} wallet`:b.recipient;});
+  const routes=(snap?.state.controls?.bridge_recipients??[]).filter(b=>b.allowed===true).map(b=>{const own=scopes.find(s=>String(s.chainId)===b.destination_chain_id&&s.address.toLowerCase()===b.recipient.toLowerCase());return own?shared(own)?wallet(own):`Your ${chainName(own.chain)} wallet`:b.recipient;});
   const feeds=snap?Object.keys(snap.state.feeds??{}).length:null,swappers=snap?Object.keys(snap.state.swappers??{}).length:null;
   const extra=more.net;if(!extra)hiddenNet+=5;
   return <>
    {perps&&<Topic id="rules-perps" level={3} title="Perp markets" note="Markets your agent can trade on Hyperliquid.">
-    {r&&r.perps.state!=='ok'?<Unread read={r.perps} scope={net} onRetry={()=>oc.retry(net.safe)}/>:panelRow('n:markets','Markets',markets.length?markets.map(m=>m.label).join(', '):'No markets selected.','Your agent can open positions only in the markets you choose.','perp-markets')}
+    {r&&r.perps.state!=='ok'?<Unread read={r.perps} walletName={wallet(net)} onRetry={()=>oc.retry(net.safe)}/>:panelRow('n:markets','Markets',markets.length?markets.map(m=>m.label).join(', '):'No markets selected.','Your agent can open positions only in the markets you choose.','perp-markets')}
    </Topic>}
    <Topic id="rules-sending" level={3} title="Sending tokens" note="Who your agent can send to, and how much.">
-    {erc20&&erc20.state!=='ok'?<Unread read={erc20} scope={net} onRetry={()=>oc.retry(net.safe)}/>:<>
+    {erc20&&erc20.state!=='ok'?<Unread read={erc20} walletName={wallet(net)} onRetry={()=>oc.retry(net.safe)}/>:<>
      {wallets.map(a=>{const id=`w:${a.toLowerCase()}`,name=names[a.toLowerCase()]??a,toks=tokensFor(a),x=money(perTransfer.get(a.toLowerCase())),d=money(perDay.get(a.toLowerCase()));
       const own=sentRow.get(a.toLowerCase()),tokenWords=toks.length?toks.join(', '):null;
       return <Row key={id} id={id} label={name} sub={own&&sent?recipientWords(own,sent.general,tokenWords):[tokenWords??'No tokens',x&&`${x} per transfer${d?`, ${d} per day`:''}`].filter(Boolean).join(' · ')} open={open===id} onToggle={toggle}>
@@ -201,10 +204,10 @@ export function RulesPage({focus,focusRule,scope,scopes,safes,home,pendingPropos
    {limitTopic('price')}
    {limitTopic('waits')}
    {extra&&<Topic id="rules-fees" level={3} title="Fee top-ups" note="Fixed amounts the agent may send to Orbit’s wallets to pay network fees.">
-    {r&&r.gas.state!=='ok'?<Unread read={r.gas} scope={net} onRetry={()=>oc.retry(net.safe)}/>:(['operator','guardian'] as const).map(role=>panelRow(`n:fee-${role}`,role==='operator'?'To the agent’s wallet':'To your protection wallet',r?.gas.state==='ok'?topUpWords(r.gas.value,role):'','Sent each time this wallet is topped up.','gas-top-ups'))}
+    {r&&r.gas.state!=='ok'?<Unread read={r.gas} walletName={wallet(net)} onRetry={()=>oc.retry(net.safe)}/>:(['operator','guardian'] as const).map(role=>panelRow(`n:fee-${role}`,role==='operator'?'To the agent’s wallet':'To your protection wallet',r?.gas.state==='ok'?topUpWords(r.gas.value,role):'','Sent each time this wallet is topped up.','gas-top-ups'))}
    </Topic>}
    {extra&&<Topic id="rules-routes" level={3} title="Moving between networks" note="The only places your agent can move funds to on another network.">
-    {r&&r.module.state!=='ok'?<Unread read={r.module} scope={net} onRetry={()=>oc.retry(net.safe)}/>:<Row id="n:routes" label="Can move funds to" value={routes.length?routes.join(', '):'None'} open={open==='n:routes'} onToggle={toggle}><p>This can’t be changed in the portal today.</p></Row>}
+    {r&&r.module.state!=='ok'?<Unread read={r.module} walletName={wallet(net)} onRetry={()=>oc.retry(net.safe)}/>:<Row id="n:routes" label="Can move funds to" value={routes.length?routes.join(', '):'None'} open={open==='n:routes'} onToggle={toggle}><p>This can’t be changed in the portal today.</p></Row>}
    </Topic>}
    {extra&&<Topic id="rules-prices" level={3} title="Prices and swaps" note="Where your wallet reads prices and makes swaps.">
     {panelRow('n:feeds','Prices',feeds===null?'':`${feeds} token${feeds===1?'':'s'}`,'Where the price of each token comes from, and how old it may be.','feeds-swappers')}
@@ -241,8 +244,8 @@ export function RulesPage({focus,focusRule,scope,scopes,safes,home,pendingPropos
   {!scopes.length?<p className="v-muted" role="status">Your rules appear once your wallet is set up.</p>:<>
    <section className="v-rules-part" aria-labelledby="rules-all"><div className="v-rules-parthead"><h2 id="rules-all">All your wallets</h2><p>Orbit checks these before every action.</p></div>
     {agentPart}{iv&&showMore('all',hiddenAll)}</section>
-   {net&&<section className="v-rules-part" id="rules-net" aria-labelledby="rules-net-h"><div className="v-rules-parthead"><h2 id="rules-net-h">{chainName(net.chain)} only</h2><p>Your {chainName(net.chain)} wallet keeps these itself, even if Orbit is offline.</p>
-     {!scope&&scopes.length>1&&<Seg label="Network" options={scopes.map(s=>({id:s.safe,label:chainName(s.chain)}))} value={net.safe} onChange={id=>{setPicked(id);setOpen(null);}}/>}</div>
+   {net&&<section className="v-rules-part" id="rules-net" aria-labelledby="rules-net-h"><div className="v-rules-parthead"><h2 id="rules-net-h">{wallet(net)} only</h2><p>{shared(net)?'This':`Your ${chainName(net.chain)}`} wallet keeps these itself, even if Orbit is offline.</p>
+     {!scope&&scopes.length>1&&<Seg label={scopes.some(shared)?'Wallet':'Network'} options={scopes.map(s=>({id:s.safe,label:wallet(s)}))} value={net.safe} onChange={id=>{setPicked(id);setOpen(null);}}/>}</div>
     {netPart}{showMore('net',hiddenNet)}</section>}
    {onMove&&layout.value&&<section className="v-rules-part v-rules-plan"><Topic id="rules-plan" title="Your plan"><div className="v-rplan"><PlanSection layout={layout.value} busy={planBusy} line={planLine} onMove={move}/></div></Topic></section>}
   </>}

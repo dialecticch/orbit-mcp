@@ -24,7 +24,7 @@ describe('G3 (run 9): adding a network, a gas move short on Base is the owner’
  });
  it('the add-network wait shows it in place of the running line',()=>{
   const s=fs.readFileSync(new URL('./Wizard.tsx',import.meta.url),'utf8');
-  expect(s).toMatch(/sourceShort\?<SourceShortFund[\s\S]{0,200}:<p className="wz-lede" role="status">\{RUNNING_LEDE\}<\/p>/);
+  expect(s).toMatch(/sourceShort\?<SourceShortFund[\s\S]{0,200}:<p className="wz-lede" role="status">\{lowerFeesWords\(lowerWait\)\?\?\(priceWait\?PLAN_PRICE_WAIT:RUNNING_LEDE\)\}<\/p>/);
  });
 });
 

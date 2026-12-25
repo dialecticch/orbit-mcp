@@ -220,7 +220,7 @@ describe('shell behaviour',()=>{
  it('an on-chain pause that fails leaves the agent paused, says so, and can be tried again',async()=>{
   vi.mocked(setOnchain).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({networks:[{safe:'base-safe',network:'base',state:'sent',sentence:'Base: the pause was sent by your protection key.'}]});
   await openPause();await act(async()=>button('Pause agent').props.onClick());
-  expect(JSON.stringify(view!.toJSON())).toContain('Your agent is paused.');expect(JSON.stringify(view!.toJSON())).toContain('Nothing was sent. Orbit couldn’t reach your networks just now; try again.');
+  expect(JSON.stringify(view!.toJSON())).toContain('Your agent is paused.');expect(JSON.stringify(view!.toJSON())).toContain('Orbit couldn’t confirm this, so it may have gone out. You can press again now.');
   await act(async()=>button('Try again').props.onClick());
   expect(setOnchain).toHaveBeenCalledTimes(2);expect(JSON.stringify(view!.toJSON())).toContain('Base: the pause was sent');
  });

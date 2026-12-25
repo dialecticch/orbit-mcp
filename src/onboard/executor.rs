@@ -445,7 +445,7 @@ where
         return perform_earlier_release_safe(
             provider,
             reader,
-            chain_name,
+            (chain_name, chain_id),
             seed,
             predicted,
             initializer,
@@ -461,7 +461,8 @@ where
     // transaction can later be proven dropped.
     // transaction can later be proven dropped.
     let nonce = reader.get_transaction_count(operator).pending().await.ok();
-    let broadcast = await_broadcast(call.send().await, receipt_rpcs).await;
+    let sent = creating(chain_id, predicted, seed, call.send()).await;
+    let broadcast = await_broadcast(sent, receipt_rpcs).await;
 
     let first = crate::onboard::quick_setup::chain_says(
         reader,
@@ -504,6 +505,23 @@ where
     })
 }
 
+/// Sends the transaction that creates the Safe of `seed` at `safe`. A setup run saves it before it
+/// leaves (`creation_sent`).
+async fn creating<T, E: std::fmt::Display>(
+    chain_id: u64,
+    safe: Address,
+    seed: &crate::onboard::deploy::SafeSeed,
+    send: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    #[cfg(feature = "write")]
+    return super::creation_sent::expecting(chain_id, safe, seed, send).await;
+    #[cfg(not(feature = "write"))]
+    {
+        let _ = (chain_id, safe, seed);
+        send.await
+    }
+}
+
 /// The block the Safe was created at, from its own creation receipt (#256). The
 /// module step copies it, and the Safe is recorded with it, so the activity scan
 /// starts there and no endpoint is asked to search old blocks for it. A
@@ -529,7 +547,7 @@ pub const EARLIER_RELEASE_DETAIL: &str = "created_as";
 async fn perform_earlier_release_safe<P>(
     provider: &P,
     reader: &crate::chain::provider::RootProvider,
-    chain_name: &str,
+    (chain_name, chain_id): (&str, u64),
     seed: &crate::onboard::deploy::SafeSeed,
     predicted: Address,
     initializer: Vec<u8>,
@@ -560,7 +578,8 @@ where
         let call =
             factory.createProxyWithNonce(deploy::SAFE_L2_SINGLETON, initializer.into(), salt_nonce);
         let nonce = reader.get_transaction_count(operator).pending().await.ok();
-        let broadcast = await_broadcast(call.send().await, receipt_rpcs).await;
+        let sent = creating(chain_id, predicted, seed, call.send()).await;
+        let broadcast = await_broadcast(sent, receipt_rpcs).await;
         let first = read_code().await;
         created = confirm_after_broadcast(
             &broadcast,
@@ -1854,6 +1873,28 @@ mod tests {
             "the wait must be bounded: took {:?}, bound {bound:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn receipt_re_reads_ask_every_connection() {
+        use crate::onboard::rpc_stub_tests_support as rpc;
+        let hash = alloy::primitives::TxHash::repeat_byte(0x24);
+        let (without, with) = (rpc::state(100, 0x11), rpc::state(100, 0x11));
+        with.lock()
+            .unwrap()
+            .receipts
+            .insert(hash, rpc::receipt(hash, 90, true, &[]));
+        let urls = [
+            rpc::serve(without.clone()).await,
+            rpc::serve(with.clone()).await,
+        ];
+        let same = alloy::providers::RootProvider::new(crate::chain::pacing::client(
+            urls[0].parse().unwrap(),
+        ));
+        let found = reread_receipt(&same, hash, &urls).await;
+        assert_eq!(found.unwrap().transaction_hash, hash);
+        assert_eq!(without.lock().unwrap().requests, 2);
+        assert_eq!(with.lock().unwrap().requests, 1);
     }
 
     /// #241 (Security F1): an endpoint that accepts the connection and never answers

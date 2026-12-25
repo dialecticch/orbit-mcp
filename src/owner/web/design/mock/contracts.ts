@@ -276,7 +276,7 @@ export function sampleCheckoutReview() {
     safe_tx_hash: SAMPLE.base.safeTxHash,
     calls: [
       `[1] to=${b.module}: setSubscriptionInstruction(bytes32) — lets your Base Safe pay for Pro`,
-      `[2] to=${b.module}: setSwapCooldownDuration(uint256) — wait between trades → 1 minute — source: the owner's choice`,
+      `[2] to=${b.module}: setSwapCooldownDuration(uint256) — wait between trades → 1 minute`,
     ],
     simulation: { verified: true }, root: null,
     changes: [{ field: "controls.values.swap_cooldown_seconds", before: "30", requested: "60" }],

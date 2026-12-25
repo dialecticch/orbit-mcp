@@ -1361,14 +1361,17 @@ pub const MIN_OPEN_NOTIONAL_6DP: u64 = 10_000_000;
 /// documented REST userFills by oid. Recent fills alone cannot prove absence
 /// or completeness: the endpoint is capped, and resting orders do not expire
 /// merely because our observation window elapsed.
-pub fn order_outcome(sent: &Value, status: Option<&Value>, fills: Option<&Value>) -> Value {
-    // Every spot order has the same client id, and Hyperliquid is asked by client id: its answer
-    // can be about another purchase. Not judged here; the person is sent to Hyperliquid, as before.
-    let spot = sent["order"]["asset"]
-        .as_u64()
-        .and_then(|a| u32::try_from(a).ok())
-        .is_some_and(|a| spot_index(a).is_some());
-    let Some(cloid) = sent["order"]["cloid"].as_str().filter(|_| !spot) else {
+///
+/// A client id names a market and a slot, not one order: every HYPE purchase has the same one, and
+/// a perp order's comes back once its slot is free. So the order Hyperliquid answers with is judged
+/// only when it is this send's ([`is_this_send`]); `recorded_unix` is when Orbit recorded the send.
+pub fn order_outcome(
+    sent: &Value,
+    status: Option<&Value>,
+    fills: Option<&Value>,
+    recorded_unix: i64,
+) -> Value {
+    let Some(cloid) = sent["order"]["cloid"].as_str() else {
         return json!({"state":"unresolvable", "status_line":"This legacy order has no recorded identity. Check it on HyperCore."});
     };
     let unknown = || json!({"state":"unreadable", "status_line":"HyperCore could not confirm this order's outcome. It is NOT a non-fill. Check again."});
@@ -1385,6 +1388,9 @@ pub fn order_outcome(sent: &Value, status: Option<&Value>, fills: Option<&Value>
             .is_some_and(|c| !c.eq_ignore_ascii_case(cloid))
     {
         return unknown();
+    }
+    if !is_this_send(&sent["order"], order, recorded_unix) {
+        return json!({"state":"unresolvable", "status_line": ANOTHER_ORDER_LINE});
     }
     let Some(oid) = order["oid"].as_u64() else {
         return unknown();
@@ -1463,6 +1469,79 @@ pub fn order_outcome(sent: &Value, status: Option<&Value>, fills: Option<&Value>
         "remaining_sz":quantity(original-filled),"recent_fills":matching,
         "recent_fills_sz":quantity(observed),"fill_history_complete":observed==filled && fills.is_some_and(Value::is_array),
         "status_line":line,"activity_detail":line})
+}
+/// Hyperliquid's answer isn't provably about this send: nothing is said about its outcome.
+pub const ANOTHER_ORDER_LINE: &str = "Orbit can't tell what became of this order: Hyperliquid's answer doesn't match it. Check it on Hyperliquid before you send another.";
+
+/// How long after Orbit recorded a send its order may be placed: the processing delay the order
+/// check uses (`perp_order::CORE_PROCESSING_DELAY_S`). It may be placed
+/// [`RECORDED_AFTER_MS`](crate::hl_monitor::RECORDED_AFTER_MS) before: a send is recorded only
+/// after its receipt.
+const PLACED_AFTER_MS: u64 = 60_000;
+
+/// Two equal orders near each other can't be told apart by what Hyperliquid answers for their one
+/// client id.
+pub const EQUAL_ORDERS_LINE: &str = "Orbit sent more than one equal order close together and can't tell which one Hyperliquid's answer is about. Check them on Hyperliquid before you send another.";
+
+/// How far from an order's record another send can lie and still be mistaken for it (s).
+#[allow(clippy::cast_possible_wrap)]
+pub const EQUAL_ORDER_REACH_S: i64 =
+    ((crate::hl_monitor::RECORDED_AFTER_MS + PLACED_AFTER_MS) / 1000) as i64;
+
+/// Did Orbit send another order with this one's client id, side, size and price, near enough that
+/// Hyperliquid's answer could be about either? `rows`: the Safe's ledger rows around it.
+pub fn has_equal_order(
+    rows: &[crate::indexer::store::ExecutionRow],
+    key: &str,
+    sent: &Value,
+    recorded_unix: i64,
+) -> bool {
+    let within = EQUAL_ORDER_REACH_S.unsigned_abs();
+    rows.iter()
+        .filter(|r| r.idempotency_key != key && r.ts_unix.abs_diff(recorded_unix) <= within)
+        .any(|r| {
+            // A record that can't be read could be one.
+            let Ok(v) = serde_json::from_str::<Value>(&r.result_json) else {
+                return true;
+            };
+            [&v["core_order"]["order"], &v["core_order_sent"]["order"]]
+                .into_iter()
+                .any(|o| {
+                    o.is_object()
+                        && ["cloid", "is_buy", "sz_wire", "limit_px_wire"]
+                            .iter()
+                            .all(|k| o[*k] == sent["order"][*k])
+                })
+        })
+}
+
+/// Is the order Hyperliquid names the one this send placed? Same side, size and limit price (and
+/// market, for a spot pair), placed near the moment Orbit recorded the send ([`PLACED_AFTER_MS`]). A field that can't be read is no match.
+fn is_this_send(sent: &Value, order: &Value, recorded_unix: i64) -> bool {
+    let same = |wire: &str, shown: &str| {
+        let sent = sent[wire].as_str().and_then(|w| w.parse::<U256>().ok());
+        sent.is_some() && sent == order[shown].as_str().and_then(|w| decimal_wire(w).ok())
+    };
+    let side = sent["is_buy"].as_bool().map(|b| if b { "B" } else { "A" });
+    let pair = sent["asset"]
+        .as_u64()
+        .and_then(|a| u32::try_from(a).ok())
+        .and_then(crate::hl_monitor::spot_coin);
+    let near = order["timestamp"].as_i64().is_some_and(|placed_ms| {
+        let recorded_ms = recorded_unix.saturating_mul(1000);
+        let apart = placed_ms.abs_diff(recorded_ms);
+        if placed_ms < recorded_ms {
+            apart <= crate::hl_monitor::RECORDED_AFTER_MS
+        } else {
+            apart <= PLACED_AFTER_MS
+        }
+    });
+    same("sz_wire", "origSz")
+        && same("limit_px_wire", "limitPx")
+        && side.is_some()
+        && order["side"].as_str() == side
+        && pair.is_none_or(|p| order["coin"].as_str() == Some(p.as_str()))
+        && near
 }
 pub const ENQUEUED_STATUS_LINE: &str =
     "Order sent to HyperCore. Fills are reported by Core; check the position, not the transaction.";
@@ -1770,18 +1849,11 @@ async fn spot_sale_risk(
     }
     Ok(Some(Risk {
         // As for a close: an EVM-side outflow would make it an increase.
-        direction: Some(
-            if !built.value.is_zero()
-                || sim
-                    .balance_diffs
-                    .iter()
-                    .any(|d| d.delta.parse::<i128>().map_or(true, |v| v < 0))
-            {
-                crate::policy::engine::Direction::Increase
-            } else {
-                crate::policy::engine::Direction::Decrease
-            },
-        ),
+        direction: Some(if takes_money_out(built, sim) {
+            crate::policy::engine::Direction::Increase
+        } else {
+            crate::policy::engine::Direction::Decrease
+        }),
         notional: None,
         position_id: action.instruction.position_id.to_string(),
         gross_after: None,
@@ -1876,9 +1948,13 @@ pub(crate) fn spot_buy_bounds(
     let bound = U256::from(mid_wire) * U256::from(10_000 + u64::from(bps));
     if limit > bound {
         return Err(Error::InvalidParams(format!(
-            "The highest price {} USDC is above the package's price allowance for this purchase (Hyperliquid's HYPE price is {} USDC). Nothing was sent. Choose a highest price closer to the current price.",
+            "The highest price {} USDC is above the package's price allowance for this purchase (Hyperliquid's HYPE price is {} USDC). Nothing was sent. The highest price allowed right now is {} USDC.",
             crate::pipeline::core_transfer::units_8(order.limitPx),
             crate::pipeline::core_transfer::units_8(mid_wire),
+            crate::pipeline::core_transfer::units_8(highest_on_grid(
+                u64::try_from(bound / U256::from(10_000u64)).unwrap_or(0),
+                sz_decimals
+            )),
         )));
     }
     // Hyperliquid checks size × price against its minimum order value; the
@@ -1903,6 +1979,19 @@ pub(crate) fn spot_buy_bounds(
     wire_notional(U256::from(order.limitPx), U256::from(order.sz))
 }
 
+/// The highest price at or below `wire` that Hyperliquid's spot market takes: on its decimal grid
+/// ([`off_spot_grid`]) and with at most 5 significant figures, or whole
+/// ([`within_significant_figures`]).
+fn highest_on_grid(wire: u64, sz_decimals: u8) -> u64 {
+    let tick = 10u64.pow(u32::from(sz_decimals));
+    let figures = wire
+        .checked_ilog10()
+        .map_or(1, |digits| 10u64.pow(digits.saturating_sub(4)));
+    // Above 5 whole digits a whole price is the finer step.
+    let step = tick.max(figures.min(100_000_000));
+    wire - wire % step
+}
+
 /// [`spot_buy_bounds`] with the lower and the higher of the two connections' prices: the order must
 /// pass with both. One that passes with only one of them is refused as a price that moved.
 pub(crate) fn spot_buy_bounds_at_both(
@@ -1914,6 +2003,8 @@ pub(crate) fn spot_buy_bounds_at_both(
     let bounds = |mid| spot_buy_bounds(order, sz_decimals, mid, slippage_bps);
     match (bounds(mids.0), bounds(mids.1)) {
         (Err(_), Ok(_)) => Err(Error::InvalidParams(PRICE_MOVED.into())),
+        // The lower price's refusal names a highest price that fits both.
+        (Err(low), Err(_)) => Err(low),
         (low, high) => high.and(low),
     }
 }
@@ -2179,6 +2270,8 @@ async fn read_price(
         })
 }
 
+/// Market details (0x80a to 0x80c): a close needs them too, so their refusal never says that
+/// it doesn't hold one back.
 async fn read(
     ep: &crate::reads::pinned_call::PinnedEndpoints<'_>,
     address: u16,
@@ -2192,10 +2285,69 @@ async fn read(
     crate::reads::pinned_call::pinned_call(ep, Address::from(raw), Bytes::from(data), block)
         .await
         .map_err(|e| {
+            if e.differs {
+                return order_refusal(
+                    crate::pipeline::core_transfer::CORE_MARKET_DIFFERS,
+                    "Your two network connections report different market data right now, so \
+                     Orbit didn't place this order. Nothing was sent. Check again with \
+                     recheck_network_pause in a moment.",
+                    &e,
+                );
+            }
             crate::pipeline::reference_unavailable::core_read_refusal(&e)
                 .unwrap_or_else(|| bad(&format!("Core precompile read failed: {e}")))
         })
 }
+
+/// The position a new order starts from. Refused in plain words when the two connections differ or
+/// the read failed. A close doesn't read it this way, so neither refusal holds one back.
+async fn read_position(
+    ep: &crate::reads::pinned_call::PinnedEndpoints<'_>,
+    data: Vec<u8>,
+    block: u64,
+) -> Result<Bytes> {
+    let position = crate::reads::pinned_call::POSITION;
+    crate::reads::pinned_call::pinned_call(ep, position, Bytes::from(data), block)
+        .await
+        .map_err(|e| {
+            crate::pipeline::reference_unavailable::core_read_refusal(&e)
+                .unwrap_or_else(|| position_refusal(&e))
+        })
+}
+
+/// Only a difference pauses the network, so only that sentence names `recheck_network_pause`.
+fn position_refusal(e: &crate::reads::pinned_call::PinnedReadError) -> Error {
+    use crate::pipeline::core_transfer::{CORE_POSITION_DIFFERS, CORE_POSITION_UNREAD};
+    let (reason_code, message) = if e.differs {
+        (
+            CORE_POSITION_DIFFERS,
+            "Your two network connections report different positions right now, so Orbit didn't \
+             place this order. Nothing was sent. Check again with recheck_network_pause in a \
+             moment. This doesn't stop you from closing positions.",
+        )
+    } else {
+        (
+            CORE_POSITION_UNREAD,
+            "Orbit couldn't read your position just now, so it didn't place this order. Nothing \
+             was sent. Try again in a moment. This doesn't stop you from closing positions.",
+        )
+    };
+    order_refusal(reason_code, message, e)
+}
+
+fn order_refusal(
+    reason_code: &str,
+    message: &str,
+    e: &crate::reads::pinned_call::PinnedReadError,
+) -> Error {
+    Error::CoreTransferRefused {
+        reason_code: reason_code.into(),
+        message: message.into(),
+        technical: crate::redact::no_urls(&e.to_string()),
+        next: None,
+    }
+}
+
 /// One Info query for the account, with the wall-clock second it was made,
 /// so an unpinned REST read can be checked against the pinned block.
 async fn info_query(account: Address, endpoint: &str, kind: &str) -> Result<(Value, u64)> {
@@ -2644,6 +2796,37 @@ pub(crate) static TEST_INFO: std::sync::Mutex<Option<String>> = std::sync::Mutex
 #[cfg(test)]
 pub(crate) static INFO_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether `sim` is a successful HyperEVM fork run of exactly the call `built`.
+fn exact_fork_call(cfg: &MachineConfig, built: &BuiltCall, sim: &SimulationResult) -> bool {
+    crate::chain::chain_id_for(&cfg.chain) == Some(999)
+        && sim.success
+        && sim.backend == "fork"
+        && built.to == cfg.module
+        && sim.call.value.parse::<U256>().ok() == Some(built.value)
+        && sim.call.to.parse::<Address>().ok() == Some(built.to)
+        && sim.call.data.parse::<Bytes>().ok().as_ref() == Some(&built.data)
+}
+
+/// Whether the call sends the native coin along or lowers any balance the simulation followed. An
+/// unreadable change counts as one.
+fn takes_money_out(built: &BuiltCall, sim: &SimulationResult) -> bool {
+    !built.value.is_zero()
+        || sim
+            .balance_diffs
+            .iter()
+            .any(|d| d.delta.parse::<i128>().map_or(true, |v| v < 0))
+}
+
+/// Whether all this call does is one reduce-only IOC order of this Safe on HyperCore, read from the
+/// order the simulated transaction sent, never from the action's name.
+pub(crate) fn only_closes(cfg: &MachineConfig, built: &BuiltCall, sim: &SimulationResult) -> bool {
+    exact_fork_call(cfg, built, sim)
+        && !takes_money_out(built, sim)
+        && intent_of(sim.core_writer.as_ref(), cfg.safe)
+            .and_then(|bytes| order(&bytes))
+            .is_ok_and(|o| o.reduceOnly && o.tif == 3)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn gather(
     ctx: &PipelineCtx,
@@ -2718,14 +2901,7 @@ async fn gather_at(
         return Ok(None);
     }
     let action = action.ok_or_else(|| bad("Core intent requires a rooted action"))?;
-    if crate::chain::chain_id_for(&cfg.chain) != Some(999)
-        || !sim.success
-        || sim.backend != "fork"
-        || built.to != cfg.module
-        || sim.call.value.parse::<U256>().ok() != Some(built.value)
-        || sim.call.to.parse::<Address>().ok() != Some(built.to)
-        || sim.call.data.parse::<Bytes>().ok().as_ref() != Some(&built.data)
-    {
+    if !exact_fork_call(cfg, built, sim) {
         return Err(bad("exact successful HyperEVM fork call is required"));
     }
     let intent = intent_of(sim.core_writer.as_ref(), cfg.safe)?;
@@ -3069,11 +3245,19 @@ async fn gather_at(
         // Whether there is a position to close, as evidence for the cadence exemption only. Best
         // effort, on the same pinned block and the EVM position precompile (not the info API): a
         // failed read leaves `None`, which only withholds the exemption and never blocks the close.
+        // Where the reference gives another position, both must be one this order reduces.
         let open_position = if order_dex == 0 {
-            read(&pinned, 0x813, (cfg.safe, order.asset).abi_encode(), number)
+            let input = Bytes::from((cfg.safe, order.asset).abi_encode());
+            crate::reads::pinned_call::position_for_a_close(&pinned, input, number)
                 .await
                 .ok()
-                .and_then(|raw| Position::abi_decode(&raw).ok())
+                .and_then(|(ours, theirs)| {
+                    let read = |raw: &Bytes| {
+                        let p = Position::abi_decode(raw).ok()?;
+                        Some(order_reduces(p.szi, order.isBuy))
+                    };
+                    Some(read(&ours)? && theirs.as_ref().map_or(Some(true), read)?)
+                })
         } else {
             // A HIP-3 dex has no pinned position read; its own dex's position list, best effort.
             dex::position_now(
@@ -3084,21 +3268,14 @@ async fn gather_at(
                 order.asset,
             )
             .await
-        }
-        .map(|p| order_reduces(p.szi, order.isBuy));
+            .map(|p| order_reduces(p.szi, order.isBuy))
+        };
         return Ok(Some(Risk {
-            direction: Some(
-                if !built.value.is_zero()
-                    || sim
-                        .balance_diffs
-                        .iter()
-                        .any(|d| d.delta.parse::<i128>().map_or(true, |v| v < 0))
-                {
-                    crate::policy::engine::Direction::Increase
-                } else {
-                    crate::policy::engine::Direction::Decrease
-                },
-            ),
+            direction: Some(if takes_money_out(built, sim) {
+                crate::policy::engine::Direction::Increase
+            } else {
+                crate::policy::engine::Direction::Decrease
+            }),
             notional: None,
             position_id: action.instruction.position_id.to_string(),
             gross_after: None,
@@ -3119,7 +3296,7 @@ async fn gather_at(
         let (mark, oracle, position, orders) = tokio::try_join!(
             read_price(&pinned, MARK_PRICE, asset.clone(), number),
             read_price(&pinned, ORACLE_PRICE, asset, number),
-            read(&pinned, 0x813, (cfg.safe, order.asset).abi_encode(), number),
+            read_position(&pinned, (cfg.safe, order.asset).abi_encode(), number),
             open_orders(cfg.safe, endpoint)
         )?;
         let (orders, orders_observed_at) = orders;
@@ -3852,10 +4029,15 @@ mod order_resolution {
     use super::*;
     const C: &str = "0x00000000000000434c4f494400000790";
     fn sent() -> Value {
-        json!({"order":{"cloid":C,"sz_wire":"1000000000"}})
+        json!({"order":{"cloid":C,"asset":121,"is_buy":true,"sz_wire":"1000000000","limit_px_wire":"10100000000"}})
+    }
+    /// When Orbit recorded the send.
+    const AT: i64 = 1_000;
+    fn order_outcome(sent: &Value, status: Option<&Value>, fills: Option<&Value>) -> Value {
+        super::order_outcome(sent, status, fills, AT)
     }
     fn status(state: &str, remaining: &str) -> Value {
-        json!({"status":"order","order":{"status":state,"order":{"oid":42,"cloid":C,"origSz":"10","sz":remaining}}})
+        json!({"status":"order","order":{"status":state,"order":{"oid":42,"cloid":C,"coin":"X","side":"B","limitPx":"101.0","timestamp":1_003_000,"origSz":"10","sz":remaining}}})
     }
     fn fills() -> Value {
         json!([
@@ -3908,13 +4090,10 @@ mod order_resolution {
     fn missing_malformed_foreign_or_inconsistent_status_is_unknown() {
         let mut wrong = status("filled", "0");
         wrong["order"]["order"]["cloid"] = json!("foreign");
-        let mut wrong_size = status("filled", "0");
-        wrong_size["order"]["order"]["origSz"] = json!("20");
         for response in [
             None,
             Some(json!({})),
             Some(wrong),
-            Some(wrong_size),
             Some(status("futureStatus", "10")),
             Some(status("open", "11")),
         ] {

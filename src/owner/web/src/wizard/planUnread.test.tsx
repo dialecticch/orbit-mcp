@@ -38,5 +38,6 @@ it('the wizard counts unread reads, starts over on a read that answers, and show
   expect(s).toMatch(/planReadFailure\(e,planUnread\.current\)/);
   expect(s).toMatch(/planUnread\.current=0/);
   expect(s).toMatch(/if\(planUnworked\(e\)\)planUnread\.current\+=1/);
-  expect(s).toMatch(/fundNote=\{planFund === "fallback" \? \(planUnreadable\.current \? PLAN_FUND_UNREAD : PLAN_FUND_FALLBACK\) : undefined\}/);
+  expect(s).toContain('endFirst(null,why==="unreadable"?PLAN_FUND_UNREAD:PLAN_FUND_FALLBACK)');
+  expect(s).toContain('fundNote={planFund === "fallback" ? fundLine.current : undefined}');
 });

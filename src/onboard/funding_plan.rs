@@ -1101,7 +1101,7 @@ pub fn public(record: &Record, now: i64) -> serde_json::Value {
         "note": match status {
             Status::AwaitingApproval if record.approval_void => "Your earlier approval can't be checked any more (your owner page was reset), so nothing is sent until you approve again.",
             Status::AwaitingApproval => "Approve once and Orbit carries this out step by step. Each step is priced again just before it is sent and never costs more than shown. This approval ends after 24 hours or once everything is done.",
-            Status::Active => "Approved. Orbit carries this out step by step.",
+            Status::Active => "Approved. Keep Home open on your Orbit page, or ask your agent to go on. Orbit then carries this out step by step.",
             Status::Complete => COMPLETE,
             Status::Unfinished => UNFINISHED,
             Status::Stopped => record.stopped_words(),
@@ -1312,7 +1312,7 @@ pub fn lock(state: &Path) -> Result<crate::file_lock::ExclusiveFileLock, String>
 /// a new plan, the owner's approval). Held only around a read and a write,
 /// so the owner's approval waits for it briefly instead of failing while a
 /// run is sending.
-fn record_lock(state: &Path) -> Result<crate::file_lock::ExclusiveFileLock, String> {
+pub(crate) fn record_lock(state: &Path) -> Result<crate::file_lock::ExclusiveFileLock, String> {
     for _ in 0..200 {
         if let Ok(Some(lock)) =
             crate::file_lock::ExclusiveFileLock::try_lock(open_lock_file(state, "record.lock")?)

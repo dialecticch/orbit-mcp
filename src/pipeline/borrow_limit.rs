@@ -24,9 +24,19 @@ pub(super) fn is_current(ctx: &PipelineCtx, machine: &str, block: u64, read_unix
     if age > ctx.settings.mcp.poll_interval_s as i64 * 3 {
         return false;
     }
-    // A reading is stamped when it ends; it began at most one read's time budget earlier.
-    let began = read_unix - crate::portfolio::poller::MACHINE_POLL_TIMEOUT_S as i64;
     let store = ctx.indexer.lock().unwrap();
+    // A reading carries the time it began. One saved by an earlier version, or one that is not
+    // the saved one, carries its end: it began at most one read's time budget earlier.
+    let dated_at_start = matches!(
+        store.latest_snapshot(machine),
+        Ok(Some(r)) if r.block == block && r.ts_unix == read_unix
+            && crate::portfolio::dated_at_start(&r)
+    );
+    let began = if dated_at_start {
+        read_unix
+    } else {
+        read_unix - crate::portfolio::poller::MACHINE_POLL_TIMEOUT_S as i64
+    };
     // The same Safe can be set up under two names, and its network spelled in two ways.
     ctx.settings
         .machines

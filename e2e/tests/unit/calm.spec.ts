@@ -10,7 +10,10 @@ function setup() {
   const ask = (path: string) => {
     const r = { url: () => `http://127.0.0.1/api/${path}` };
     page.emit('request', r);
-    return (ok = true) => { page.emit('response', { request: () => r, ok: () => ok }); page.emit('requestfinished', r); };
+    return (ok = true, read = true) => {
+      page.emit('response', { request: () => r, ok: () => ok });
+      if (read) page.emit('requestfinished', r);
+    };
   };
   const press = async (times: number, step = calm.before()) => {
     for (let k = 0; k < times; k++) { expect(await calm.allows(step)).toBe(true); calm.pressed(step); }
@@ -32,6 +35,30 @@ test('after three presses the open requests end first, then one press on a good 
   expect(faults).toEqual(['off', 'on']);
   expect(calm.before()).toBe('send up to the wallet');
   calm.fail();
+});
+
+test('an answer the page never reads to its end holds nothing up', async () => {
+  const { calm, faults, ask, press } = setup();
+  ask('onboarding/protection-ack')(true, false);
+  await press(3);
+  const waits = calm.allows(calm.before());
+  expect(await Promise.race([waits.then(() => 'through'), new Promise(r => setTimeout(() => r('held up'), 1_000))])).toBe('through');
+  expect(await calm.allows(calm.before())).toBe(true);
+  expect(faults).toEqual(['off']);
+});
+
+test('a request of the step itself holds the press back until it has ended', async () => {
+  const { calm, faults, ask, press } = setup();
+  ask('console/present_batch_for_signing')(false);
+  await press(3);
+  const answer = ask('console/present_batch_for_signing'), waits = calm.allows(calm.before());
+  answer(false, false);
+  await new Promise(r => setTimeout(r, 500));
+  expect(await calm.allows(calm.before()), 'answered, but not ended').toBe(false);
+  answer(false);
+  expect(await waits).toBe(false);
+  expect(await calm.allows(calm.before())).toBe(true);
+  expect(faults).toEqual(['off']);
 });
 
 test('a press on a good connection that brings the button back fails the test', async () => {

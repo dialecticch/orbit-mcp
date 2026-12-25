@@ -32,22 +32,12 @@ pub(crate) fn record_choice(
     chain: &str,
     seconds: Option<u64>,
 ) -> Result<(), McpError> {
-    record_choice_from(state, chain, seconds, cooldowns::WaitSource::Owner)
-}
-
-/// [`record_choice`] with where the value came from.
-pub(crate) fn record_choice_from(
-    state: &std::path::Path,
-    chain: &str,
-    seconds: Option<u64>,
-    source: cooldowns::WaitSource,
-) -> Result<(), McpError> {
     let Some(seconds) = seconds else {
         return Ok(());
     };
     let chain_id = crate::chain::chain_id_for(chain)
         .ok_or_else(|| McpError::invalid_params("Unknown network", None))?;
-    cooldowns::save_from(state, chain_id, seconds, source).map_err(|e| {
+    cooldowns::save(state, chain_id, seconds).map_err(|e| {
         McpError::invalid_params(
             crate::redact::scrub(&e),
             Some(cooldowns::choice_needed_data(chain)),
@@ -62,6 +52,7 @@ pub(crate) fn record_choice_from(
 pub(crate) fn with_settings(
     state: &std::path::Path,
     machine: &str,
+    chain: &str,
     snapshot: Option<Snapshot>,
     calls: &[crate::owner_tx::OwnerCall],
     module: Address,
@@ -73,9 +64,10 @@ pub(crate) fn with_settings(
         .map_err(|why| McpError::invalid_params(why, None))?;
     match (planned, root) {
         (Some(planned), Some(root)) => {
-            let sealed =
-                consent::with_section(snapshot, root, cooldowns::settings_section(&planned))
-                    .map_err(invalid)?;
+            let chain_id = crate::chain::chain_id_for(chain);
+            let origin = cooldowns::Origin::of(state, chain_id, &planned);
+            let section = cooldowns::settings_section(&planned, origin);
+            let sealed = consent::with_section(snapshot, root, section).map_err(invalid)?;
             consent::record_for_root(state, machine, &sealed).map_err(invalid)?;
             Ok(Some(sealed))
         }
@@ -86,10 +78,15 @@ pub(crate) fn with_settings(
 /// The settings review of a first batch that installs no root but sets
 /// the waits. Not recorded for any root: such a batch binds none.
 pub(crate) fn configuration_only_settings(
+    state: &std::path::Path,
+    chain: &str,
     calls: &[crate::owner_tx::OwnerCall],
     module: Address,
 ) -> Result<Option<Snapshot>, McpError> {
-    cooldowns::settings_only_snapshot(calls, module, None)
+    let chain_id = crate::chain::chain_id_for(chain);
+    let origin =
+        |planned: &cooldowns::PlannedWaits| cooldowns::Origin::of(state, chain_id, planned);
+    cooldowns::settings_only_snapshot(calls, module, None, origin)
         .transpose()
         .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e.to_string()), None))
 }
@@ -164,8 +161,16 @@ pub(crate) async fn source_wait<P: alloy::providers::Provider<alloy::network::Et
     provider: &P,
     module: Address,
 ) -> Option<u64> {
+    read_source_wait(provider, module).await.ok().flatten()
+}
+
+/// [`source_wait`], telling a wait that couldn't be read (`Err`) from one that can't be copied.
+async fn read_source_wait<P: alloy::providers::Provider<alloy::network::Ethereum>>(
+    provider: &P,
+    module: Address,
+) -> Result<Option<u64>, ()> {
     if module.is_zero() {
-        return None;
+        return Ok(None);
     }
     let module = crate::chain::module::IMakinaXModule::new(module, provider);
     let read = async {
@@ -177,8 +182,56 @@ pub(crate) async fn source_wait<P: alloy::providers::Provider<alloy::network::Et
         tokio::time::timeout(crate::onboard::first_swap::PROBE_DEADLINE, read)
             .await
             .ok()
-            .flatten()?;
-    cooldowns::copyable_wait(swap, instruction)
+            .flatten()
+            .ok_or(())?;
+    Ok(cooldowns::copyable_wait(swap, instruction))
+}
+
+/// The pause before a source Safe's wait is read again: after a failed read, and after one that
+/// can't be copied (two different waits), which only its owner changes.
+const AGAIN_AFTER_FAILURE: std::time::Duration = std::time::Duration::from_secs(20);
+const AGAIN_AFTER_ANSWER: std::time::Duration = std::time::Duration::from_secs(300);
+/// The most a status answer waits for that read.
+const LATER_READ: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// When the source's wait may be read again, per state folder and network.
+type NextReads = std::collections::BTreeMap<(std::path::PathBuf, u64), std::time::Instant>;
+static NEXT_READ: std::sync::Mutex<NextReads> = std::sync::Mutex::new(NextReads::new());
+
+/// Reads the wait of the source Safe `from` again and saves it for `chain_id`, while none is saved
+/// there. A wait chosen meanwhile stays. At most one read in [`AGAIN_AFTER_FAILURE`].
+pub(crate) async fn copy_wait_later<P: alloy::providers::Provider<alloy::network::Ethereum>>(
+    state: &std::path::Path,
+    chain_id: u64,
+    source: &P,
+    module: Address,
+    from: cooldowns::CopiedFrom,
+) {
+    if cooldowns::load(state, chain_id).is_some() {
+        return;
+    }
+    let key = (state.to_path_buf(), chain_id);
+    let again = |after| {
+        let mut next = NEXT_READ.lock().unwrap_or_else(|e| e.into_inner());
+        next.insert(key.clone(), std::time::Instant::now() + after);
+    };
+    {
+        let mut next = NEXT_READ.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if next.get(&key).is_some_and(|at| now < *at) {
+            return;
+        }
+        next.insert(key.clone(), now + AGAIN_AFTER_FAILURE);
+    }
+    match tokio::time::timeout(LATER_READ, read_source_wait(source, module)).await {
+        Ok(Ok(Some(seconds))) => {
+            if let Err(e) = cooldowns::save_unless_chosen(state, chain_id, seconds, Some(from)) {
+                tracing::warn!(error = %e, "the copied wait could not be saved");
+            }
+        }
+        Ok(Ok(None)) => again(AGAIN_AFTER_ANSWER),
+        Ok(Err(())) | Err(_) => {}
+    }
 }
 
 /// The cooldown stop for a planned batch, if any: an unread wait first, then

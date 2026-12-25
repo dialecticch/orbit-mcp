@@ -8,6 +8,10 @@ metadata:
 
 # Orbit Funding the Safe
 
+<!-- write-build-only -->
+If a tool named here isn't in your list, call `open_tools` with `group` "network" (adding a network and its setup), then use it. Once setup is done, Orbit lists fewer tools.
+<!-- /write-build-only -->
+
 ## When to use
 - Setup is verified and the Safe is empty: the funding ask in orbit-onboarding.
 - The user wants to add more money later.

@@ -261,6 +261,15 @@ impl Bucket {
         wait
     }
 
+    /// How long a request that came now would wait for its slot.
+    fn wait_ahead(&self) -> Duration {
+        let s = self.lock();
+        let now = Instant::now();
+        let slot = if s.cap.is_some() { s.next_slot } else { now };
+        let blocked = s.blocked_until.unwrap_or(now);
+        slot.max(blocked).saturating_duration_since(now)
+    }
+
     /// The endpoint said "too many requests": cap it (or halve its cap, down to a floor), and hold
     /// every caller until its `Retry-After` when it named one.
     pub fn on_rate_limited(&self, retry_after: Option<Duration>) {
@@ -884,6 +893,26 @@ pub fn pace_provider(
     .with_poll_interval(poll);
     ProviderBuilder::new().connect_client(client).erased()
 }
+
+/// As [`pace_provider`], but a plain read of a list asks one connection first ([`one_first`]).
+pub fn one_first_provider(
+    provider: &crate::chain::RootProvider,
+    urls: &[String],
+) -> crate::chain::RootProvider {
+    use alloy::providers::{Provider as _, ProviderBuilder};
+    let paced = pace_provider(provider, urls);
+    let parsed: Result<Vec<url::Url>, _> = urls.iter().map(|u| u.parse()).collect();
+    let (Ok(parsed), true) = (parsed, urls.len() > 1) else {
+        return paced;
+    };
+    let all = Paced::new(provider.client().transport().clone(), urls);
+    let client = alloy::rpc::client::RpcClient::new(one_first::OneFirst::new(all, &parsed), false)
+        .with_poll_interval(provider.client().poll_interval());
+    ProviderBuilder::new().connect_client(client).erased()
+}
+
+#[path = "one_first.rs"]
+mod one_first;
 
 /// For a plain JSON-RPC POST made outside alloy: waits for `url`'s slot.
 pub async fn wait_turn(url: &str) {

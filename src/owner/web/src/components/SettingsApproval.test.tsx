@@ -30,6 +30,28 @@ const review: SettingsReview = {
 };
 
 describe("settings approved with the batch (#134)", () => {
+  it("says a copied wait once: in plain view when its section is folded, else inside the section", () => {
+    const line = "Wait between actions of the same kind: 2 minutes, copied from another wallet of yours.";
+    const wait = { kind: "module_cooldowns", title: "Wait between actions", rows: [{ text: "At most one swap every 2 minutes", status: "added" as const }] };
+    const page = (note: unknown, part?: "plain" | "folded", kind = wait.kind) => renderToStaticMarkup(<SettingsApproval chain={999} part={part}
+      value={{ ...review, entries: [{ ...review.entries[0], kind }], owner_text: { ...review.owner_text!, sections: [{ ...wait, kind, note }] } }} />);
+    const both = `${line}\nYour signature turns this on.`, own = "<p class=\"small\">Your signature turns this on.</p>";
+    const times = (html: string) => html.split(line).length - 1;
+    expect(times(page(both))).toBe(1);
+    expect(page(both)).toContain(own);
+    expect(page(both, "plain")).toBe(`<p class="small" data-wait-copied="">${line}</p>`);
+    expect(times(page(both, "folded"))).toBe(0);
+    expect(page(both, "folded")).toContain(own);
+    // One line, whatever it says, stays the note: nothing in plain view.
+    for (const note of ["You chose this wait. Your signature turns it on.", line, "", null, undefined]) expect(page(note, "plain")).toBe("");
+    // Only the first break counts, and only for the wait.
+    expect(page(`${line}\nOne.\nTwo.`, "folded")).toContain("<p class=\"small\">One.\nTwo.</p>");
+    expect(page("First.\nSecond.", "folded", "gas_top_up")).toContain("<p class=\"small\">First.\nSecond.</p>");
+    expect(page("First.\nSecond.", "plain", "gas_top_up")).toBe("");
+    // Something else than words can't be shown, so nothing is approved with it.
+    expect(page(120, "plain")).toContain(UNREADABLE_HTML);
+  });
+
   it("renders every row with its change tag, the notes and the plain lead", () => {
     const page = renderToStaticMarkup(<SettingsApproval value={review} chain={8453} />);
     expect(page).toContain("Settings you approve with this transaction");

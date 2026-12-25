@@ -19,7 +19,8 @@ pub mod provider {
     pub use makinax::ext::{ProviderMode, RootProvider};
 }
 
-/// makinax's providers, put at Orbit's shared per-endpoint pace ([`pacing`]). Same failover, same
+/// makinax's providers, put at Orbit's shared per-endpoint pace ([`pacing`]). [`Providers`] asks one
+/// connection of a list first for a plain read; [`provider_from_endpoints`] asks all of them. Same
 /// receipt cadence, same errors; every request waits for its endpoint's slot, and a read the
 /// endpoint answered "too many requests" is asked again.
 mod paced_providers {
@@ -48,7 +49,7 @@ mod paced_providers {
             let mut paced = HashMap::with_capacity(mainnet.len());
             for (chain, urls) in &mainnet {
                 let raw = inner.get(chain)?;
-                paced.insert(chain.clone(), pacing::pace_provider(raw, urls));
+                paced.insert(chain.clone(), pacing::one_first_provider(raw, urls));
             }
             Ok(Self {
                 inner,
@@ -67,6 +68,16 @@ mod paced_providers {
                 Some(p) => Ok(p),
                 // makinax's own "not configured" error, word for word.
                 None => self.inner.get(chain),
+            }
+        }
+
+        /// The same providers, with `provider` answering the reads of `chain`.
+        pub(crate) fn with_provider(&self, chain: &str, provider: RootProvider) -> Self {
+            let mut mainnet = (*self.mainnet).clone();
+            mainnet.insert(chain.to_string(), provider);
+            Self {
+                inner: self.inner.clone(),
+                mainnet: Arc::new(mainnet),
             }
         }
 

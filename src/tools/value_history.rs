@@ -183,6 +183,28 @@ pub(crate) fn parts_json(p: &ValueParts) -> serde_json::Value {
 /// Several wallets' points summed per bucket. A bucket some wallet has no reading in gives no
 /// amounts: a sum without it would read as a loss and then a gain. A wallet without a total there
 /// marks the sum partial.
+/// The transfers a saved reading lists with a value under `key`, at the chart's scale.
+pub(crate) fn stored_transfers(row: &SnapshotRow, key: &str) -> Vec<(String, Signed)> {
+    let Some(decimals) = row.nav_decimals else {
+        return Vec::new();
+    };
+    crate::portfolio::stored_op_values(&row.guardrails_json, key)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, v)| !v.is_zero())
+        .filter_map(|(id, v)| Some((id, scaled_raw(v, decimals)?)))
+        .collect()
+}
+
+/// Takes a transfer out of the sender's point, for one the receiving wallet's point holds. A
+/// negative value puts one back.
+pub(crate) fn take_out(p: &mut ValueParts, value: Signed) {
+    let less = |v: Signed| Signed::sum([v, negate(value)]);
+    p.evm = p.evm.map(less);
+    p.total = p.total.map(less);
+    p.in_flight = less(p.in_flight);
+}
+
 pub(crate) fn sum_wallets(wallets: &[Vec<ValueParts>], bucket_s: i64) -> Vec<ValueParts> {
     let mut buckets: std::collections::BTreeMap<i64, Vec<&ValueParts>> = Default::default();
     for w in wallets {

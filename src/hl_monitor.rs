@@ -9,7 +9,10 @@
 //!   was placed in the window after the send's block with exactly that, as its open row shows, or
 //!   its fills inside that window, or (for a fill that came later, of an order no check saw open)
 //!   the order's own record (`orderStatus`, read once). A client id alone is never proof. A send
-//!   whose outcome isn't known yet claims provisionally until its row settles.
+//!   whose outcome isn't known yet claims provisionally until its row settles. A send that was
+//!   given up without an answer claims nothing while it can still arrive: one order exactly like
+//!   its own is set aside, neither Orbit's nor foreign, until the send is settled. Mined after
+//!   all, it claims against its block like any send ([`late_sends`]).
 //!
 //! Any other order or fill after the monitor started is foreign: placed by the owner by hand, or by
 //! someone holding Orbit's key. Orbit can't tell those apart. By default (owner Q7 (a), 11 Dec) it
@@ -196,8 +199,13 @@ pub struct Watch {
     /// these orders are Orbit's, however late they come (review M4).
     pub claimed: BTreeMap<u64, Claimed>,
     /// Orbit's own sends the last check couldn't resolve (block or market unreadable): they claim
-    /// nothing, so their orders read as not Orbit's (review M7).
+    /// nothing (review M7). An order exactly like one of them waits first ([`unread_claims`]).
     pub unresolved_sends: Vec<String>,
+    /// When reading a confirmed send's block time or market first failed, by its key. Kept while it
+    /// can't be read, so nothing starts the wait again; and after a longer wait, so that its order
+    /// can still leave the alert.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unread_since_ms: BTreeMap<String, u64>,
     /// Checks in a row that waited because Orbit was placing an order (review R1).
     pub placing_waits: u32,
     /// When the checks started failing to read Hyperliquid, while they still do (review R2).
@@ -205,7 +213,35 @@ pub struct Watch {
     /// (b) Late fills of an unclaimed send's client id whose order's own record (`orderStatus`)
     /// couldn't be read yet, by order id: neither Orbit's nor judged until it is read.
     pub proving: BTreeMap<u64, Proving>,
+    /// Orders exactly like one of a send that can still arrive, by order id: neither Orbit's nor
+    /// foreign until that send is settled ([`set_aside`]).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub undecided: BTreeMap<u64, Undecided>,
 }
+
+/// An order that waits for the send it may belong to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Undecided {
+    /// The send's execution key.
+    pub send: String,
+    pub since_ms: u64,
+    /// The order's fills as Hyperliquid listed them, judged once the send is settled: by then
+    /// Hyperliquid isn't asked for them again.
+    pub fills: Vec<Value>,
+    /// Its rows, for the status.
+    pub rows: Vec<Foreign>,
+}
+
+/// An order that waits longer than this is named in the status (ms).
+pub const UNDECIDED_SHOWN_MS: u64 = 10 * 60 * 1000;
+
+/// How long an order exactly like a confirmed send's waits while that send's block time or market
+/// can't be read (ms). Then it is judged as any other.
+pub const UNREAD_WAITS_MS: u64 = 30 * 60 * 1000;
+
+/// A confirmed send is recorded after its receipt, which Orbit waits up to two minutes for: no
+/// order placed longer than this before the record is the send's (ms).
+pub const RECORDED_AFTER_MS: u64 = 150 * 1000;
 
 /// Review R1: wait for an order Orbit is placing at most [`HOLD_CHECKS`] checks in a row; the
 /// next check judges everything as it is. `true`: this check waits.
@@ -531,7 +567,7 @@ pub fn module_sends(rows: &[crate::indexer::store::ExecutionRow]) -> Vec<ModuleS
                 sent_from_ms: if provisional {
                     Some(v["core_order_sent"]["sent_from_ms"].as_u64()?)
                 } else {
-                    None
+                    v["core_order_sent"]["sent_from_ms"].as_u64()
                 },
             })
         })
@@ -549,28 +585,298 @@ pub fn operation_sends(
     ops.iter()
         .filter(|o| crate::reliability::lost_answer_status(&o.status) && o.tx_hash.is_none())
         .filter(|o| !known.iter().any(|s| s.key == o.id))
-        .filter_map(|o| {
-            let v: Value = serde_json::from_str(&o.detail_json).ok()?;
-            let sent = &v["core_order_sent"];
-            let order = &sent["order"];
-            let cloid = order["cloid"]
-                .as_str()?
-                .strip_prefix("0x")
-                .and_then(|h| u128::from_str_radix(h, 16).ok())?;
-            Some(ModuleSend {
-                key: o.id.clone(),
-                cloid,
-                asset: u32::try_from(order["asset"].as_u64()?).ok()?,
-                is_buy: order["is_buy"].as_bool()?,
-                sz_wire: order["sz_wire"].as_str()?.parse().ok()?,
-                limit_px_wire: order["limit_px_wire"].as_str()?.parse().ok()?,
-                block: None,
-                at_ms: u64::try_from(o.created_unix).ok()?.saturating_mul(1000),
-                provisional: true,
-                sent_from_ms: Some(sent["sent_from_ms"].as_u64()?),
-            })
+        .filter_map(operation_send)
+        .collect()
+}
+
+/// The order an operation row says its send sent, as a send whose outcome isn't known.
+fn operation_send(o: &crate::indexer::store::OperationRow) -> Option<ModuleSend> {
+    let v: Value = serde_json::from_str(&o.detail_json).ok()?;
+    let sent = &v["core_order_sent"];
+    let order = &sent["order"];
+    let cloid = order["cloid"]
+        .as_str()?
+        .strip_prefix("0x")
+        .and_then(|h| u128::from_str_radix(h, 16).ok())?;
+    Some(ModuleSend {
+        key: o.id.clone(),
+        cloid,
+        asset: u32::try_from(order["asset"].as_u64()?).ok()?,
+        is_buy: order["is_buy"].as_bool()?,
+        sz_wire: order["sz_wire"].as_str()?.parse().ok()?,
+        limit_px_wire: order["limit_px_wire"].as_str()?.parse().ok()?,
+        block: None,
+        at_ms: u64::try_from(o.created_unix).ok()?.saturating_mul(1000),
+        provisional: true,
+        sent_from_ms: Some(sent["sent_from_ms"].as_u64()?),
+    })
+}
+
+/// Sends whose answer was lost, by what became of them.
+#[cfg(feature = "write")]
+#[derive(Debug, Default)]
+pub struct LateSends {
+    /// Not settled: the send can still arrive. They claim nothing by themselves. A provisional
+    /// claim made earlier, while the answer was just lost, stays: Orbit's for up to
+    /// [`PROVISIONAL_HORIZON_MS`] after signing, then not judged ([`confirm_provisional`]).
+    pub open: Vec<ModuleSend>,
+    /// Mined, known by the hash saved before it left: they claim against their block.
+    pub mined: Vec<ModuleSend>,
+}
+
+/// The [`LateSends`] of `machine` among these operation rows. A key with an execution row
+/// (`known`) is judged by that one. A send another transaction replaced is in neither list, so an
+/// order like its own is judged as any other.
+#[cfg(feature = "write")]
+pub fn late_sends(
+    ops: &[crate::indexer::store::OperationRow],
+    machine: &str,
+    known: &[ModuleSend],
+    now_ms: u64,
+) -> LateSends {
+    use crate::reliability::{first_send, status};
+    let mut out = LateSends::default();
+    for o in ops {
+        if o.machine != machine || known.iter().any(|s| s.key == o.id) {
+            continue;
+        }
+        let Some(send) = operation_send(o) else {
+            continue;
+        };
+        let settled_ms = u64::try_from(o.updated_unix).unwrap_or(0) * 1000;
+        if o.tx_hash.is_none() && first_send::of(o).is_some() {
+            out.open.push(send);
+        } else if o.status == status::EXECUTED
+            && settled_ms.saturating_add(CLAIM_KEPT_MS) >= now_ms
+            && let Some(block) = first_send::mined_block(&o.detail_json)
+        {
+            out.mined.push(ModuleSend {
+                provisional: false,
+                block: Some(block),
+                ..send
+            });
+        }
+    }
+    out
+}
+
+/// `fills` with those of orders set aside earlier, which this read may not list any more.
+#[cfg(feature = "write")]
+pub fn with_set_aside(fills: Value, w: &Watch) -> Value {
+    let mut all = match fills {
+        Value::Array(rows) => rows,
+        other => return other,
+    };
+    for f in w.undecided.values().flat_map(|u| &u.fills) {
+        if !all.iter().any(|k| k["tid"] == f["tid"]) {
+            all.push(f.clone());
+        }
+    }
+    Value::Array(all)
+}
+
+/// Sets aside, for each send that can still arrive (`open`), the one order exactly like its own:
+/// client id, market, side, size and price, placed after it was signed. A second one like it, and
+/// every other order, is judged as always. Nothing here makes an order Orbit's.
+#[cfg(feature = "write")]
+pub fn set_aside(
+    w: &mut Watch,
+    ours: &Ours,
+    orders: &[Value],
+    fills: &Value,
+    open: &[SendClaim],
+    now_ms: u64,
+) {
+    let free = |row: &&Value| !row["oid"].as_u64().is_some_and(|o| ours.oids.contains(&o));
+    let orders: Vec<Value> = orders.iter().filter(free).cloned().collect();
+    let fills = Value::Array(
+        fills
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(free)
+            .cloned()
+            .collect(),
+    );
+    // It can come at any time after it was signed, so no window ends the look. A send that has
+    // its order already waits for no second one.
+    let open: Vec<SendClaim> = open
+        .iter()
+        .filter(|s| !w.claimed.values().any(|c| c.send == s.key))
+        .map(|s| SendClaim {
+            provisional: false,
+            ..s.clone()
+        })
+        .collect();
+    let before = std::mem::take(&mut w.undecided);
+    for (oid, send) in claims(&orders, &fills, &open, u64::MAX) {
+        let of = |row: &&Value| row["oid"].as_u64() == Some(oid);
+        let fills: Vec<Value> = fills
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(of)
+            .cloned()
+            .collect();
+        let open_row = orders.iter().filter(of).map(|o| Foreign {
+            kind: "open_order".into(),
+            tid: None,
+            size: o["sz"].as_str().map(str::to_string),
+            price: o["limitPx"].as_str().map(str::to_string),
+            time_ms: o["timestamp"].as_u64().unwrap_or(0),
+            ..foreign_fill(o)
+        });
+        let rows = open_row.chain(fills.iter().map(foreign_fill)).collect();
+        let since_ms = before.get(&oid).map_or(now_ms, |u| u.since_ms);
+        w.undecided.insert(
+            oid,
+            Undecided {
+                send,
+                since_ms,
+                fills,
+                rows,
+            },
+        );
+    }
+}
+
+/// Notes since when each confirmed send among `unresolved` can't be read. A send read in time is
+/// forgotten; one read only after [`UNREAD_WAITS_MS`] is returned, as its order may be in the alert.
+#[cfg(feature = "write")]
+pub fn note_unread(
+    w: &mut Watch,
+    sends: &[ModuleSend],
+    unresolved: &[String],
+    now_ms: u64,
+) -> BTreeSet<String> {
+    for s in sends {
+        if s.block.is_some() && unresolved.contains(&s.key) {
+            w.unread_since_ms.entry(s.key.clone()).or_insert(now_ms);
+        }
+    }
+    w.unread_since_ms.retain(|key, since| {
+        let waited = now_ms.saturating_sub(*since);
+        unresolved.contains(key) || (UNREAD_WAITS_MS..CLAIM_KEPT_MS).contains(&waited)
+    });
+    w.unread_since_ms
+        .keys()
+        .filter(|k| !unresolved.contains(k))
+        .cloned()
+        .collect()
+}
+
+/// What each confirmed send that can't be read yet would claim, for [`set_aside`] only. Without its
+/// block's time, no order from before it was signed (or [`RECORDED_AFTER_MS`] before its record) is
+/// meant; without its market's name, any market is.
+#[cfg(feature = "write")]
+pub fn unread_claims(sends: &[ModuleSend], w: &Watch, now_ms: u64) -> Vec<SendClaim> {
+    let waits = |s: &&ModuleSend| {
+        s.block.is_some()
+            && w.unread_since_ms
+                .get(&s.key)
+                .is_some_and(|since| now_ms.saturating_sub(*since) < UNREAD_WAITS_MS)
+    };
+    sends
+        .iter()
+        .filter(waits)
+        .map(|s| SendClaim {
+            key: s.key.clone(),
+            coin: w.coins.get(&s.asset).cloned().unwrap_or_default(),
+            is_buy: s.is_buy,
+            cloid: s.cloid,
+            sz_wire: s.sz_wire,
+            limit_px_wire: s.limit_px_wire,
+            from_ms: w.send_block_ms.get(&s.key).copied().unwrap_or_else(|| {
+                s.sent_from_ms
+                    .unwrap_or_else(|| s.at_ms.saturating_sub(RECORDED_AFTER_MS))
+            }),
+            provisional: true,
         })
         .collect()
+}
+
+/// Rows of the open alert or notice that may be the order of a send found mined only now: the
+/// order's own record is read, and judged with the same proof as any late order. Only a row that
+/// fits the send in market, side, price and time is asked for.
+#[cfg(feature = "write")]
+pub fn ask_again(w: &mut Watch, mined: &[SendClaim]) {
+    for send in mined {
+        for f in w.foreign.iter().chain(&w.noticed) {
+            let Some(oid) = f.oid else { continue };
+            let is_fill = f.kind == "fill";
+            let priced = wire(f.price.as_deref()).is_some_and(|px| {
+                px == send.limit_px_wire || (is_fill && (px < send.limit_px_wire) == send.is_buy)
+            });
+            if f.coin != send.coin
+                || f.side.as_deref() != Some(if send.is_buy { "B" } else { "A" })
+                || !priced
+                || f.time_ms < send.from_ms
+            {
+                continue;
+            }
+            let p = w.proving.entry(oid).or_insert_with(|| Proving {
+                send: send.key.clone(),
+                ..Proving::default()
+            });
+            if is_fill && !p.fills.iter().any(|k| k["tid"].as_u64() == f.tid) {
+                p.fills.push(serde_json::json!({
+                    "coin": f.coin, "side": f.side, "sz": f.size, "px": f.price,
+                    "oid": f.oid, "tid": f.tid, "time": f.time_ms,
+                }));
+            }
+        }
+    }
+}
+
+/// Takes the orders of these late sends (`mined`, by key) off the alert and the notice, now that
+/// they are proven Orbit's (`ours`). Every other row stays, and with it the stop on Orbit's key.
+#[cfg(feature = "write")]
+pub fn clear_late_orders(w: &mut Watch, ours: &Ours, mined: &BTreeSet<String>) {
+    let proven: BTreeSet<u64> = w
+        .claimed
+        .iter()
+        .filter(|(oid, c)| !c.provisional && mined.contains(&c.send) && ours.oids.contains(oid))
+        .map(|(oid, _)| *oid)
+        .collect();
+    let stays = |f: &Foreign| {
+        !f.oid.is_some_and(|o| proven.contains(&o))
+            || f.tid.is_some_and(|t| ours.excess_tids.contains(&t))
+    };
+    w.foreign.retain(stays);
+    w.noticed.retain(stays);
+    if w.foreign.is_empty() && matches!(w.last_result.as_str(), "alert" | "notice") {
+        w.last_result = if w.noticed.is_empty() {
+            "clean"
+        } else {
+            "notice"
+        }
+        .into();
+    }
+}
+
+/// The owner declined Orbit's signer for this Safe, or whether they did can't be read.
+#[cfg(feature = "write")]
+fn signer_declined(state: &Path, safe: Address) -> bool {
+    match crate::perp_markets::load(state, safe) {
+        Ok(saved) => saved.is_some_and(|d| crate::perp_markets::declined(&d)),
+        Err(_) => true,
+    }
+}
+
+/// The alert's own stop is lifted once nothing is left of the alert. A stop with any other cause
+/// stays: the owner's, a removal's, a declined signer's, or one that doesn't say.
+#[cfg(feature = "write")]
+pub fn lift_empty_alert(w: &mut Watch, stop: &crate::hl_agent::LocalStop) {
+    if !w.stopped_by_alert || !w.foreign.is_empty() {
+        return;
+    }
+    if let Ok(lifted) = stop.release_alerts_own() {
+        w.stopped_by_alert = false;
+        tracing::info!(
+            lifted,
+            "the orders in the alert were a late send of Orbit's own"
+        );
+    }
 }
 
 /// The coin Hyperliquid's fills name for a spot asset id (`10000 + index`): `PURR/USDC` for the
@@ -592,6 +898,7 @@ pub fn spot_coin(asset: u32) -> Option<String> {
 pub struct SendClaim {
     /// The send's execution key (what a claim is kept under).
     pub key: String,
+    /// Empty only in [`unread_claims`]: the market's name isn't read yet.
     pub coin: String,
     pub is_buy: bool,
     pub cloid: u128,
@@ -776,7 +1083,7 @@ pub fn claims(
         let until = send.until_ms(window_ms);
         let within = |t: u64| t >= send.from_ms && t <= until;
         let fits = |row: &Value| {
-            row["coin"].as_str() == Some(send.coin.as_str())
+            (send.coin.is_empty() || row["coin"].as_str() == Some(send.coin.as_str()))
                 && side_is(row, send.is_buy)
                 && cloid_of(row) == send.cloid
         };
@@ -1049,7 +1356,7 @@ pub fn record_found(
     }
     w.foreign.extend(new);
     w.last_result = "alert".into();
-    if !stop.engaged() && stop.engage().is_ok() {
+    if !stop.engaged() && stop.engage_for_alert().is_ok() {
         w.stopped_by_alert = true;
     }
     tracing::warn!(
@@ -1090,10 +1397,8 @@ fn keep_answered(w: &mut Watch, open_oids: &BTreeSet<u64>) {
 /// themselves stays. Anything after those rows is judged at the next check.
 pub fn acknowledge(state: &Path, safe: Address, w: &mut Watch) -> Result<(), String> {
     let stop = crate::hl_agent::LocalStop::for_safe(state, safe);
-    // C1: a stop made on purpose stays, whatever the record says.
-    if w.stopped_by_alert && !stop.is_deliberate() {
-        stop.release()?;
-    }
+    // C1: only the alert's own stop goes with it, as the stop itself says, whatever the record says.
+    stop.release_alerts_own()?;
     let rows = std::mem::take(&mut w.foreign);
     answer(w, rows);
     w.stopped_by_alert = false;
@@ -1156,8 +1461,8 @@ pub mod words {
 
     /// The alert's detail for this record: [`ALERT_DETAIL_KEY_STAYS_STOPPED`] when the stop is on
     /// and isn't the alert's own, else [`ALERT_DETAIL`].
-    pub fn alert_detail(w: &super::Watch, stop: &crate::hl_agent::LocalStop) -> &'static str {
-        if stop.engaged() && (!w.stopped_by_alert || stop.is_deliberate()) {
+    pub fn alert_detail(stop: &crate::hl_agent::LocalStop) -> &'static str {
+        if stop.engaged() && !stop.is_alerts_own() {
             ALERT_DETAIL_KEY_STAYS_STOPPED
         } else {
             ALERT_DETAIL
@@ -1304,7 +1609,7 @@ pub const CANT_CHECK_NOTE: &str = "The last check for orders Orbit didn't send c
 /// For agents: sends of Orbit's own the check couldn't resolve (review M7).
 pub fn unresolved_note(n: usize) -> String {
     format!(
-        "Orbit couldn't read {n} of its own Hyperliquid sends (their block or market), so orders they may have placed are treated as not Orbit's; everything else was checked."
+        "Orbit couldn't read {n} of its own Hyperliquid sends (their block or market), so an order exactly like one of them isn't judged for up to 30 minutes, and after that counts as not Orbit's; everything else was checked."
     )
 }
 
@@ -1350,6 +1655,7 @@ async fn asset_coin(
     let name = meta["universe"]
         .get(index as usize)
         .and_then(|m| m["name"].as_str())
+        .filter(|name| !name.is_empty())
         .ok_or("cant_check")?;
     Ok(if dex_name.is_empty() || name.contains(':') {
         name.to_string()
@@ -1497,6 +1803,18 @@ where
         )
         .map_err(|_| "record_unreadable")?;
     let mut sends = module_sends(&rows);
+    // Sends given up without an answer, and those found mined later: from all their rows, as one
+    // can arrive long after its row last changed.
+    let probed = store
+        .lock()
+        .map_err(|_| "record_unreadable")?
+        .probe_operations()
+        .map_err(|_| "record_unreadable")?;
+    let LateSends {
+        open: mut late_open,
+        mined: late_mined,
+    } = late_sends(&probed, machine, &sends, now_ms);
+    let mut mined_keys: BTreeSet<String> = late_mined.iter().map(|s| s.key.clone()).collect();
     // R1: sends whose own answer was lost have only their operation row.
     let ops = store
         .lock()
@@ -1511,14 +1829,40 @@ where
         })
         .map_err(|_| "record_unreadable")?;
     sends.extend(operation_sends(&ops, &sends));
+    sends.extend(late_mined.iter().cloned());
     let mut ours = Ours::default();
-    // A send that can't be resolved claims nothing (its orders read as not Orbit's) and is named;
-    // the rest is checked as normal (review M7).
-    let (claims_of_sends, unresolved) = resolve_sends(&sends, &mut w, &block_ms, |asset| {
+    // A send that can't be resolved claims nothing and is named; the rest is checked as normal
+    // (review M7).
+    let (claims_of_sends, mut unresolved) = resolve_sends(&sends, &mut w, &block_ms, |asset| {
         asset_coin(&http, &endpoint, asset)
     })
     .await;
     ours.sends = claims_of_sends;
+    // Mined, but its block's time can't be read yet: its order waits, as before it was mined.
+    late_open.extend(
+        late_mined
+            .iter()
+            .filter(|s| unresolved.contains(&s.key))
+            .map(|s| ModuleSend {
+                provisional: true,
+                block: None,
+                ..s.clone()
+            }),
+    );
+    let (mut open_claims, unread) = resolve_sends(&late_open, &mut w, &block_ms, |asset| {
+        asset_coin(&http, &endpoint, asset)
+    })
+    .await;
+    unresolved.retain(|k| !open_claims.iter().any(|c| c.key == *k));
+    for key in unread {
+        if !unresolved.contains(&key) {
+            unresolved.push(key);
+        }
+    }
+    // A confirmed send whose block time or market can't be read: the one order exactly like it
+    // waits, for a while. Read only after that, its order may be in the alert like a late send's.
+    mined_keys.extend(note_unread(&mut w, &sends, &unresolved, now_ms));
+    open_claims.extend(unread_claims(&sends, &w, now_ms));
     let fills = crate::watchdog_hyperliquid::info(
         &http,
         &endpoint,
@@ -1527,9 +1871,11 @@ where
     .await
     .map_err(|_| "cant_check")?;
     fills_list(&fills)?;
+    let fills = with_set_aside(fills, &w);
     w.dexes.extend(dexes_in(&fills));
     // (a) The dex of each of Orbit's own sends: a first resting order there is seen open.
     w.dexes.extend(send_dexes(&ours.sends));
+    w.dexes.extend(send_dexes(&open_claims));
     if !w.dexes_seeded {
         let recent = crate::watchdog_hyperliquid::info(
             &http,
@@ -1563,7 +1909,22 @@ where
     // the judgement below. The judgement itself never sees it.
     let protective = ours.oids.clone();
     // R1: provisional claims against their sends as the ledger says now.
-    let dropped = confirm_provisional(&mut w, &sends, window_ms, now_ms);
+    // A claim made while the answer was just lost stays as it is while the send can still arrive.
+    let mut known = sends.clone();
+    known.extend(
+        late_open
+            .iter()
+            .filter(|o| !sends.iter().any(|s| s.key == o.key))
+            .cloned(),
+    );
+    let dropped = confirm_provisional(&mut w, &known, window_ms, now_ms);
+    let mined_claims: Vec<SendClaim> = ours
+        .sends
+        .iter()
+        .filter(|s| mined_keys.contains(&s.key))
+        .cloned()
+        .collect();
+    ask_again(&mut w, &mined_claims);
     // (b) A late fill of an unclaimed send's client id: the order's own record is read once and
     // judged with the same proof as an open row. A read that fails proves nothing either way: its
     // fills wait (not Orbit's, not judged) and are read again at every check.
@@ -1590,6 +1951,10 @@ where
             .fills
             .first()
             .and_then(|f| f["coin"].as_str())
+            .or_else(|| {
+                let send = ours.sends.iter().find(|s| s.key == p.send)?;
+                Some(send.coin.as_str())
+            })
             .unwrap_or_default();
         let mut body = json!({"type":"orderStatus","user":user,"oid":oid});
         // A HIP-3 order is asked of its own dex.
@@ -1620,11 +1985,14 @@ where
     // Orders Orbit's sends placed stay Orbit's, their later fills too (review M4), but only while
     // each is still exactly what its send placed and its fills stay within it (review N1).
     apply_claims(&mut w, &mut ours, &claim_orders, &fills, window_ms, now_ms);
+    let waited = w.undecided.clone();
+    set_aside(&mut w, &ours, &claim_orders, &fills, &open_claims, now_ms);
     let waiting: BTreeSet<u64> = w
         .proving
         .keys()
         .copied()
         .chain(w.claimed.iter().filter(|(_, c)| c.stale).map(|(o, _)| *o))
+        .chain(w.undecided.keys().copied())
         .collect();
     let found = rows_to_judge(
         classify(&orders, &fills, &ours, w.since_ms, window_ms),
@@ -1665,11 +2033,13 @@ where
     now.claimed
         .retain(|_, c| c.at_ms.saturating_add(CLAIM_KEPT_MS) >= now_ms);
     now.unresolved_sends = unresolved;
+    now.unread_since_ms = w.unread_since_ms.clone();
     // The start didn't move while this check read (above), so its book is current for every
     // answered row with a time.
     let open_oids: BTreeSet<u64> = orders.iter().filter_map(|o| o["oid"].as_u64()).collect();
     keep_answered(&mut now, &open_oids);
     now.proving = w.proving.clone();
+    now.undecided = w.undecided.clone();
     // Claims this check confirmed, dropped or marked stale (R1).
     now.claimed.retain(|oid, _| w.claimed.contains_key(oid));
     for (oid, c) in &w.claimed {
@@ -1682,6 +2052,8 @@ where
     // A check that ran: the waits and the failing reads start over.
     now.placing_waits = 0;
     now.cant_check_since_ms = 0;
+    clear_late_orders(&mut now, &ours, &mined_keys);
+    let stop = crate::hl_agent::LocalStop::for_safe(state, safe);
     let result = judge(
         &mut now,
         found,
@@ -1689,8 +2061,20 @@ where
         window_ms,
         latest_fill,
         self_trading(state, safe),
-        &crate::hl_agent::LocalStop::for_safe(state, safe),
+        &stop,
     );
+    // A fill that waited and is now held as too young to judge: kept until it is judged, as
+    // Hyperliquid isn't asked for it again.
+    for (oid, u) in waited {
+        if now.held.iter().any(|h| h.row.oid == Some(oid)) {
+            now.undecided.entry(oid).or_insert(u);
+        }
+    }
+    // A declined signer's stop is only written when its status is next read: until then the saved
+    // decline keeps the alert's.
+    if !mined_keys.is_empty() && !signer_declined(state, safe) {
+        lift_empty_alert(&mut now, &stop);
+    }
     // Security C2: rows Orbit can't judge yet make the check "can't check", naming them.
     if !not_judged(&now).is_empty() && (now.last_result == "clean" || now.last_result == "waiting")
     {
@@ -1698,6 +2082,35 @@ where
     }
     save_watch(state, safe, &now).map_err(|_| "record_unwritable")?;
     drop(_l);
+    let kinds = crate::hl_protective_fills::kinds(store, machine, &protective);
+    let shown_ours: BTreeSet<u64> = protective
+        .iter()
+        .copied()
+        .chain(
+            now.claimed
+                .iter()
+                .filter(|(_, c)| !c.provisional && !c.stale)
+                .map(|(oid, _)| *oid),
+        )
+        .collect();
+    crate::hl_closed::record(
+        state,
+        safe,
+        &fills,
+        &crate::hl_closed::Verdict {
+            account: safe,
+            protective: &kinds,
+            ours: &shown_ours,
+            excess: &ours.excess_tids,
+            foreign: now
+                .foreign
+                .iter()
+                .chain(&now.noticed)
+                .chain(&now.answered)
+                .collect(),
+        },
+        now_ms,
+    );
     record_protective_outcomes(
         store,
         machine,
@@ -1830,7 +2243,8 @@ pub fn rows_to_judge(
         .collect()
 }
 
-/// Rows Orbit can't judge yet, for the status: late fills whose order's record couldn't be read
+/// Rows Orbit can't judge yet, for the status: an order that has waited [`UNDECIDED_SHOWN_MS`] for
+/// a send that can still arrive or whose block can't be read, late fills whose order's record couldn't be read
 /// [`PROVE_FAILS_SHOWN`] times in a row, and the fills of a provisional claim gone stale. Neither
 /// Orbit's nor someone else's until settled.
 pub fn not_judged(w: &Watch) -> Vec<Foreign> {
@@ -1841,15 +2255,22 @@ pub fn not_judged(w: &Watch) -> Vec<Foreign> {
     for c in w.claimed.values().filter(|c| c.stale) {
         out.extend(c.counted.iter().cloned());
     }
+    for u in w
+        .undecided
+        .values()
+        .filter(|u| w.last_checked_ms.saturating_sub(u.since_ms) >= UNDECIDED_SHOWN_MS)
+    {
+        out.extend(u.rows.iter().cloned());
+    }
     out
 }
 
 /// For agents: rows Orbit can't judge yet (`not_judged`).
-pub const NOT_JUDGED_NOTE: &str = "Orbit can't tell yet whether these fills belong to its own orders: Hyperliquid's record of the order couldn't be read, or Orbit's send isn't settled. They count neither as Orbit's nor as someone else's, and Orbit checks again by itself.";
+pub const NOT_JUDGED_NOTE: &str = "Orbit can't tell yet whether these orders and fills are its own: Hyperliquid's record of the order or the block of Orbit's send couldn't be read, or Orbit's send isn't settled. They count neither as Orbit's nor as someone else's, and Orbit checks again by itself.";
 
 /// The claims Orbit's recorded sends can make, each from its block's time and its market's name
 /// (read once each and kept). A send whose block or market can't be read claims nothing and is
-/// returned by key, so its orders read as not Orbit's while every other send is checked as normal.
+/// returned by key, while every other send is checked as normal.
 /// A send that already placed its order (a kept claim) claims nothing more.
 #[cfg(feature = "write")]
 pub async fn resolve_sends<B, F, C, G>(
@@ -1890,6 +2311,9 @@ where
                         c
                     }
                     Err(_) => {
+                        tracing::warn!(
+                            "couldn't read the market of one of Orbit's own Hyperliquid orders; asking again at the next check"
+                        );
                         unresolved.push(send.key.clone());
                         continue;
                     }
@@ -1920,6 +2344,9 @@ where
                     t
                 }
                 None => {
+                    tracing::warn!(
+                        "couldn't read the block time of one of Orbit's own Hyperliquid orders; asking again at the next check"
+                    );
                     unresolved.push(send.key.clone());
                     continue;
                 }
@@ -1936,6 +2363,9 @@ where
                     c
                 }
                 Err(_) => {
+                    tracing::warn!(
+                        "couldn't read the market of one of Orbit's own Hyperliquid orders; asking again at the next check"
+                    );
                     unresolved.push(send.key.clone());
                     continue;
                 }

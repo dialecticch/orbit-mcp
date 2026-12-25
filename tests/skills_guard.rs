@@ -391,6 +391,7 @@ const WRITE_ONLY_TOOLS: &[&str] = &[
     "create_operator_keystore",
     "configure_guardian",
     "open_owner_wizard",
+    "open_tools",
     "present_mandate_for_signing",
     "submit_mandate_signature",
     "present_batch_for_signing",

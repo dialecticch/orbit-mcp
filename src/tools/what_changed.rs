@@ -32,7 +32,7 @@ pub(crate) const NOTE: &str = "No change since the last check doesn't mean there
 pub(crate) const NOT_COVERED: &str =
     "Gas, renewals and how much of a signed limit is used aren't part of this answer.";
 
-pub(crate) const HL_NOTE: &str = "Hyperliquid orders and fills aren't operations; perp_changes shows what changed in positions and stops.";
+pub(crate) const HL_NOTE: &str = "Orders sent through Orbit are operations, and so are the fills of the stop-losses and take-profits it placed. Other Hyperliquid orders and fills aren't. perp_changes shows what changed in positions and stops, and for a position that is gone, how it was closed.";
 
 /// One open perp as a check saw it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,11 +51,20 @@ pub(crate) struct Snapshot {
     /// `safe|coin` -> the perp.
     #[serde(default)]
     pub perps: BTreeMap<String, Perp>,
+    /// `safe|coin` -> when that position was read (ms).
+    #[serde(default)]
+    pub perp_read_ms: BTreeMap<String, u64>,
+    /// `safe|dex` where the perp positions were read in full.
+    #[serde(default)]
+    pub perps_read: Vec<String>,
     pub paused: Option<bool>,
     #[serde(default)]
     pub unread: Vec<String>,
     #[serde(default)]
     pub partial: bool,
+    /// The wallets this check's total leaves out, as the portfolio answer names them. Not kept.
+    #[serde(skip)]
+    pub left_out: Vec<Value>,
     #[serde(default)]
     pub protection_stopped: bool,
     pub data_age_seconds: Option<i64>,
@@ -101,10 +110,14 @@ pub(crate) fn snapshot(portfolio: &Value, at: i64) -> Snapshot {
         }
     }
     let mut perps = BTreeMap::new();
+    let mut perp_read_ms = BTreeMap::new();
     for row in global["perp_stops"].as_array().into_iter().flatten() {
         let (Some(safe), Some(coin)) = (row["safe"].as_str(), row["coin"].as_str()) else {
             continue;
         };
+        if let Some(ms) = row["read_at_ms"].as_u64() {
+            perp_read_ms.insert(format!("{safe}|{coin}"), ms);
+        }
         perps.insert(
             format!("{safe}|{coin}"),
             Perp {
@@ -130,10 +143,24 @@ pub(crate) fn snapshot(portfolio: &Value, at: i64) -> Snapshot {
         nav: text(&global["nav"]["amount"]),
         per_safe,
         perps,
+        perp_read_ms,
+        perps_read: global["perp_positions_read"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                Some(format!(
+                    "{}|{}",
+                    r["safe"].as_str()?,
+                    r["perp_dex"].as_str()?
+                ))
+            })
+            .collect(),
         paused: global["execution_paused"].as_bool(),
         unread,
         partial: global["partial"].as_bool() == Some(true)
             || global["core"]["partial"].as_bool() == Some(true),
+        left_out: global["left_out"].as_array().cloned().unwrap_or_default(),
         protection_stopped: !global["protection_note"].is_null(),
         data_age_seconds: age,
     }
@@ -174,6 +201,42 @@ pub(crate) fn full_look_because(
     why
 }
 
+/// How a perp that isn't in this reading any more was closed. An incomplete reading doesn't show
+/// that it is gone, whatever the record says. A closing from before the reading it was last seen in
+/// was another position's.
+fn how_closed(
+    prev: &Snapshot,
+    now: &Snapshot,
+    safe: &str,
+    coin: &str,
+    closed: &BTreeMap<String, Vec<crate::hl_closed::Closed>>,
+) -> Value {
+    let dex = super::read_tools::perp_dex_of(coin);
+    if now.partial || !now.unread.is_empty() || !now.perps_read.contains(&format!("{safe}|{dex}")) {
+        return json!({
+            "how": "cant_tell",
+            "words": "Not everything was read just now, so Orbit can't say whether it is gone.",
+        });
+    }
+    let seen_ms = prev
+        .perp_read_ms
+        .get(&format!("{safe}|{coin}"))
+        .copied()
+        .unwrap_or_else(|| u64::try_from(prev.at).unwrap_or(0).saturating_mul(1000));
+    closed
+        .get(safe)
+        .and_then(|all| crate::hl_closed::since(all, coin, seen_ms))
+        .map_or_else(
+            || {
+                json!({
+                    "how": "cant_tell",
+                    "words": "Orbit has no record of how it was closed. If it closed only minutes ago, ask again shortly.",
+                })
+            },
+            |c| c.shown(safe),
+        )
+}
+
 /// The answer, from the last check (if any), this one, and the operations.
 pub(crate) fn answer(
     prev: Option<&Snapshot>,
@@ -182,6 +245,7 @@ pub(crate) fn answer(
     more_since: bool,
     unfinished: &[Op],
     perp_rows: Value,
+    closed: &BTreeMap<String, Vec<crate::hl_closed::Closed>>,
 ) -> Value {
     let when = |t: i64| {
         chrono::DateTime::<chrono::Utc>::from_timestamp(t, 0)
@@ -216,7 +280,11 @@ pub(crate) fn answer(
             let cur = now.perps.get(k);
             (prev.is_some() && then != cur).then(|| {
                 let (safe, coin) = k.split_once('|').unwrap_or((k, ""));
-                json!({ "safe": safe, "coin": coin, "then": then, "now": cur })
+                let mut row = json!({ "safe": safe, "coin": coin, "then": then, "now": cur });
+                if let (Some(p), Some(_), None) = (prev, then, cur) {
+                    row["closed"] = how_closed(p, now, safe, coin, closed);
+                }
+                row
             })
         })
         .collect();
@@ -224,14 +292,19 @@ pub(crate) fn answer(
     let pause_changed = prev.is_some_and(|p| p.paused != now.paused);
     let changed = prev.is_some()
         && (value_changed || pause_changed || !perp_changes.is_empty() || !since.is_empty());
-    let everything_read =
-        now.unread.is_empty() && !now.partial && now.perps.values().all(|p| p.stop != "cant_tell");
+    // A gap in the total is `partial` too; said here as well, so neither stands on the other.
+    let left_out_empty = now.left_out.iter().all(|l| l["holds"] == "nothing_found");
+    let everything_read = left_out_empty
+        && now.unread.is_empty()
+        && !now.partial
+        && now.perps.values().all(|p| p.stop != "cant_tell");
     json!({
         "checked_at": when(now.at),
         "last_check": prev.and_then(|p| when(p.at)),
         "changed": changed,
         "everything_read": everything_read,
         "unread_safes": now.unread,
+        "left_out_safes": now.left_out,
         "value": {
             "then": prev.and_then(|p| p.nav.clone()),
             "now": now.nav,
@@ -321,6 +394,12 @@ impl Service {
             .map(Op::from)
             .collect();
         unfinished.truncate(OPS_PAGE as usize);
+        let closed = self
+            .settings()
+            .machines
+            .iter()
+            .map(|(name, cfg)| (name.clone(), crate::hl_closed::load(&state, cfg.safe)))
+            .collect();
         let out = answer(
             prev.as_ref(),
             &now,
@@ -328,6 +407,7 @@ impl Service {
             more_since,
             &unfinished,
             portfolio["global"]["perp_stops"].clone(),
+            &closed,
         );
         // A check that read nothing isn't kept, and one that couldn't be
         // recorded still answers: the next compares with the last kept check.
@@ -355,6 +435,63 @@ mod tests {
         })
     }
 
+    fn none() -> BTreeMap<String, Vec<crate::hl_closed::Closed>> {
+        BTreeMap::new()
+    }
+
+    /// A perp that is gone says how it was closed, that nothing is known, or that the reading was
+    /// too incomplete to say it is gone.
+    #[test]
+    fn a_perp_that_is_gone_says_how_it_was_closed() {
+        let prev = snapshot(&portfolio("100.00", "protected", false), 1_000);
+        let mut p = portfolio("100.00", "protected", false);
+        p["global"]["perp_stops"] = json!([]);
+        p["global"]["perp_positions_read"] = json!([{"safe": "base", "perp_dex": ""}]);
+        let now = snapshot(&p, 2_000);
+        let closed = BTreeMap::from([(
+            "base".to_owned(),
+            vec![crate::hl_closed::Closed {
+                coin: "ETH".into(),
+                closed_ms: 1_500_000,
+                how: crate::hl_closed::How::StopLoss,
+                oid: Some(1),
+                tid: Some(1),
+                excess: false,
+            }],
+        )]);
+        let how = |now: &Snapshot, closed: &BTreeMap<_, _>| {
+            let out = answer(Some(&prev), now, &[], false, &[], json!([]), closed);
+            out["perp_changes"][0]["closed"].clone()
+        };
+        let told = how(&now, &closed);
+        assert_eq!(told["how"], "stop_loss");
+        assert_eq!(told["words"], "The stop-loss Orbit placed closed it.");
+        assert_eq!(how(&now, &none())["how"], "cant_tell");
+        // An older closing was another position's: this one was read as open after it.
+        let mut later = prev.clone();
+        later.perp_read_ms.insert("base|ETH".into(), 1_500_001);
+        let out = answer(Some(&later), &now, &[], false, &[], json!([]), &closed);
+        assert_eq!(out["perp_changes"][0]["closed"]["how"], "cant_tell");
+        // Seen in a reading older than the check that kept it.
+        later.at = 1_600;
+        later.perp_read_ms.insert("base|ETH".into(), 1_499_999);
+        let out = answer(Some(&later), &now, &[], false, &[], json!([]), &closed);
+        assert_eq!(out["perp_changes"][0]["closed"]["how"], "stop_loss");
+        // Not read: the record says nothing, as it may be open again.
+        for (field, value) in [
+            ("partial", json!(true)),
+            // The market is missing from the reading altogether.
+            ("perp_positions_read", json!([])),
+        ] {
+            let mut p = p.clone();
+            p["global"][field] = value;
+            let told = how(&snapshot(&p, 2_000), &closed);
+            assert_eq!(told["how"], "cant_tell", "{field}");
+            let words = told["words"].as_str().unwrap();
+            assert!(words.contains("whether it is gone"), "{field}: {words}");
+        }
+    }
+
     fn op(id: &str, status: &str) -> Op {
         Op {
             id: id.into(),
@@ -369,7 +506,7 @@ mod tests {
     #[test]
     fn a_first_check_always_asks_for_a_full_look() {
         let now = snapshot(&portfolio("100.00", "protected", false), 1_000);
-        let out = answer(None, &now, &[], false, &[], json!([]));
+        let out = answer(None, &now, &[], false, &[], json!([]), &none());
         assert_eq!(out["changed"], false);
         assert_eq!(out["last_check"], Value::Null);
         assert_eq!(out["full_look_because"], json!(["no_earlier_check"]));
@@ -388,6 +525,7 @@ mod tests {
             false,
             &[op("a", "pending")],
             json!([]),
+            &none(),
         );
         assert_eq!(out["changed"], false);
         let why = out["full_look_because"].as_array().unwrap();
@@ -401,7 +539,7 @@ mod tests {
         let p = portfolio("100.00", "protected", false);
         let prev = snapshot(&p, 1_000);
         let now = snapshot(&p, 2_000);
-        let out = answer(Some(&prev), &now, &[], false, &[], json!([]));
+        let out = answer(Some(&prev), &now, &[], false, &[], json!([]), &none());
         assert_eq!(out["changed"], false);
         assert_eq!(out["everything_read"], true);
         assert_eq!(out["full_look_because"], json!([]));
@@ -419,6 +557,7 @@ mod tests {
             false,
             &[],
             json!([]),
+            &none(),
         );
         assert_eq!(out["changed"], true);
         assert_eq!(out["value"]["then"], "100.00");
@@ -433,7 +572,7 @@ mod tests {
         let mut p = portfolio("100.00", "cant_tell", false);
         p["safes"] = json!([{"safe": "base", "error": "late"}]);
         let now = snapshot(&p, 2_000);
-        let out = answer(None, &now, &[], false, &[], json!([]));
+        let out = answer(None, &now, &[], false, &[], json!([]), &none());
         assert_eq!(out["everything_read"], false);
         assert_eq!(out["unread_safes"], json!(["base"]));
         assert!(
@@ -444,10 +583,37 @@ mod tests {
         );
     }
 
+    /// A wallet that isn't set up is named with its reason and never as a failed read. Everything
+    /// was read only when nothing was found in it. A position last seen there isn't said to be
+    /// closed.
+    #[test]
+    fn a_left_out_wallet_is_named_and_a_gap_is_not_everything_read() {
+        let mut before = portfolio("100.00", "protected", false);
+        before["global"]["perp_stops"][0]["safe"] = json!("old");
+        let prev = snapshot(&before, 1_000);
+        for (holds, everything) in [
+            ("nothing_found", true),
+            ("something", false),
+            ("unknown", false),
+        ] {
+            let mut p = portfolio("100.00", "protected", false);
+            p["global"]["perp_stops"] = json!([]);
+            p["global"]["perp_positions_read"] = json!([{"safe": "base", "perp_dex": ""}]);
+            let wallet = json!({"safe": "old", "reason": "not_set_up", "holds": holds});
+            p["global"]["left_out"] = json!([wallet]);
+            let now = snapshot(&p, 2_000);
+            let out = answer(Some(&prev), &now, &[], false, &[], json!([]), &none());
+            assert_eq!(out["everything_read"], everything, "{holds}");
+            assert_eq!(out["left_out_safes"], json!([wallet]));
+            assert_eq!(out["unread_safes"], json!([]));
+            assert_eq!(out["perp_changes"][0]["closed"]["how"], "cant_tell");
+        }
+    }
+
     #[test]
     fn no_portfolio_answer_is_nothing_read() {
         let now = snapshot(&Value::Null, 2_000);
-        let out = answer(None, &now, &[], false, &[], Value::Null);
+        let out = answer(None, &now, &[], false, &[], Value::Null, &none());
         assert_eq!(out["everything_read"], false);
         assert_eq!(out["unread_safes"], json!(["*"]));
     }

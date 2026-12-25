@@ -67,6 +67,8 @@ export function fundCard(env:Envelope|null):FundCard|null {
  if(!st||!FUNDING.has(st.id)||st.status.kind!=='waiting')return null;
  const address=st.id==='operator_ready'?env.rail.operator:env.rail.safe;
  if(!address||!/^0x[0-9a-fA-F]{40}$/.test(address)||/^0x0{40}$/i.test(address))return null;
+ // On other networks Orbit can send the fees itself. Setup asks it to stop before showing this address; Home only leads there.
+ if(st.id==='operator_ready'&&env.chain!=='base')return null;
  return {kind:st.id==='operator_ready'?'gas':'safe',address,chain:env.chain};
 }
 

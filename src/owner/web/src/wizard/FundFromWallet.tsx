@@ -40,6 +40,8 @@ function readSent(chain:string,to:string,balance:string|null|undefined):Sent|nul
   return s;
  }catch{return null;}
 }
+/** This browser sent the fees to `to` a short while ago, and the page hasn't seen them arrive. */
+export const paymentOnItsWay=(chain:string,to:string):boolean=>readSent(chain,to,null)!==null;
 function writeSent(chain:string,to:string,sent:Sent){try{if(typeof localStorage!=='undefined')localStorage.setItem(sentKey(chain,to),JSON.stringify(sent));}catch{/* this mount still holds it */}}
 
 /** A typed rejection anywhere in the error's cause chain (viem wraps it); never read from message text. */

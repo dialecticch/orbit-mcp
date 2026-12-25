@@ -1,5 +1,5 @@
 import {PROTECTION_STUCK_TITLE} from './ProtectionRestartCard';
-import {callOrbit} from '../transport';
+import {callOrbit,lostAnswer,noAnswer,STEP_UNCONFIRMED} from '../transport';
 import { formatEther } from "viem";
 import { PhaseSteps } from "./Stepper";
 import {Address} from './Address';
@@ -19,12 +19,14 @@ import { needsLocalRootActivation, setupLocallyActive } from "./readiness";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import type { Envelope } from "./envelope";
-import { fetchRail, recordInputs, recordRpcProfile, runSetup, paidAccessWait, PAID_WAIT_RETRY_MS, preparationFailure, setupStop, stopStage, typedStopCleared, connectionTrouble, connectionStillDown, preparationCause as typedPreparationCause, preparationRetryable, type PreparationCause } from "./envelope";
+import { ownerWords } from "./OwnConnection";
+import { fetchRail, recordInputs, recordRpcProfile, runSetup, paidAccessWait, PAID_WAIT_RETRY_MS, preparationFailure, setupStop, setupWait, WAIT_UNREAD, SAVED_WAIT_MS, stopStage, typedStopCleared, connectionTrouble, connectionStillDown, START_LOST, START_LOST_AGAIN, preparationCause as typedPreparationCause, preparationRetryable, type PreparationCause } from "./envelope";
 import { useRail } from "./useRail";
 import { Held } from "./useHeld";
 import { walletCreated } from "./setupIntegration";
 import { connectionKept, ownerConnectionSaved } from "./productionSetupTransport";
 import { readSetupStatus, useSetupStatus } from "./useSetupStatus";
+import { stepsKey } from "./stepsKey";
 import { StatusSource } from "./statusSource";
 import { AccessCodeStep, countryRefusal } from "./AccessCodeGate";
 import type { NetworkCapability, BatchPrerequisites, ProtectionStatus } from "../api";
@@ -36,7 +38,11 @@ import { SetupProgress, SetupDoneContext } from "./Stepper";
 import { QuietChecking } from "./QuietChecking";
 import { Working, PreparationProgress, NOTHING_TO_CONTINUE, RUNNING_LEDE, goAheadLede, CHECKING_SETUP } from "./Working";
 import { StopFund } from "./StopFund";
-import { PLAN_RUN_EVERY_MS, PLAN_RUN_MAX, PLAN_TOP_UP_PATIENCE_MS, planBusy, planReadFailure, planUnworked, planRunOutcome, planTopUpOpen, planSourceShort, SourceShortFund, type SourceFunding } from "./SetupFunding";
+import { APPROVAL_UNCONFIRMED, approvalFailedLine, postApproval, readAfterLost, type FundingPlan } from "./FundingPlanCard";
+import { NewPlanOffer, askNewPlan, lowerFeesOn, lowerFeesWords, newPlanToApprove, noteLowerFees } from "./lowerFees";
+import { askHandBack, askPriceWait, handedBack, HAND_BACK_AGAIN, HandBack, HandBackApproval, handBackToApprove, PLAN_WAIT_LONG, PLAN_WAIT_LONG_MS, PRICE_WAIT_LONG_MS, PRICE_SECOND_WAY, PRICE_SECOND_WAY_FAILED } from "./handBack";
+import { OtherKeysNote } from "./OtherKeysNote";
+import { PLAN_RUN_EVERY_MS, PLAN_RUN_MAX, PLAN_TOP_UP_PATIENCE_MS, planBusy, gasMoveState, PLAN_FUND_MAY_ARRIVE, gasByHand, gasByHandUnread, gasMayStillArrive, gasStepDigest, openBesides, statusSaysByHand, planReadFailure, planUnworked, planRunOutcome, planTopUpOpen, planSourceShort, PLAN_PRICE_WAIT, SourceShortFund, type SourceFunding } from "./SetupFunding";
 import { Proposer, type OwnerFacts } from "./Proposer";
 import { BatchPanel } from "../console/BatchPanel";
 import { keystoreStopActions } from "./keystoreStop";
@@ -91,6 +97,9 @@ export function screenFor(st: Stage): string {
   return unhandled;
 }
 
+/** Leads the copied details: Orbit's words after it can name a fix, which is only right once a fresh check confirms it. */
+export const CHECK_FIRST = "Run a setup check first. Change or remove nothing unless that check says the same.";
+
 function Screen({
   st,
   operator,
@@ -118,12 +127,15 @@ function Screen({
   received = null,
   chainId,
   fundNote,
+  fundBelow,
   owners = null,
 }: {
   /** The wallets that will own the new Orbit wallet (Orbit's prediction), shown before the start click. */
   owners?: string[] | null;
   /// One line above the funding screen (adding a network, when the spending plan couldn’t pay the gas).
   fundNote?: string;
+  /** Below the address: the way back to Orbit sending the fees. */
+  fundBelow?: ReactNode;
   /// The setup network's chain id, so the care level's wait is saved with the limits.
   chainId?: number;
   /// The served reason for the limits step, only with extra packages.
@@ -178,7 +190,7 @@ function Screen({
   if (screen === "fund") {
     // `backup` is null until the machine mints one and puts it on the wire; the screen renders no backup block for it.
     // The address is the rail's own `operator` field.
-    return <>{fundNote && <p className="wz-small" role="status" data-fund-note="">{fundNote}</p>}<StopFund address={operator} chain={chain} backup={null} lastSeen={lastSeen} onDone={onAdvance} /></>;
+    return <>{fundNote && <p className="wz-small" role="status" data-fund-note="">{fundNote}</p>}{owners?.length?<OtherKeysNote owners={owners} chain={chain}/>:null}<StopFund address={operator} chain={chain} backup={null} lastSeen={lastSeen} onDone={onAdvance} />{fundBelow}</>;
   }
   // The composed gather form: the choices in one pass, the preset cards rendered from the served block, and the widened
   // record wire behind the one submit.
@@ -190,7 +202,7 @@ function Screen({
     return (
       <Trouble stop="contradicted" headline="Saved progress and the chain disagree."
         sentence="Ask your agent to run a setup check before continuing; nothing will be sent until this is resolved."
-        primary={{label: "Copy details for your agent", onClick: () => { try { void navigator.clipboard?.writeText(`${st.label}: this machine recorded ${st.status.kind === "contradicted" ? st.status.receipt_says : ""}; the chain says ${st.status.kind === "contradicted" ? st.status.chain_says : ""}`); } catch { /* clipboard unavailable; the details stay on screen */ } }}}/>
+        primary={{label: "Copy details for your agent", onClick: () => { try { void navigator.clipboard?.writeText(`${CHECK_FIRST} ${st.label}: this machine recorded ${st.status.kind === "contradicted" ? st.status.receipt_says : ""}; the chain says ${st.status.kind === "contradicted" ? st.status.chain_says : ""}`); } catch { /* clipboard unavailable; the details stay on screen */ } }}}/>
     );
   }
   if (screen === "failed" && st.status.kind === "failed") {
@@ -350,9 +362,10 @@ export function dominantSetupScreen(prereq: BatchPrerequisites | null | undefine
 export const PLAN_FUND_FALLBACK="Your spending plan couldn’t move the network fees. Send them yourself below.";
 /** The same line when the plan couldn’t be read at all within the bounded wait. */
 export const PLAN_FUND_UNREAD="Orbit couldn’t work out how to move your agent’s network fees just now, so nothing was moved. Send them yourself below.";
-/** How long the page waits on sent gas or an unreadable plan before saying so. */
-export const PLAN_WAIT_LONG_MS=10*60*1000;
-export const PLAN_WAIT_LONG="This is taking longer than usual. Orbit keeps checking; you can check again now, or ask your agent.";
+/** The same line when Orbit stopped its own transfer because the owner chose to send the fees. */
+export const PLAN_FUND_CHOSEN="Orbit now waits for your agent’s network fees from you. Send them below.";
+/** Another run holds the plan for a moment, so ending the transfer is asked again soon, a few times. */
+export const END_SOON_MS=5000,END_SOON_TRIES=3;
 type FundingPlanRead={status?:string;approved?:boolean;networks?:{chain?:string;lines?:{kind?:string}[]}[]}|null;
 /** An approved, active spending plan with a gas line for this network: it pays the new agent wallet's gas. */
 export function planPaysGas(plan:FundingPlanRead,chain:string):boolean{
@@ -514,17 +527,23 @@ export function LiveWizard({
   /// Parsed once at the boundary by the entry point; the wizard owns no fetch of config. `unavailable` carries the parse refusal's words.
   presets: ServedPresets | { unavailable: string };
 }) {
-  const { env, rail, lastSeen, checking, settling, paused, setPaused, recheck: recheckRail } = useRail(chain, token, network?.quick_setup !== false, integration?.readRail, integration?.key);
+  const { env: readEnv, rail, lastSeen, checking, settling, doubted, paused, setPaused, recheck: recheckRail } = useRail(chain, token, network?.quick_setup !== false, integration?.readRail, integration?.key);
   const [statusRevision, setStatusRevision] = useState(0);
   const recheck = () => { recheckRail(); setStatusRevision(n => n + 1); };
   // Status polling can replace the child that paused rail updates during
   // key creation. Recovery completion therefore releases the pause here.
   const recoveryCompleted = () => { setPaused(false); recheck(); };
-  const setupStatus = useSetupStatus(chain, token, !!rail, statusRevision, integration?.scope, integration?.sourceSafe);
+  const [running, setRunning] = useState(false);
+  const setupStatus = useSetupStatus(chain, token, !!rail, statusRevision, integration?.scope, integration?.sourceSafe,
+    { live: running, steps: stepsKey(rail) });
   useEffect(()=>integration?.onStatus?.(setupStatus.data),[setupStatus.data,integration?.onStatus]);
   const recovery = setupStatus.data?.recovery_backup ?? null;
   const protection = setupStatus.data?.protection;
   const batchPrerequisites = setupStatus.data?.batch_prerequisites ?? null;
+  // Orbit's answer contradicts the saved progress and no second read has confirmed it yet: it counts as not read, so nothing is
+  // offered or started. An executed setup goes by its own screens, as before.
+  const secondRead = !!doubted && !batchPrerequisites?.execution_confirmed;
+  const env = secondRead ? null : readEnv;
   // Adding a network under signed limits never asks for the limits again. When Orbit says this
   // wallet isn't covered, the page drafts the same limits plus this wallet (never active without the owner's signature)
   // and keeps its id, so Approve signs exactly that draft. Asked once per wallet; Orbit's refusal is not shown.
@@ -553,7 +572,6 @@ export function LiveWizard({
         setTimeout(() => { carryOverAsked.current = null; setCarryOverTick(n => n + 1); }, 15_000);
       });
   }, [batchPrerequisites?.mandate?.uncovered, batchPrerequisites?.mandate?.pending_proposal, setupStatus.data?.add_chain?.mandate?.uncovered, carryOverKey, carryOverTick]);
-  const [running, setRunning] = useState(false);
   // The server's confirmation after old wallets were set aside, held
   // here so the next status read can't replace it before the owner reads it.
   const [setAsideNote, setSetAsideNote] = useState<string | null>(null);
@@ -567,7 +585,22 @@ export function LiveWizard({
   // preparationError came from a connection that failed while preparing; the setup screen tries again by itself.
   const [preparationRetry, setPreparationRetry] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
+  // Orbit's own sentence for the refusal behind runError, when it gave one.
+  const [runErrorWords, setRunErrorWords] = useState<string | null>(null);
+  // The request that starts setup got no answer. Said until the next run, or until setup has moved past its start.
+  const [startLostFor, setStartLostFor] = useState<string | null>(null);
+  const runErrorLine = runErrorWords ?? "Setup stopped before finishing. Check the current status before continuing.";
   const [runFault, setRunFault] = useState<ServiceFault | null>(null);
+  // A run that only couldn't read the network, in Orbit's words. Shown, nothing more: automatic runs don't look at it.
+  const [runWait, setRunWait] = useState<{ sentence: string; stage: string | null; /** The steps were all done already, so that can't be what ends it: only the next try does. */ late: boolean;
+    /** The run's own text when only the general sentence stands for it. That one waits for this run's record: a send that isn't
+     *  confirmed yet can look like a lost connection too, and then nothing may invite another try. */ unproven: string | null; run: number;
+    /** Trying again can help. */ again: boolean } | null>(null);
+  // How many runs of this page have ended, and up to which one the saved record has been read since.
+  const runsEnded = useRef(0);
+  const [recordOf, setRecordOf] = useState(-1);
+  // The setup this page has run itself; its own answer then counts, not the saved record.
+  const [ranScope, setRanScope] = useState<string | null>(null);
   const [runStop, setRunStop] = useState<(NonNullable<ReturnType<typeof setupStop>> & { stage: string | null }) | null>(null);
   // The one setup click is remembered in this browser for this wallet's setup (its network and operator key),
   // so a reload or a new tab carries on by itself. A stop or failure still revokes it.
@@ -575,7 +608,10 @@ export function LiveWizard({
   const corridorKey=rail?.operator?`orbit:setup-corridor:${chain}:${rail.operator.toLowerCase()}`:null;
   // The typed code behind runError, when the server gave one.
   const [runErrorCode, setRunErrorCode] = useState<string | null>(null);
-  useEffect(() => { if (!runError) setRunErrorCode(null); }, [runError]);
+  // The run got no answer: Orbit may have carried it out, also while a later check of it fails.
+  const [runLostAt, setRunLostAt] = useState<number | null>(null);
+  const runLost = runLostAt !== null;
+  useEffect(() => { if (!runError) { setRunErrorCode(null); setRunLostAt(null); } }, [runError]);
   const [checkingRequest, setCheckingRequest] = useState(false);
   const currentScope = useRef({ chain, token, key:integration?.key });
   currentScope.current = { chain, token, key:integration?.key };
@@ -674,7 +710,7 @@ export function LiveWizard({
     })();
   },[copiedPackages,requiredPackages,batchPrerequisites?.catalog_access_available,batchPrerequisites?.credential_saved,packagesAccepted,batchPrerequisites?.package_selection_confirmed,packageViewScope]); // eslint-disable-line react-hooks/exhaustive-deps
   // Package selection remains a separate, explicit step after access is ready.
-  const [lastRun, setLastRun] = useState<{ chain: string; stopped?: string | null; stopped_state?: string | null; stopped_code?: string | null; retry?: boolean | null; reached?: string | null; broadcast?: BroadcastRecord | null; send_dropped?: boolean | null; send_replaced?: boolean | null } | null>(null);
+  const [lastRun, setLastRun] = useState<{ chain: string; stopped?: string | null; stopped_state?: string | null; stopped_code?: string | null; retry?: boolean | null; reached?: string | null; at_unix?: number | null; broadcast?: BroadcastRecord | null; send_dropped?: boolean | null; send_replaced?: boolean | null } | null>(null);
   // Which scope's last-run has been read at
   // least once. Until then nothing runs by itself and nothing says "ready".
   const lastRunScope = `${chain}:${integration?.key ?? ""}`;
@@ -684,15 +720,16 @@ export function LiveWizard({
   const [lastRunFailedFor, setLastRunFailedFor] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
+    const ended = runsEnded.current;
     const refresh = async () => {
       try {
         if(integration?.readLastRun){const result=await integration.readLastRun();
           // An answer for another network says nothing about this one: no last run here.
-          if(alive){setLastRun(result.chain===chain&&result.exists?result:null);setLastRunReadFor(lastRunScope);}return;}
+          if(alive){setLastRun(result.chain===chain&&result.exists?result:null);setLastRunReadFor(lastRunScope);setRecordOf(ended);}return;}
         const response = await callOrbit(`/api/onboarding/last-run?chain=${encodeURIComponent(chain)}`, { headers: { Authorization: `Bearer ${token}` } });
         if (!response.ok) { if (alive) setLastRunFailedFor(lastRunScope); return; }
         const result = await response.json();
-        if (alive && result.chain === chain) { setLastRun(result.exists ? result : null); setLastRunReadFor(lastRunScope); }
+        if (alive && result.chain === chain) { setLastRun(result.exists ? result : null); setLastRunReadFor(lastRunScope); setRecordOf(ended); }
       } catch { /* keep the previous pending evidence across failed reads */ if (alive) setLastRunFailedFor(lastRunScope); }
     };
     void refresh();
@@ -711,20 +748,29 @@ export function LiveWizard({
   // A typed stop survives the status updates after it (the run's own recheck moves the current stage). It clears when a
   // new run starts, when the status reads the stopped stage done, or when the owner presses its button.
   useEffect(() => { if (runStop && typedStopCleared(runStop.stage, rail)) setRunStop(null); }, [runStop, rail]);
+  useEffect(() => { if (runWait && !runWait.late && typedStopCleared(runWait.stage, rail)) setRunWait(null); }, [runWait, rail]);
+  // As in session, a step the run had already
+  // reached when it stopped cannot signal the end of the stop, so it holds.
+  const savedStage = () => {
+    const ids = rail?.stages.map(st => st.id) ?? [];
+    const named = lastRun?.stopped_state ?? null;
+    const reached = lastRun?.reached ? ids.indexOf(lastRun.reached) : -1;
+    return named && reached >= 0 && ids.indexOf(named) >= 0 && ids.indexOf(named) <= reached ? null : named;
+  };
   // After a reload, the stop the last run recorded, until its step
   // reads done or a new run replaces the record. Never "Ready to continue".
   const savedStop = (() => {
     if (runStop || running || lastRun?.chain !== chain || !lastRun.stopped_code) return null;
     const stop = setupStop({ stopped: lastRun.stopped, stopped_code: lastRun.stopped_code, reached: lastRun.reached, retry: lastRun.retry }, chainDisplayName(chain));
-    // As in session, a step the run had already
-    // reached when it stopped cannot signal the end of the stop, so it holds.
-    const ids = rail?.stages.map(st => st.id) ?? [];
-    const named = lastRun.stopped_state ?? null;
-    const reached = lastRun.reached ? ids.indexOf(lastRun.reached) : -1;
-    const stage = named && reached >= 0 && ids.indexOf(named) >= 0 && ids.indexOf(named) <= reached ? null : named;
+    const stage = savedStage();
     return stop && !typedStopCleared(stage, rail) ? { ...stop, stage } : null;
   })();
   const shownStop = runStop ?? savedStop;
+  // The same for a run that only couldn't read the network, while "just now" is still true.
+  const savedWait = (() => {
+    if (ranScope === lastRunScope || lastRun?.chain !== chain || lastRun.broadcast?.state === 'unconfirmed' || !lastRun.at_unix || Math.abs(Date.now() - lastRun.at_unix * 1000) > SAVED_WAIT_MS) return null;
+    return typedStopCleared(savedStage(), rail) ? null : setupWait(lastRun);
+  })();
   // A stop recorded by the agent or another tab
   // takes back this tab's continue-setup consent too.
   useEffect(() => { if (savedStop) revokeCorridor(); }, [savedStop?.code, savedStop?.stage]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -734,7 +780,9 @@ export function LiveWizard({
   // by itself; otherwise Check status or a new run does.
   // "This page updates by itself" after a connection error: once the status (read every few seconds) says
   // this network answers again, the card clears by itself. Nothing runs by itself: the setup consent was taken back.
-  useEffect(() => { if (runError && (rail?.complete || runErrorCode === 'rpc_unreachable') && !connectionStillDown(runErrorCode, setupStatus.data, chain)) setRunError(null); }, [runError, runErrorCode, rail?.complete, setupStatus.data, chain]);
+  // After a run with no answer, only a status read that began later says where things stand; until then no button sends again.
+  const readSinceLost = runLostAt === null || (!setupStatus.held && (setupStatus.startedAt ?? 0) > runLostAt);
+  useEffect(() => { if (runError && readSinceLost && (rail?.complete || runErrorCode === 'rpc_unreachable') && !connectionStillDown(runErrorCode, setupStatus.data, chain)) setRunError(null); }, [runError, readSinceLost, runErrorCode, rail?.complete, setupStatus.data, chain]);
   useEffect(() => {
     if (setupLocallyActive(batchPrerequisites)) onSetupConfirmed?.();
   }, [batchPrerequisites?.execution_confirmed, batchPrerequisites?.local_root_active, batchPrerequisites?.configuration_only, onSetupConfirmed]);
@@ -806,6 +854,12 @@ export function LiveWizard({
     awaitingConfirmation, requestFailed: !!runError });
   // The last run stopped right after the wallet step: the rail shows the module step as skipped (it is created in the
   // owner's approval), so canRun stays false. Only the stopped-run Continue may run it again; never an automatic run.
+  // The general sentence only with this run's own record read, and no unconfirmed send in it, whichever step it belongs to.
+  const waitProven = !!runWait && (runWait.unproven === null || (recordOf >= runWait.run && lastRun?.chain === chain && lastRun.stopped === runWait.unproven && lastRun.broadcast?.state !== 'unconfirmed'));
+  const shownWait = running || shownStop || runError || awaitingConfirmation ? null : runWait ? (waitProven ? runWait.sentence : null) : savedWait;
+  // The same on the screens that have no stop card of their own.
+  const saidHere = shownWait ?? (shownStop && !running && !runError && !awaitingConfirmation ? shownStop.sentence : null);
+  const againHelps = shownWait ? runWait?.again ?? true : shownStop?.retry === true;
   const canContinueModule = env?.outcome === "rail" && !recoveryPending && !awaitingConfirmation && !runError &&
     active?.id === "module_deployed" && active.authority === "auto" && ["pending", "skipped"].includes(active.status.kind);
   const revokeCorridor = () => { if (!corridorKey) return; try { localStorage.removeItem(corridorKey); } catch { /* no consent stored */ } };
@@ -821,8 +875,12 @@ export function LiveWizard({
     // next read of the record fails.
     setLastRun(prev => prev && prev.chain === chain ? { ...prev, stopped_code: null } : prev);
     setRunError(null);
+    setRunErrorWords(null);
+    setStartLostFor(null);
     setRunFault(null);
     setRunStop(null);
+    setRunWait(null);
+    setRanScope(lastRunScope);
     setPreparationError(null);
     setPreparationCause(null);
     setPreparationRetry(false);
@@ -842,19 +900,26 @@ export function LiveWizard({
       // A step that already reads done cannot signal the stop is
       // over, so such a stop holds until a new run or completion.
       const stage = stopStage(report, rail);
-      setRunStop(stop ? { ...stop, stage: stage && typedStopCleared(stage, rail) ? null : stage } : null);
+      const holds = stage && typedStopCleared(stage, rail) ? null : stage;
+      setRunStop(stop ? { ...stop, stage: holds } : null);
+      // With every step done (finishing, protection), a stop card would clear at once: its sentence is kept here instead.
+      const late = !!rail?.complete;
+      const wait = failed ? null : setupWait(report);
+      const said = wait ?? (late && stop ? stop.sentence : null);
+      setRunWait(said ? { sentence: said, stage: holds, late, unproven: wait === WAIT_UNREAD ? report.stopped ?? "" : null, run: runsEnded.current + 1, again: wait !== null || stop?.retry === true } : null);
       // A stopped run takes back the corridor consent, so no mount runs the step again by itself. Try again and Continue setup grant it again.
       if (stop) revokeCorridor();
     } catch (e) {
       revokeCorridor();
-      if(scopeIsCurrent()){setRunError((e as Error).message);setRunErrorCode(((e as {data?:{code?:string}}).data?.code)??null);}
+      if(scopeIsCurrent()){if(startsSetup&&noAnswer(e))setStartLostFor(lastRunScope);setRunLostAt(lostAnswer(e)?Date.now():null);setRunError((e as Error).message);setRunErrorWords(ownerWords(e));setRunErrorCode(((e as {data?:{code?:string}}).data?.code)??null);}
     } finally {
       runInFlight.current = false;
+      runsEnded.current += 1;
       if(scopeIsCurrent()){setRunning(false);recheck();}
     }
   };
   // While paid access is being confirmed, the run is tried again by itself (never owner_started; nothing is sent).
-  useEffect(()=>{if(!paidWait||running)return;const t=setTimeout(()=>void run(),PAID_WAIT_RETRY_MS);return()=>clearTimeout(t);},[paidWait,running]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(()=>{if(!paidWait||running||secondRead)return;const t=setTimeout(()=>void run(),PAID_WAIT_RETRY_MS);return()=>clearTimeout(t);},[paidWait,running,secondRead]); // eslint-disable-line react-hooks/exhaustive-deps
   const checkRequestStatus = async () => {
     if (!runError && !awaitingConfirmation) { recheck(); return; }
     setCheckingRequest(true);
@@ -883,12 +948,14 @@ export function LiveWizard({
       // The network still does not answer; the card stays.
       if (connectionStillDown(runErrorCode, status, chain)) throw new Error(runError ?? "The network still does not answer.");
       if (!hasUnconfirmedRequest(log.exists ? log : null, fresh.rail.current_stage_id) &&
-          next?.status.kind !== "active" && (canResumeStage(next) || protectionResume || fresh.rail.complete)) {
+          next?.status.kind !== "active" && (canResumeStage(next) || protectionResume || fresh.rail.complete ||
+            packagesStillToPrepare(next, status.batch_prerequisites ?? null, fresh.rail))) {
         setRunError(null);
       }
       recheck();
     } catch (error) {
       if (currentScope.current.chain === chain && currentScope.current.token === token && currentScope.current.key===integration?.key) {
+        setRunErrorWords(null); // this error is the check's own
         // A check that fails while a send is confirming
         // is still a wait, never "Setup stopped".
         if (awaitingConfirmation && !runError) setConfirmCheckFailed(true);
@@ -950,6 +1017,7 @@ export function LiveWizard({
   const corridorStage=corridorStageFor(active);
   // The gas-arrived screen's click starts setup (Orbit's funding check, then creating the wallet).
   const startsSetup=active?.id==="safe_deployed"||(active?.id==="operator_ready"&&active.status.kind==="pending");
+  const startLost=startsSetup&&startLostFor!==null&&startLostFor===lastRunScope;
   useEffect(()=>{
     if(!corridorStage||!lastRunRead||env?.outcome!=='rail'||!canRun||running||awaitingConfirmation||runError||shownStop||connectionStillDown(runErrorCode,setupStatus.data,chain))return;
     let started=false;if(corridorKey){try{started=localStorage.getItem(corridorKey)==='yes';}catch{started=false;}}
@@ -971,70 +1039,253 @@ export function LiveWizard({
   // Adding a network, while the new agent wallet waits for gas and an approved spending plan pays it,
   // the running list stays up and the plan is run on its slow schedule (at most PLAN_RUN_MAX times). A plan that ended,
   // a failed line or spent tries fall back to the funding screen with one line saying so.
-  const fundingWait=!!integration?.addedNetwork&&!!rail?.operator&&active?.id==="operator_ready"&&active.status.kind==="waiting";
+  // Also without the add-a-network link in the address (setup continued later): Orbit can send fees to every network but Base.
+  const fundingWait=!secondRead&&(!!integration?.addedNetwork||chain!=="base")&&!!rail?.operator&&active?.id==="operator_ready"&&active.status.kind==="waiting";
   // The self-send screen only after the plan refused or its line failed. Gas the plan already sent keeps
   // the list up (and is only read again, never run again); a plan that can't be read keeps the list up and reads again.
-  const [planFund,setPlanFund]=useState<"idle"|"reading"|"running"|"unread"|"fallback"|"none">("idle");
+  const [planFund,setPlanFund]=useState<"idle"|"reading"|"running"|"unread"|"fallback"|"approve">("idle");
   const planTries=useRef(0);
-  const planUnread=useRef(0),planUnreadable=useRef(false);
+  const planUnread=useRef(0);
   const topUpSince=useRef<number|null>(null);
   // The gas move waits for the owner to add gas on its source network (Orbit's figure and address).
   const [sourceShort,setSourceShort]=useState<SourceFunding|null>(null);
   const shortSince=useRef<number|null>(null);
   const gasSent=useRef(false);
+  // The gas move may be on its way and Orbit can't say yet how it ended: the owner is never asked to pay it then.
+  const gasUnknown=useRef(false);
   const [planReadTick,setPlanReadTick]=useState(0);
   // A wait on gas already sent, or on a plan that can't be read, says so after PLAN_WAIT_LONG_MS instead
   // of "Nothing for you to do" forever. Check again starts the clock over.
   const waitSince=useRef<number|null>(null);
   if(!fundingWait)waitSince.current=null;
   else if(waitSince.current===null&&(planFund==="running"||planFund==="unread"))waitSince.current=Date.now();
-  const longWait=fundingWait&&(gasSent.current||planFund==="unread")&&waitSince.current!==null&&Date.now()-waitSince.current>PLAN_WAIT_LONG_MS;
+  const longWait=fundingWait&&(gasSent.current||gasUnknown.current||planFund==="unread")&&waitSince.current!==null&&Date.now()-waitSince.current>PLAN_WAIT_LONG_MS;
+  // What Orbit said right after the last run; only while this page runs the plan and nothing went out.
+  // While only the price is missing the owner is never asked to pay instead; after a while the page says it takes longer.
+  const priceMissing=useRef(false);
+  const priceWait=fundingWait&&planFund==="running"&&!sourceShort&&!gasSent.current&&!gasUnknown.current&&priceMissing.current;
+  const priceLong=priceWait&&waitSince.current!==null&&Date.now()-waitSince.current>=PRICE_WAIT_LONG_MS;
   const [planTick,setPlanTick]=useState(0);
+  // The owner's own choice to send the fees while the price is missing: Orbit ends the plan's transfer for good first, and only
+  // its word `ended` (or that the transfer had failed) opens the screen with the address.
+  const [ending,setEnding]=useState<"idle"|"busy"|"failed">("idle");
+  // The address is open: the line above it, and whether Orbit holds its own transfer back (then the way back is offered).
+  const fundLine=useRef<string|undefined>(undefined),byHand=useRef(false),endSoon=useRef(0);
+  // The plan as last read: what handing back would stop, and the plan that waits for its approval.
+  const [planSeen,setPlanSeen]=useState<unknown>(null);
+  const [handing,setHanding]=useState<"idle"|"busy">("idle"),[handLine,setHandLine]=useState<string|null>(null);
+  const approvedBack=useRef(false);
+  const judged=useRef<unknown>(null);
+  // The approved plan's last answer while it waits for lower costs: the owner is never asked to pay instead then.
+  const [lowerWait,setLowerWait]=useState<unknown>(null);
+  // The owner's press for a new plan is being answered: Orbit's transfer isn't stopped meanwhile.
+  const askingNew=useRef(false);
+  const openAddress=(line:string|undefined,late:boolean,held=true)=>{fundLine.current=late?PLAN_FUND_MAY_ARRIVE:line;byHand.current=held;gasSent.current=false;gasUnknown.current=false;setPlanFund("fallback");};
+  /** The plan that hands the fees back, as the page can show it for the owner's approval. */
+  const waitsForApproval=(plan:unknown)=>handBackToApprove(plan,chain)||newPlanToApprove(plan,chain);
+  const showApproval=()=>{gasSent.current=false;gasUnknown.current=false;setPlanFund("approve");};
+  /** Orbit ends its own transfer for good, so no other page and no agent can still send it once the owner paid. */
+  const endTransfer=async(plan:unknown):Promise<{state?:string;late:boolean}>=>{
+    const digest=gasStepDigest(plan,chain);
+    const r=await consoleCall<{state?:string;may_still_arrive?:unknown}|null>("end_plan_gas_transfer",digest?{digest,chain}:{chain});
+    return {state:r?.state,late:r?.may_still_arrive===true};
+  };
+  /** Everything known about the transfer is dropped and the plan is read again. */
+  const readAfresh=()=>{gasSent.current=false;gasUnknown.current=false;priceMissing.current=false;planTries.current=0;waitSince.current=null;setSourceShort(null);setLowerWait(null);setEnding("idle");setPlanFund("idle");setPlanReadTick(n=>n+1);};
+  // The step is done: nothing known about this transfer counts the next time the step waits, not even Orbit's `ended`. Orbit
+  // lifts its hold when the money arrives. An answer still on its way then belongs to the old wait and is dropped.
+  const waitNo=useRef(0),wasWaiting=useRef(false);
+  useEffect(()=>{
+    if(fundingWait){wasWaiting.current=true;return;}
+    if(!wasWaiting.current)return;
+    wasWaiting.current=false;waitNo.current+=1;
+    fundLine.current=undefined;byHand.current=false;endSoon.current=0;approvedBack.current=false;judged.current=null;
+    planUnread.current=0;topUpSince.current=null;shortSince.current=null;
+    setPlanSeen(null);setHanding("idle");setHandLine(null);readAfresh();
+  },[fundingWait]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Whether an answer still belongs to the wait it was asked in. */
+  const sameWait=()=>{const n=waitNo.current;return()=>scopeIsCurrent()&&waitNo.current===n;};
+  const sendMyself=async()=>{
+    if(ending==="busy")return;
+    const current=sameWait();
+    setEnding("busy");
+    try{
+      const plan=await consoleCall<unknown>("get_funding_plan",{});
+      if(!current())return;
+      const {state,late}=await endTransfer(plan);
+      if(!current())return;
+      if(state==="ended"){setPlanSeen(plan);setHandLine(null);setEnding("idle");openAddress(PLAN_FUND_CHOSEN,late);return;}
+      // It went out after all, or isn't needed: the list goes on, nothing to send.
+      if(state==="sent"||state==="not_needed"){gasSent.current=true;setEnding("idle");setPlanTick(n=>n+1);return;}
+      setEnding("failed");
+    }catch{if(current())setEnding("failed");}
+  };
+  // Only Orbit's fresh `ended`, or its word that the owner sends the fees, opens the address. Anything else keeps the list up
+  // and reads again.
   useEffect(()=>{
     if(!fundingWait||planFund!=="idle")return;
     let alive=true;setPlanFund("reading");
-    void consoleCall<FundingPlanRead>("get_funding_plan",{})
-      .then(plan=>{if(!alive)return;planUnread.current=0;setPlanFund(planPaysGas(plan,chain)?"running":"none");},e=>{
+    const readAgain=(soon=false)=>{endSoon.current=soon?endSoon.current+1:0;setPlanFund("unread");};
+    const endFirst=async(plan:unknown,line:string|undefined)=>{
+      try{
+        const {state,late}=await endTransfer(plan);
         if(!alive)return;
-        // A plan Orbit keeps answering it can't work out is not waited on forever: after PLAN_UNREAD_MAX such answers the owner sends the fees.
-        const why=planReadFailure(e,planUnread.current);
-        if(planUnworked(e))planUnread.current+=1;
-        planUnreadable.current=why==="unreadable";
-        setPlanFund(why==="refused"||why==="unreadable"?"fallback":"unread");
-      });
+        if(state==="ended"){endSoon.current=0;openAddress(line,late);return;}
+        if(state==="sent"||state==="not_needed"){gasSent.current=true;setPlanFund("running");return;}
+        gasUnknown.current=true;readAgain();
+      }catch(e){
+        if(!alive)return;
+        // Orbit never moves fees there, so there is nothing to stop.
+        if(refusalData(e)?.code==="unknown_network"){openAddress(line,false,false);return;}
+        readAgain(planBusy(e)||refusalData(e)?.code==="plan_changed");
+      }
+    };
+    void consoleCall<FundingPlanRead>("get_funding_plan",{}).then(plan=>{
+      if(!alive)return;
+      planUnread.current=0;setPlanSeen(plan);
+      const approved=approvedBack.current;approvedBack.current=false;
+      if(waitsForApproval(plan)){showApproval();return;}
+      if(gasByHand(plan,chain)){if(approved)setHandLine(HAND_BACK_AGAIN);openAddress(gasStepDigest(plan,chain)?PLAN_FUND_CHOSEN:undefined,gasMayStillArrive(plan,chain));return;}
+      if(gasByHandUnread(plan,chain)){void endFirst(plan,undefined);return;}
+      const gas=gasMoveState(plan,chain);
+      if(gas==="sent")gasSent.current=true;else gasUnknown.current=gas==="on_its_way";
+      if(planPaysGas(plan,chain)||gas==="sent"||gas==="on_its_way"){setPlanFund("running");return;}
+      void endFirst(plan,plan?.approved===true&&gasStepDigest(plan,chain)?PLAN_FUND_FALLBACK:undefined);
+    },e=>{
+      if(!alive)return;
+      // Orbit works a plan out only while none is saved, so a typed refusal here means no gas move was ever started.
+      // A plan Orbit keeps answering it can't work out is not waited on forever: after PLAN_UNREAD_MAX such answers the owner sends the fees.
+      const why=planReadFailure(e,planUnread.current);
+      if(planUnworked(e))planUnread.current+=1;
+      if(why==="refused"||why==="unreadable")void endFirst(null,why==="unreadable"?PLAN_FUND_UNREAD:PLAN_FUND_FALLBACK);
+      else readAgain();
+    });
     // A read dropped mid-way (the step moved on) is read again if the step comes back.
     return()=>{alive=false;setPlanFund(p=>p==="reading"?"idle":p);};
   },[fundingWait,planReadTick]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(()=>{
     if(!fundingWait||planFund!=="unread")return;
-    const t=setTimeout(()=>{setPlanFund("idle");setPlanReadTick(n=>n+1);},PLAN_RUN_EVERY_MS);
+    const t=setTimeout(()=>{setPlanFund("idle");setPlanReadTick(n=>n+1);},endSoon.current>0&&endSoon.current<=END_SOON_TRIES?END_SOON_MS:PLAN_RUN_EVERY_MS);
     return()=>clearTimeout(t);
   },[fundingWait,planFund]);
+  // Another tab may have handed the fees back: once the status no longer says the owner sends them, the plan decides, and the
+  // address goes only when the plan doesn't say so either.
+  // Each status is judged once, so the two never disagree in a loop.
+  useEffect(()=>{
+    if(!fundingWait||planFund!=="fallback"||!byHand.current||setupStatus.held||judged.current===setupStatus.data||statusSaysByHand(setupStatus.data,chain)!==false)return;
+    judged.current=setupStatus.data;
+    let alive=true;
+    void consoleCall<unknown>("get_funding_plan",{}).then(plan=>{if(alive&&!gasByHand(plan,chain))readAfresh();},()=>{/* the next status asks again */});
+    return()=>{alive=false;};
+  },[fundingWait,planFund,setupStatus.data,setupStatus.held]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Once the wallet is known the regular status doesn't say who sends the fees, so the plan itself is looked at again.
+  const [handedTick,setHandedTick]=useState(0);
+  const statusSilent=(setupStatus.data as {operator_funding?:{chain?:string}|null}|null)?.operator_funding?.chain!==chain;
+  useEffect(()=>{
+    if(!fundingWait||planFund!=="fallback"||!byHand.current||!statusSilent)return;
+    let alive=true;
+    const t=setTimeout(()=>void consoleCall<unknown>("get_funding_plan",{}).then(plan=>{if(!alive)return;if(handedBack(plan,chain))readAfresh();else setHandedTick(n=>n+1);},()=>{if(alive)setHandedTick(n=>n+1);}),PLAN_RUN_EVERY_MS);
+    return()=>{alive=false;clearTimeout(t);};
+  },[fundingWait,planFund,statusSilent,handedTick]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** The owner's press on the way back: Orbit looks at the wallet again and prepares a plan for what is missing. Nothing is
+   *  sent before that plan is approved. */
+  const handBack=async()=>{
+    if(handing==="busy")return;
+    const current=sameWait();
+    setHanding("busy");setHandLine(null);
+    const r=await askHandBack(chain,rail?.operator);
+    if(!current())return;
+    setHanding("idle");
+    if(r.kind==="enough"){gasSent.current=true;gasUnknown.current=false;planTries.current=0;waitSince.current=null;setPlanFund("running");recheck();}
+    else if(r.kind==="line")setHandLine(r.line);
+    else if(r.kind==="approve"){setPlanSeen(r.plan);showApproval();}
+    else readAfresh();
+  };
+  /** The owner's press for a new plan with today's costs; it ends the approval in force. */
+  const newPlan=async()=>{
+    if(handing==="busy"||ending==="busy")return;
+    const current=sameWait();
+    setHanding("busy");setHandLine(null);
+    askingNew.current=true;
+    let r:Awaited<ReturnType<typeof askNewPlan>>;
+    try{r=await askNewPlan(lowerWait);}finally{askingNew.current=false;}
+    if(!current())return;
+    setHanding("idle");
+    if(r.kind==="line")setHandLine(r.line);
+    else if(r.kind==="approve"){setPlanSeen(r.plan);setLowerWait(null);showApproval();}
+    else readAfresh();
+  };
+  const approvalChecked=async(current:()=>boolean)=>{const r=await readAfterLost((planSeen as FundingPlan).digest);if(!current())return;if(r.same)setHandLine(r.line);else{setHandLine(null);readAfresh();}};
+  const checkApproval=async()=>{if(handing==="busy")return;const current=sameWait();setHanding("busy");try{await approvalChecked(current);}finally{if(current())setHanding("idle");}};
+  const approveBack=async()=>{
+    if(handing==="busy")return;
+    const current=sameWait();
+    setHanding("busy");setHandLine(null);
+    try{await postApproval((planSeen as FundingPlan).digest);if(!current())return;approvedBack.current=true;readAfresh();}
+    catch(e){
+      if(!current())return;
+      setHandLine(approvalFailedLine(e));
+      if(approvalFailedLine(e)===APPROVAL_UNCONFIRMED){await approvalChecked(current);return;}
+      // The plan changed, ran out, or was approved from another tab: what Orbit says now is what counts.
+      void consoleCall<unknown>("get_funding_plan",{}).then(plan=>{if(!current())return;if(waitsForApproval(plan))setPlanSeen(plan);else readAfresh();},()=>{/* the card stays */});
+    }finally{if(current())setHanding("idle");}
+  };
   useEffect(()=>{
     if(!fundingWait||planFund!=="running")return;
     let alive=true;let timer:ReturnType<typeof setTimeout>|undefined;
     const later=()=>{timer=setTimeout(()=>setPlanTick(n=>n+1),PLAN_RUN_EVERY_MS);};
     // The gas is on its way: read the step again on the same schedule; never run the plan again for it.
     if(gasSent.current){recheck();later();return()=>{alive=false;clearTimeout(timer);};}
-    if(planTries.current>=PLAN_RUN_MAX){setPlanFund("fallback");return;}
+    // The owner is asked to pay only once Orbit says that nothing went out or that it failed. While that is unknown, or the
+    // move is on its way, the page keeps asking Orbit instead.
+    const askOwner=(plan:unknown)=>{
+      if(askingNew.current){later();return;}
+      const gas=gasMoveState(plan,chain);
+      const wait=(sent:boolean)=>{if(sent)gasSent.current=true;else{gasUnknown.current=true;setSourceShort(null);}recheck();later();};
+      if(gas!=="nothing_out"){wait(gas==="sent");return;}
+      if(gasByHand(plan,chain)){setPlanSeen(plan);openAddress(PLAN_FUND_CHOSEN,gasMayStillArrive(plan,chain));return;}
+      void endTransfer(plan).then(({state,late})=>{
+        if(!alive)return;
+        if(state==="ended"){setPlanSeen(plan);openAddress(PLAN_FUND_FALLBACK,late);}else wait(state==="sent"||state==="not_needed");
+      },()=>{if(alive)wait(false);});
+    };
+    const readThen=(next:(plan:unknown)=>void)=>void consoleCall<unknown>("get_funding_plan",{}).then(plan=>{if(alive)next(plan);},()=>{if(!alive)return;gasUnknown.current=true;setSourceShort(null);recheck();later();});
+    if(planTries.current>=PLAN_RUN_MAX&&!gasUnknown.current&&!priceMissing.current){readThen(askOwner);return()=>{alive=false;clearTimeout(timer);};}
     planTries.current+=1;
     void consoleCall<unknown>("run_funding_plan",{}).then(reply=>{
       if(!alive)return;
+      // A new plan took this one's place while it waited: it is shown for approval, and nothing is stopped or asked for.
+      if(waitsForApproval(reply)){setPlanSeen(reply);setLowerWait(null);showApproval();return;}
       const outcome=planRunOutcome(reply,chain,"gas_route");
-      if(outcome==="ended"||outcome==="line_failed"){setPlanFund("fallback");return;}
+      const lower=outcome==="continue"&&lowerFeesOn(reply,chain);
+      noteLowerFees(reply,chain);setLowerWait(lower?reply:null);
+      // A check while costs are above the plan is not a try.
+      if(lower){planTries.current-=1;gasUnknown.current=false;priceMissing.current=false;waitSince.current=Date.now();setSourceShort(null);recheck();later();return;}
+      if(outcome==="ended"||outcome==="line_failed"){askOwner(reply);return;}
+      gasUnknown.current=gasMoveState(reply,chain)==="on_its_way";
       // While the plan's Safe-paid top-up on Base is still open the gas move waits for it; that run is not a try.
       if(outcome==="continue"&&planTopUpOpen(reply)){
        topUpSince.current??=Date.now();
        if(Date.now()-topUpSince.current<PLAN_TOP_UP_PATIENCE_MS)planTries.current-=1;
       }
       // While the owner adds gas on the source network the plan only waits for it; those runs are not tries.
-      const short=outcome==="continue"?planSourceShort(reply,chain):null;
+      // Not while the plan's own top-up there is still open: that brings them, and the owner would pay as well.
+      const short=outcome==="continue"&&!planTopUpOpen(reply)?planSourceShort(reply,chain):null;
       setSourceShort(short);
       if(short){shortSince.current??=Date.now();if(Date.now()-shortSince.current<PLAN_TOP_UP_PATIENCE_MS)planTries.current-=1;}
       else shortSince.current=null;
       if(outcome==="sent")gasSent.current=true;
-      recheck();later();
-    },e=>{if(!alive)return;if(planBusy(e))later();else setPlanFund("fallback");});
+      if(outcome!=="continue"||planTopUpOpen(reply)||gasUnknown.current||short){priceMissing.current=false;recheck();later();return;}
+      // Nor is a run that only found no price.
+      void askPriceWait(chain,integration?.scope?.safe??integration?.sourceSafe).then(missing=>{
+        if(!alive)return;
+        priceMissing.current=missing;if(missing)planTries.current-=1;
+        recheck();later();
+      });
+    },e=>{if(!alive)return;if(planBusy(e)){later();return;}
+      priceMissing.current=false;
+      // No answer doesn't mean nothing went out: Orbit's saved plan says. A move still waiting there is tried again.
+      readThen(plan=>{const gas=gasMoveState(plan,chain);if(gas==="nothing_out"&&planPaysGas(plan as FundingPlanRead,chain)){gasUnknown.current=false;recheck();later();}else askOwner(plan);});});
     return()=>{alive=false;clearTimeout(timer);};
   },[fundingWait,planFund,planTick]); // eslint-disable-line react-hooks/exhaustive-deps
   // When the automatic run (create → proposer → handover) finishes in front of the owner, the list first shows
@@ -1110,7 +1361,8 @@ export function LiveWizard({
     safeKey:approvalRoute==='safe_service'&&!rail?.complete&&!batchPrerequisites?.execution_confirmed&&(runFault==='rate_limited'||runFault==='monthly_quota'),
   };
   useEffect(()=>{integration?.onUtilities?.(utilities);},[utilities.rpc,utilities.safeKey,integration?.onUtilities]); // eslint-disable-line react-hooks/exhaustive-deps
-  const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,canContinueModule,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,preparationRetry,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,askMarkets,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
+  const live:LiveSetupContext={limitsFirst:limitsSignedAlone(active,batchPrerequisites),limitsForm:{why:batchPrerequisites?.mandate_why??LIMITS_WHY_DEFAULT,presets,chainId:network?.chain_id},paidAccessWait:paidWait,status:setupStatus.data,rail,readiness:batchPrerequisites,running,canRun,canContinueModule,registrationUnknown:!!registrationUnknown,awaitingConfirmation,runError,runErrorLine,runWait:shownWait,stopped:!!shownStop&&!awaitingConfirmation,preparationError,preparationCause,preparationRetry,runFault,reviewedGas,reviewedAllowlist,run:runFromUser,runAuto:run,askMarkets,recheck,checkRequestStatus,backToPackages,retryCarryOver:()=>{carryOverTries.current=0;carryOverAsked.current=null;setCarryOverTick(n=>n+1);}};
+  if (secondRead && rail) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail}><QuietChecking chain={chain}/></SetupSitting>;
   // With a last good answer the screen stays (its own reads say quietly that they're checking again).
   if (rail && ((setupStatus.error && (!setupStatus.data || awaitingScopeStatus)) || recovery?.error)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail}>
     <Trouble stop="setup-status-error" headline="Setup status could not be read."
@@ -1155,7 +1407,7 @@ export function LiveWizard({
   );
   // When setup re-keys mid-run (the new wallet is adopted), the next view starts from the list the owner was
   // watching instead of flashing "Checking your setup". Display only; nothing acts on it until Orbit is read again.
-  const cachedRail = env === null ? shownRail.get(chain) : undefined;
+  const cachedRail = env === null && !secondRead ? shownRail.get(chain) : undefined;
   const cachedActive = cachedRail?.stages.find(s => s.id === cachedRail.current_stage_id);
   if (env === null && cachedRail && cachedActive && [...WALLET_RUN_STAGES, 'module_deployed'].includes(cachedActive.id)) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={cachedRail} phase="Create">
     <section className="wz-stop wz-working" data-stop="working" data-cached="">
@@ -1178,7 +1430,8 @@ export function LiveWizard({
     <h2 className="wz-h">Ownership transfer did not go through.</h2>
     <p className="wz-lede" role="status">The transaction was mined and reverted, so who controls your wallet did not change. Nothing else was sent.</p>
     {batchPrerequisites?.handoff?.tx_hash&&<dl className="wz-kv"><div><dt>Transaction</dt><dd className="wz-mono">{batchPrerequisites.handoff.tx_hash}</dd></div></dl>}
-    {runError&&<Trouble sentence="The transfer did not go through. Nothing was sent twice."/>}
+    {runError&&<Trouble sentence={runErrorWords??(runLost?STEP_UNCONFIRMED:"The transfer did not go through. Nothing was sent twice.")}/>}
+    {saidHere&&<Trouble sentence={saidHere}/>}
     <button className="wz-primary" disabled={running||awaitingConfirmation||!!runError} onClick={()=>void run(true)}>{running?"Sending…":"Try the transfer again"}</button>
     <button className="wz-ghost" disabled={checkingRequest} onClick={()=>void checkRequestStatus()}>Check status</button>
   </section></SetupSitting>;
@@ -1319,11 +1572,13 @@ export function LiveWizard({
       <h2 className="wz-h">Finish your local setup.</h2>
       <p className="wz-lede">Your transaction is confirmed.</p>
       <p className="wz-small">Activate your reviewed instructions, then check your protection wallet and start protection. If needed, your fee top-ups fund your protection wallet.</p>
-      {runError && <Trouble sentence="Setup stopped before finishing. Check the current status before continuing." primary={{label: "Check status", onClick: () => void checkRequestStatus(), disabled: checkingRequest}}/>}
+      {/* Orbit can’t tell which of two setups ran, and asking again won’t change that: only its words. */}
+      {runError && <Trouble sentence={runErrorLine} primary={runErrorCode === "which_setup_ran_unknown" ? undefined : {label: "Check status", onClick: () => void checkRequestStatus(), disabled: checkingRequest}}/>}
       {awaitingConfirmation && !runError && <p className="wz-small" role="status">{confirmingCopy("waiting")}</p>}
       {awaitingConfirmation && confirmCheckFailed && <p className="wz-small" role="status">The check couldn’t finish. Your transaction is still being confirmed; check again in a moment.</p>}
       {droppedSend && !runError && <p className="wz-small" role="status">{confirmingCopy(lastRun?.send_replaced ? "replaced" : "gone")}</p>}
-      {!runError && <button className="wz-primary" disabled={running || awaitingConfirmation} onClick={() => void run(true)}>{running ? "Verifying and activating…" : "Finish setup"}</button>}
+      {saidHere && <Trouble sentence={saidHere}/>}
+      {!runError && <button className="wz-primary" disabled={running || awaitingConfirmation} onClick={() => void run(true)}>{running ? "Verifying and activating…" : saidHere ? "Try again" : "Finish setup"}</button>}
       {!running && !runError && awaitingConfirmation && <button className="wz-ghost" disabled={checkingRequest} onClick={() => void checkRequestStatus()}>Check status</button>}
 
     </section>
@@ -1339,19 +1594,21 @@ export function LiveWizard({
     const unknownReason = !running && !runError && protection?.status === "unknown" ? protection.reason?.trim() || null : null;
     const headline = running ? "Checking protection." : unknownReason ?? protectionHeadline(protection?.status);
     const sentence = running ? "Checking your protection wallet and protection. This page updates by itself."
-      : runError ? (protection?.status === "needs_funding" ? "The transfer to your protection wallet was refused before sending. Nothing was sent." : "That step did not complete. Nothing was sent twice.")
+      : runError ? runErrorWords ?? (runLost ? STEP_UNCONFIRMED : protection?.status === "needs_funding" ? "The transfer to your protection wallet was refused before sending. Nothing was sent." : "That step did not complete. Nothing was sent twice.")
       : protection?.reason ?? "Checking protection status…";
     return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase="Protect">
     <section className="wz-stop" data-stop="protection" data-protection-status={protection?.status}>
       <h2 className="wz-h">{headline}</h2>
       {!unknownReason && <p className="wz-lede" role={runError ? "alert" : "status"}>{sentence}</p>}
+      {/* Adding the fees keeps its own button words: it says what the press sends. */}
+      {saidHere && canRun && <Trouble sentence={saidHere}/>}
       {protection?.status === "unsupported_host" || protection?.status === "watchdog_stuck"
         ? <button className="wz-primary" onClick={onManage ?? onConsole}>Open console</button>
         : canRun && !runError
-          ? <button className="wz-primary" disabled={running || awaitingConfirmation} onClick={() => void run(true)}>{protection?.status === "needs_funding" ? "Fund the protection wallet" : "Turn on protection"}</button>
+          ? <button className="wz-primary" disabled={running || awaitingConfirmation} onClick={() => void run(true)}>{protection?.status === "needs_funding" ? "Fund the protection wallet" : saidHere ? "Try again" : "Turn on protection"}</button>
           : <button className="wz-primary" disabled={checkingRequest || running} onClick={() => void checkRequestStatus()}>{runError ? "Try again" : "Check again"}</button>}
       {runError && canRun && <button className="wz-ghost" disabled={checkingRequest || running} onClick={() => void checkRequestStatus()}>Check again</button>}
-      {runError && protection?.status === "needs_funding" && protection.guardian?.address && <p className="wz-small">Or send the network fees yourself to the protection wallet below.</p>}
+      {runError && !runLost && protection?.status === "needs_funding" && protection.guardian?.address && <p className="wz-small">Or send the network fees yourself to the protection wallet below.</p>}
       {protection?.guardian?.address && <section aria-label="Protection wallet">
         <dl className="wz-kv"><div><dt>Network</dt><dd>{chainDisplayName(protection.chain)}</dd></div>
           <div><dt>Address</dt><dd><Address value={protection.guardian.address} label="Protection wallet" chain={protection.chain}/></dd></div></dl>
@@ -1362,7 +1619,7 @@ export function LiveWizard({
   }
   if (env.outcome === "rail" && ((active?.id.startsWith("batch") && (registrationUnknown || !batchPrerequisites || !batchPrerequisites.can_generate)) || (needsPackagePreparation&&!limitsAlone))) return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={batchPrerequisites?.credential_payment?.notice} rail={rail} phase={active?.id.startsWith("batch")?"Approve":"Packages"}>
     <PreparePackages readiness={batchPrerequisites} registrationUnknown={registrationUnknown} running={running} canRun={canRun}
-      preparationError={preparationError} preparationCause={preparationCause} paidWait={paidWait} awaitingConfirmation={awaitingConfirmation} runError={runError}
+      preparationError={preparationError} preparationCause={preparationCause} paidWait={paidWait} awaitingConfirmation={awaitingConfirmation} runError={runError} runErrorLine={runErrorLine} runWait={saidHere} runAgainHelps={againHelps}
       onRun={()=>void run(true)} onCheck={()=>void checkRequestStatus()} checkingRequest={checkingRequest} onBack={backToPackages}/>
   </SetupSitting>;
   // A configuration-only network approves through the batch panel
@@ -1375,13 +1632,27 @@ export function LiveWizard({
       <BatchPanel safe={batchPrerequisites.machine} embedded />
     </section>
   </SetupSitting>;
-  if(rail&&active&&longWait)return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create"><Trouble sentence={PLAN_WAIT_LONG} primary={{label:"Check again",onClick:()=>{waitSince.current=Date.now();recheck();setPlanReadTick(n=>n+1);setPlanTick(n=>n+1);}}}/></SetupSitting>;
-  if(rail&&active&&fundingWait&&(planFund==="reading"||planFund==="running"||planFund==="unread"))return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Create">
+  // The agent's gas is still being arranged here, and may end on the send screen: the step bar says Fund, so it never goes back.
+  if(rail&&active&&(longWait||priceLong))return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Fund"><Trouble sentence={PLAN_WAIT_LONG} primary={{label:"Check again",onClick:()=>{waitSince.current=Date.now();setEnding("idle");recheck();setPlanReadTick(n=>n+1);setPlanTick(n=>n+1);}}}>
+    {priceLong&&<div data-second-way=""><p className="wz-small wz-muted">{PRICE_SECOND_WAY} <button type="button" className="wz-text-link" disabled={ending==="busy"} onClick={()=>void sendMyself()}>{ending==="busy"?"Stopping Orbit’s transfer…":"Send them myself"}</button></p>
+      {ending==="failed"&&<p className="wz-small" role="alert">{PRICE_SECOND_WAY_FAILED}</p>}</div>}
+  </Trouble></SetupSitting>;
+  // The fees are handed back to Orbit, but only the owner's approval of this plan does it; a reload comes straight here.
+  if(rail&&active&&fundingWait&&planFund==="approve")return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Fund">
+    <section className="wz-stop" data-stop="hand-back">
+      <HandBackApproval plan={planSeen as FundingPlan} chain={chain} busy={handing==="busy"} line={handLine} onApprove={()=>void approveBack()} onRefresh={readAfresh} onReadAgain={()=>void checkApproval()} ending={ending} onSendMyself={()=>void sendMyself()}/>
+    </section>
+  </SetupSitting>;
+  // Not read yet counts as well: the address never shows, not even for a moment, before Orbit has answered.
+  if(rail&&active&&fundingWait&&(planFund==="idle"||planFund==="reading"||planFund==="running"||planFund==="unread"))return <SetupSitting checking={setupStatus.held} credentialPaymentNotice={null} rail={rail} phase="Fund">
     <section className="wz-stop wz-working" data-stop="plan-funding">
       {/* A short source brings its own fee panel heading; one heading per screen. */}
       {!sourceShort&&<h2 className="wz-h">{`Setting up ${chainDisplayName(chain)}.`}</h2>}
       {sourceShort?<SourceShortFund funding={sourceShort} to={chainDisplayName(chain)}/>
-       :<p className="wz-lede" role="status">{RUNNING_LEDE}</p>}
+       :<p className="wz-lede" role="status">{lowerFeesWords(lowerWait)??(priceWait?PLAN_PRICE_WAIT:RUNNING_LEDE)}</p>}
+      {lowerWait!==null&&!sourceShort&&<><NewPlanOffer busy={handing==="busy"||ending==="busy"} line={handLine} onPress={()=>void newPlan()}/>
+        <p className="wz-small wz-muted">{PRICE_SECOND_WAY} <button type="button" className="wz-text-link" disabled={ending==="busy"||handing==="busy"} onClick={()=>void sendMyself()}>{ending==="busy"?"Stopping Orbit’s transfer…":"Send them myself"}</button></p>
+        {ending==="failed"&&<p className="wz-small" role="alert">{PRICE_SECOND_WAY_FAILED}</p>}</>}
       <PreparationProgress stage={active} stages={rail.stages} running packageAccess={packageAccessRow} />
     </section>
   </SetupSitting>;
@@ -1415,14 +1686,15 @@ export function LiveWizard({
       onConfigure={onConfigure}
       requiresSetupPlan={network?.requires_setup_plan}
       addedNetwork={integration?.addedNetwork}
-      fundNote={planFund === "fallback" ? (planUnreadable.current ? PLAN_FUND_UNREAD : PLAN_FUND_FALLBACK) : undefined}
+      fundNote={planFund === "fallback" ? fundLine.current : undefined}
+      fundBelow={planFund === "fallback" && byHand.current ? <HandBack besides={openBesides(planSeen,chain)} busy={handing==="busy"} line={handLine} onPress={()=>void handBack()}/> : undefined}
       onSubmitInputs={env.outcome === "rail" ? submitInputs : undefined}
       runControl={<>
         {stopCard}
         {runError && (connectionTrouble(runErrorCode, chainDisplayName(chain))
           ? <Trouble sentence={connectionTrouble(runErrorCode, chainDisplayName(chain))!.sentence} note={connectionTrouble(runErrorCode, chainDisplayName(chain))!.note}
             primary={{label: "Check again", onClick: () => void checkRequestStatus(), disabled: checkingRequest}}/>
-          : <Trouble sentence="Setup stopped before finishing. Check the current status before continuing."
+          : <Trouble sentence={startLost ? START_LOST : runErrorLine}
           primary={{label: "Check status", onClick: () => void checkRequestStatus(), disabled: checkingRequest}}/>)}
         {awaitingConfirmation && <p className="wz-small" role="status">{confirmingCopy("waiting")}</p>}
       {awaitingConfirmation && confirmCheckFailed && <p className="wz-small" role="status">The check couldn’t finish. Your transaction is still being confirmed; check again in a moment.</p>}
@@ -1435,7 +1707,8 @@ export function LiveWizard({
               : {label: "Check again", onClick: () => void checkSend(), disabled: sendCheckResult === "checking"}}/>
           : <div className="wz-run-control">
           {!startsSetup && <p className="wz-small wz-muted">Network fees are paid from your agent’s wallet.</p>}
-          <button className="wz-primary" onClick={() => void runFromUser()}>{startsSetup ? "Start Orbit setup" : "Continue setup"}</button>
+          {shownWait ? <Trouble sentence={shownWait}/> : startLost && <Trouble sentence={START_LOST_AGAIN}/>}
+          <button className="wz-primary" onClick={() => void runFromUser()}>{shownWait ? "Try again" : startsSetup ? "Start Orbit setup" : "Continue setup"}</button>
         </div>)}
       </>}
     /></StatusSource.Provider>
@@ -1472,6 +1745,7 @@ export function RailView({
   addedNetwork,
   chainId,
   fundNote,
+  fundBelow,
   owners,
   received,
 }: {
@@ -1481,6 +1755,8 @@ export function RailView({
   state: WizardState | null;
   /** See Screen. */
   fundNote?: string;
+  /** Below the address: the way back to Orbit sending the fees. */
+  fundBelow?: ReactNode;
   /** The setup network's chain id, for the care level's wait. */
   chainId?: number;
   /** Set when this setup adds a network to an existing Safe. */
@@ -1556,6 +1832,7 @@ export function RailView({
               owners={owners}
               received={received}
               fundNote={fundNote}
+              fundBelow={fundBelow}
               onCeremonies={onCeremonies}
               paymentModes={state?.payment_modes ?? []}
               presets={presets}

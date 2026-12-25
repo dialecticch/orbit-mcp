@@ -835,6 +835,21 @@ async fn a_lone_stuck_fork_source_is_measured_against_every_reference() {
     assert_eq!(heads.highest().map(|s| s.block), Some(BLOCK));
 }
 
+/// A first reference that fails or stays busy is no confirmation: the second is asked, and its
+/// agreement counts.
+#[tokio::test]
+async fn a_second_reference_confirms_when_the_first_cannot_be_used() {
+    for unusable in [status(502), busy()] {
+        let second = honest();
+        let facts = check(honest(), vec![unusable.clone(), second.clone()])
+            .await
+            .unwrap();
+        assert_eq!(facts.price(MODULE, ACCT, TOKEN), Some(U256::from(7)));
+        assert!(unusable.lock().unwrap().requests > 0, "asked first");
+        assert!(second.lock().unwrap().requests > 0, "then the second");
+    }
+}
+
 /// The first reference answers unusably, the second proves a difference, all
 /// within the one shared bound: refused as a contradiction.
 #[tokio::test]

@@ -8,9 +8,11 @@
 //! |---|---|---|
 //! | owner bearer token | `owner.token_file` (one line) | file EXCLUDED, manifest records it |
 //! | keystores | `<state>/keystore/*.json` (encrypted, but ciphertext+params are still key material) | EXCLUDED |
+//! | signed setup approvals | `<state>/setup-sends/*.json` | EXCLUDED |
 //! | passphrase files | anything the config's `passphrase_file` names | EXCLUDED |
 //! | curator/feed API keys | `packages/registry` JSON `api_key` fields | field REDACTED in place |
 //! | credential-bearing RPC URLs | config + any text file (`?apikey=`, `/v2/<key>`, `user:pass@`) | value REDACTED via `redact::url` |
+//! | signed transactions | `raw` and `signed_raw`, at any depth, in any text file | value REDACTED |
 //! | hex private keys / long opaque tokens | any text file | value REDACTED by pattern |
 //!
 //! Everything else (audit log, index db metadata, mandates, rootfiles,
@@ -150,10 +152,68 @@ fn redact_urls_anywhere(line: &str) -> (String, usize) {
     (cleaned, count)
 }
 
+/// Takes the values of `raw` and `signed_raw` out: where Orbit keeps a signed transaction. One that
+/// hasn't gone out yet could be sent by whoever reads it. Works on the text, so it also reaches JSON
+/// kept as a string inside JSON, at any depth, and a file that doesn't parse. An object as the value
+/// stays, and what is inside it is searched in turn.
+fn drop_signed_bytes(text: &str) -> (String, usize) {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut kept, mut at, mut count) = (0, 0, 0);
+    while let Some(found) = text[at..].find("raw") {
+        let name = at + found;
+        let end = name + "raw".len();
+        at = end;
+        let start = if text[..name].ends_with("signed_") {
+            name - "signed_".len()
+        } else {
+            name
+        };
+        // The name stands between two quotes with the same number of backslashes before each.
+        let slashes = b[end..].iter().take_while(|c| **c == b'\\').count();
+        let quote = format!("{}\"", "\\".repeat(slashes));
+        if !text[end..].starts_with(&quote) || !text[..start].ends_with(&quote) {
+            continue;
+        }
+        let gap = |from: usize| {
+            from + b[from..]
+                .iter()
+                .take_while(|c| c.is_ascii_whitespace())
+                .count()
+        };
+        let colon = gap(end + quote.len());
+        if b.get(colon) != Some(&b':') {
+            continue;
+        }
+        let value = gap(colon + 1);
+        let rest = &text[value..];
+        let length = if let Some(inside) = rest.strip_prefix(&quote) {
+            inside
+                .find(&quote)
+                .map_or(rest.len(), |n| n + 2 * quote.len())
+        } else if rest.starts_with('[') {
+            rest.find(']').map_or(rest.len(), |n| n + 1)
+        } else if rest.starts_with('{') || rest.starts_with("null") {
+            continue;
+        } else {
+            rest.find([',', '}', '\n']).unwrap_or(rest.len())
+        };
+        out.push_str(&text[kept..value]);
+        out.push_str(&quote);
+        out.push_str(crate::redact::MARK);
+        out.push_str(&quote);
+        kept = value + length;
+        at = kept;
+        count += 1;
+    }
+    out.push_str(&text[kept..]);
+    (out, count)
+}
+
 /// Redact one text blob. Returns (redacted text, redaction count).
 pub fn redact_text(raw: &str) -> (String, usize) {
+    let (raw, mut count) = drop_signed_bytes(raw);
     let mut out = String::with_capacity(raw.len());
-    let mut count = 0usize;
     for line in raw.lines() {
         let (url_pass, url_hits) = redact_urls_anywhere(line);
         count += url_hits;
@@ -196,6 +256,10 @@ fn excluded_reason(state_dir: &Path, path: &Path, head: &[u8]) -> Option<String>
     // material even without the passphrase.
     if path.starts_with(state_dir.join("keystore")) {
         return Some("keystore material (encrypted, still key material)".into());
+    }
+    // The signed bytes hold the owner's approval of one setup.
+    if path.starts_with(state_dir.join("setup-sends")) {
+        return Some("a signed setup approval".into());
     }
     // Curator feed credentials are excluded entirely, not redacted in place:
     // the file has no diagnostic value, and the manifest's exclusion line

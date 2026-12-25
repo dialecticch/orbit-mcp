@@ -242,3 +242,67 @@ async fn names_that_answer_are_not_read_again() {
     assert_eq!(names_read_twice(&tokens, read).await.len(), 2);
     assert_eq!(asked.lock().unwrap().len(), 2);
 }
+
+/// The four refusals agents met in one day (a quote, two prices and a bridge) all took this way:
+/// "USDC" on a network where one other token's name failed once. Over a real connection to a
+/// stand-in network: refused only when that name fails again.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn usdc_is_found_by_name_when_another_name_failed_once() {
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+    for (failures, found) in [(1usize, true), (99, false)] {
+        // The token whose name fails, and how often it was asked for.
+        let failing = Arc::new(Mutex::new((None::<String>, 0usize)));
+        let state = failing.clone();
+        let reply = move |req: &Value| -> Value {
+            let result = match req["method"].as_str().unwrap() {
+                "eth_chainId" => json!("0x1"),
+                "eth_getCode" => json!("0x6001"),
+                "eth_call" => {
+                    let to = req["params"][0]["to"].as_str().unwrap().to_lowercase();
+                    let mut f = state.lock().unwrap();
+                    if f.0.get_or_insert_with(|| to.clone()) == &to {
+                        f.1 += 1;
+                        if f.1 <= failures {
+                            return json!({"jsonrpc": "2.0", "id": req["id"],
+                                          "error": {"code": -32603, "message": "try later"}});
+                        }
+                    }
+                    let name = format!("T{}", &to[to.len() - 6..]);
+                    let bytes = alloy::sol_types::SolValue::abi_encode(&name);
+                    json!(alloy::primitives::hex::encode_prefixed(bytes))
+                }
+                other => panic!("not expected: {other}"),
+            };
+            json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+        };
+        let app = axum::Router::new().fallback(move |axum::Json(body): axum::Json<Value>| {
+            let answer = match body.as_array() {
+                Some(many) => Value::Array(many.iter().map(&reply).collect()),
+                None => reply(&body),
+            };
+            async move { axum::Json(answer) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let svc = crate::tools::tests::offline_service_with(dir.path(), |s| {
+            let one = crate::settings::Endpoints::One(url);
+            s.rpc_urls.insert("mainnet".into(), one);
+        })
+        .await;
+        let got = svc.token_arg("USDC", "mainnet", &["demo".into()]).await;
+        assert!(failing.lock().unwrap().1 >= 2, "asked again");
+        match got {
+            Ok(address) => {
+                assert!(found);
+                let known = crate::erc20_allowlist::known_tokens(1);
+                assert!(known.contains(&(address, "USDC")), "{address}");
+            }
+            Err(e) => assert!(!found && e.contains("read the name of every token"), "{e}"),
+        }
+        server.abort();
+    }
+}

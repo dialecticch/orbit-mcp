@@ -474,7 +474,18 @@ fn write_cycle(
     crate::perms::write_private(
         &directory(state).join("cycle.json"),
         &serde_json::to_vec(&cycle)?,
-    )
+    )?;
+    // A read-only build restarts nothing, so no restart waits for its report.
+    #[cfg(feature = "write")]
+    crate::watchdog_restart::progress::reported(
+        state,
+        &crate::single_instance::ProcessStamp {
+            pid: cycle.pid,
+            start: cycle.process_start,
+        },
+        &cycle.config_digest,
+    );
+    Ok(())
 }
 pub fn load(state: &Path) -> Option<Cycle> {
     serde_json::from_slice(&std::fs::read(directory(state).join("cycle.json")).ok()?).ok()

@@ -1,6 +1,6 @@
 //! Installed Hyperliquid markets and capabilities, attributed to the observed root.
 use super::{Service, json_pretty};
-use alloy::{primitives::B256, providers::Provider};
+use alloy::primitives::B256;
 use rmcp::{
     ErrorData as McpError,
     handler::server::wrapper::Parameters,
@@ -77,7 +77,11 @@ impl Service {
         let providers = self.providers();
         let provider = providers.get(&cfg.chain).map_err(error)?;
         let root = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            if provider.get_chain_id().await.map_err(error)? != 999 {
+            if crate::chain::read_cache::chain_id(provider)
+                .await
+                .map_err(error)?
+                != 999
+            {
                 return Err(error("HyperEVM mainnet chain identity mismatch"));
             }
             crate::instructions::verify::fetch_onchain_root(&provider, cfg.module)
@@ -368,7 +372,7 @@ impl Service {
         let providers = self.providers();
         if let Ok(provider) = providers.get(&cfg.chain) {
             let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                if Some(provider.get_chain_id().await.ok()?) != chain_id {
+                if Some(crate::chain::read_cache::chain_id(provider).await.ok()?) != chain_id {
                     return None;
                 }
                 crate::instructions::verify::fetch_onchain_root(&provider, cfg.module)

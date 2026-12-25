@@ -24,6 +24,8 @@ struct Chain {
     mark: Option<u64>,
     /// The position read: (szi, isolatedRawUsd, isIsolated); a cross long of 100 when unset.
     core_position: Option<(i64, i64, bool)>,
+    /// The position read answers with an error that is no node's trouble.
+    position_fail: bool,
     /// The account summary (accountValue, marginUsed, ntlPos, rawUsd).
     margin: Option<(i64, u64, u64, i64)>,
     /// Addresses with no contract code at the pinned block.
@@ -171,8 +173,18 @@ async fn harness() -> Harness {
                                 onlyIsolated: false,
                             }
                             .abi_encode()
+                        } else if hex.ends_with("080b") {
+                            super::SpotInfo {
+                                name: c.market.into(),
+                                tokens: [150, 0],
+                            }
+                            .abi_encode()
                         } else if hex.ends_with("0806") || hex.ends_with("0807") {
                             c.mark.unwrap_or(1_000_000).abi_encode()
+                        } else if hex.ends_with("0813") && c.position_fail {
+                            return Json(
+                                json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"header not found"}}),
+                            );
                         } else if hex.ends_with("0813") {
                             let (szi, raw, isolated) = c.core_position.unwrap_or((100, 0, false));
                             Position {
@@ -1453,6 +1465,7 @@ async fn a_reduce_only_close_after_a_failed_reading_pause_clears_and_passes() {
         &[safe],
         Default::default(),
         true,
+        false,
     )
     .await
     .unwrap();

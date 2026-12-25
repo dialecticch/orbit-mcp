@@ -84,6 +84,7 @@ async fn a_base_data_fee_rise_within_the_line_fee_cap_keeps_it() {
         gas_price: Some(ceiling),
         fee_budget: Some(fee),
         bid: None,
+        replaces: None,
     };
     f.rpc.lock().unwrap().l1_fee = l1 + l1 / U256::from(100u64);
     let plan = prepare_within(&f.ctx, &f.identity, line).await.unwrap();

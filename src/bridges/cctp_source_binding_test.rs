@@ -107,7 +107,14 @@ fn actual_source_receipt_requires_one_fully_matching_burn() {
             unique_source_burn(&pending, &[burns[0].clone(), other.clone()]).is_ok(),
             "{field}"
         );
-        assert!(unique_source_burn(&pending, &[other]).is_err(), "{field}");
+        // Everything but the claimer is ours: this transfer, noted as one Orbit can't claim. Two
+        // of them are as ambiguous as two open ones.
+        if field == "caller" {
+            assert_eq!(unique_source_burn(&pending, &[other.clone()]), Ok(true));
+            assert!(unique_source_burn(&pending, &[other.clone(), other]).is_err());
+        } else {
+            assert!(unique_source_burn(&pending, &[other]).is_err(), "{field}");
+        }
     }
 }
 

@@ -196,6 +196,9 @@ pub struct AtRiskOp {
     /// unbounded double-count cannot be subtracted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_raw: Option<Signed>,
+    /// The funds have arrived and Orbit is still matching the arrival. For wording only.
+    #[serde(skip)]
+    pub arrived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -216,7 +219,8 @@ pub struct GlobalNav {
     /// Σ of every safe's NAV as each safe reports it, humanized and signed.
     /// `UNVERIFIABLE` when the currency rule refuses the sum.
     pub amount: String,
-    /// `amount` minus the double-count-at-risk in-flight value — the tighter
+    /// `amount` minus the double-count-at-risk in-flight value, and minus
+    /// what has already arrived anywhere else — the tighter
     /// reading, which any cap dividing by NAV must use (where a larger NAV
     /// would permit more, take the smaller number).
     ///
@@ -368,26 +372,55 @@ pub fn roll_up(
     // to prevent, one level down.
     let mut at_risk: Vec<AtRiskOp> = Vec::new();
     let mut converted: Vec<Option<Signed>> = Vec::new();
+    // Funds that arrived outside this sum have left it, although the sender's
+    // total credits them until the arrival is matched.
+    let mut arrived_elsewhere: Vec<(&str, Option<Signed>)> = Vec::new();
     for s in safes {
         for b in s.in_flight {
-            let Some(dest_safe) = by_chain_id.get(&b.dest_chain_id) else {
+            // The sender credits nothing for it any more, so there is nothing to count twice.
+            // Unless the reading summed here is older than the one that holds the money: then
+            // it goes back into the total, and stays out of the cautious one.
+            if let Some(there) = &b.counted_there {
+                if safes
+                    .iter()
+                    .any(|d| d.safe == there.machine && d.block < there.block)
+                {
+                    let value = s.decimals.and_then(|d| {
+                        Signed::parse_humanized(&there.value.humanize(d), GLOBAL_SCALE).ok()
+                    });
+                    match value {
+                        Some(v) => nav_sum = nav_sum + v,
+                        None => nav_ok = false,
+                    }
+                    arrived_elsewhere.push((b.op_id.as_str(), value));
+                }
                 continue;
-            };
-            if *dest_safe == s.safe {
-                continue; // a send to our own chain is not a cross-safe double count
+            }
+            // A send to our own chain is not a cross-safe double count.
+            let dest_safe = by_chain_id
+                .get(&b.dest_chain_id)
+                .filter(|dest| **dest != s.safe);
+            if dest_safe.is_none() && !b.arrived {
+                continue;
             }
             // A zero value on a transfer that carries an amount (no send
             // proof yet, or sent after the sender's saved reading) bounds
-            // nothing — its funds may be in both safes' totals.
+            // nothing — its funds may be in both safes' totals, or, once
+            // arrived elsewhere, still in the sender's older balances.
             let zero_with_amount = b.value_raw.is_some_and(|v| v.is_zero())
                 && b.amount_raw
                     .parse::<alloy::primitives::U256>()
                     .map_or(true, |a| !a.is_zero());
-            converted.push(match (b.value_raw, s.decimals) {
+            let value = match (b.value_raw, s.decimals) {
                 (Some(_), _) if zero_with_amount => None,
                 (Some(v), Some(d)) => Signed::parse_humanized(&v.humanize(d), GLOBAL_SCALE).ok(),
                 _ => None,
-            });
+            };
+            let Some(dest_safe) = dest_safe else {
+                arrived_elsewhere.push((b.op_id.as_str(), value));
+                continue;
+            };
+            converted.push(value);
             at_risk.push(AtRiskOp {
                 op_id: b.op_id.clone(),
                 from_safe: s.safe.to_string(),
@@ -397,6 +430,7 @@ pub fn roll_up(
                 token: b.token.clone(),
                 amount_raw: b.amount_raw.clone(),
                 value_raw: b.value_raw,
+                arrived: b.arrived,
             });
         }
     }
@@ -431,6 +465,29 @@ pub fn roll_up(
         ));
     }
 
+    // Kept apart from the double-count risk, whose ops the owner page reads as
+    // transfers into a counted wallet.
+    let arrived_amount = summable
+        .then(|| {
+            arrived_elsewhere
+                .iter()
+                .try_fold(Signed::ZERO, |sum, (_, v)| v.map(|v| sum + v))
+        })
+        .flatten();
+    let arrived_unvalued: Vec<&str> = arrived_elsewhere
+        .iter()
+        .filter(|(_, v)| v.is_none())
+        .map(|(op, _)| *op)
+        .collect();
+    if !arrived_unvalued.is_empty() {
+        warnings.push(format!(
+            "{} arrived transfer(s) could not be valued in the common basis ({}); the \
+             conservative global NAV is unverifiable — re-read with fresh=true",
+            arrived_unvalued.len(),
+            arrived_unvalued.join(", ")
+        ));
+    }
+
     let risk_humanized = risk_amount.map(|r| r.humanize(GLOBAL_SCALE));
     let nav = GlobalNav {
         amount: if nav_ok {
@@ -438,8 +495,8 @@ pub fn roll_up(
         } else {
             UNVERIFIABLE.into()
         },
-        conservative: match (nav_ok, risk_amount) {
-            (true, Some(r)) => (nav_sum - r).humanize(GLOBAL_SCALE),
+        conservative: match (nav_ok, risk_amount, arrived_amount) {
+            (true, Some(r), Some(a)) => (nav_sum - r - a).humanize(GLOBAL_SCALE),
             _ => UNVERIFIABLE.into(),
         },
         in_flight_double_count_risk: DoubleCountRisk {
@@ -579,6 +636,8 @@ mod tests {
             state: "sent".into(),
             sent_unix: 1,
             tracking_gap: None,
+            arrived: false,
+            counted_there: None,
             value_raw: value.map(|v| Signed::credit(U256::from(v.unsigned_abs()))),
         }
     }

@@ -1,7 +1,7 @@
 // Settings: one page of topics; each row is one line with its state and opens in place.
 // Rows hold today's panels where there is no new form yet; a closed row reads nothing beyond its line.
 import {useEffect,useMemo,useState,type ReactNode} from 'react';
-import {getOrbitVersion,getPortalPairings,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings,type RpcSettingsOverview,type SafeServiceSettings,type SafeSettings} from '../api';
+import {consoleCall,getOrbitVersion,getPortalPairings,getRpcSettings,getSafeServiceSettings,getSafeSettings,getWatchdogSettings,type OnboardingStatus,type RpcSettingsOverview,type SafeServiceSettings,type SafeSettings} from '../api';
 import {NetworkIcon} from '../blocks/tokenIcons';
 import {chainName} from './ChainIcon';
 import {ConfirmWallets} from './ConfirmWallets';
@@ -16,8 +16,8 @@ import {HyperliquidTransfers} from './HyperliquidTransfers';
 import type {SafeScope,SettingsItem} from './ownerNavigation';
 import {humanQuantity} from './portfolioModel';
 import {formatUnits} from 'viem';
-import {ProtectionOffCard} from './ProtectionTopUp';
-import {NOT_CONFIRMED_NOTE} from './OwnerShell';
+import {EarlierPayment,ProtectionOffCard} from './ProtectionTopUp';
+import {NOT_CONFIRMED_NOTE,walletLabels} from './OwnerShell';
 import {openSetupStep,protectionOpensSetup} from './setupDone';
 import {PairedBrowsers} from './PairedBrowsers';
 import {RpcEditor} from './SettingsPanel';
@@ -32,6 +32,8 @@ const realSafe=(s:ManagedSafe)=>!/^0x0{40}$/i.test(s.safe);
 /** How often a protection row is read again (also while on, so the row never says "Watching" next to a detail that
  *  couldn't verify it). */
 export const PROTECTION_ROWS_RECHECK_MS=10_000;
+/** How often setup's status is read again while a row says "Off" from it although the running protection answers. */
+export const PROTECTION_STATUS_RECHECK_MS=60_000;
 export function useProtection(scopes:readonly SafeScope[],refresh=0):Record<string,ProtectionState|'loading'> {
  const key=scopes.map(s=>`${s.safe}:${s.chainId}:${s.address}`).join('|');
  const [states,setStates]=useState<Record<string,ProtectionState|'loading'>>({}),[tick,setTick]=useState(0);
@@ -58,6 +60,9 @@ function useWalletSettings(scopes:readonly SafeScope[],tick:number):Record<strin
  return m;
 }
 
+const NOT_SET_UP='Not set up';
+export const UNUSED_NOT_WATCHED='This wallet isn’t set up with Orbit, so Orbit doesn’t watch it or send from it.';
+const NEEDS_FEES:{v:string;mark?:RowMark}={v:'Needs network fees',mark:'todo'};
 const PROTECTION:Record<ProtectionState|'loading',{v:string;mark?:RowMark}>={on:{v:'Watching',mark:'ok'},restart:{v:'Needs a restart',mark:'todo'},stuck:{v:'Not checking',mark:'todo'},off:{v:'Off',mark:'todo'},unverified:{v:'Couldn’t check',mark:'todo'},loading:{v:'Checking…'}};
 
 /** The row a link to an old Settings item opens. */
@@ -91,10 +96,15 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
  const [tick,setTick]=useState(0),[protectionRead,setProtectionRead]=useState(0),[hlTopUp,setHlTopUp]=useState(false);
  const statuses=useSetupStatuses([...shown]);
  const protection=useProtection(shown,protectionRead);
+ const [reread,setReread]=useState<Record<string,OnboardingStatus>>({});
+ useEffect(()=>{setReread({});},[statuses.value]);
  const wallets=useWalletSettings(shown,tick);
  const rpc=useOne<RpcSettingsOverview>(getRpcSettings,tick),key=useOne<SafeServiceSettings>(getSafeServiceSettings,tick),version=useOne(getOrbitVersion,0),paired=useOne(getPortalPairings,tick);
  const status=(sc:SafeScope)=>statuses.value?.[shown.indexOf(sc)]??null;
- const name=(sc:SafeScope)=>net(sc.chain);
+ const network=(sc:SafeScope)=>net(sc.chain);
+ // As the wallet switcher names it: the network, plus the wallet's own name when two wallets share a network.
+ const labels=useMemo(()=>walletLabels(safes,scopes),[safes,scopes]);
+ const name=(sc:SafeScope)=>labels.get(sc.safe)??network(sc);
  const settingsOf=(sc:SafeScope)=>{const v=wallets[sc.safe];return v&&v!=='failed'?v:null;};
  const rowProps=(id:string)=>({id,open:open===id,onToggle:toggle});
  const legacy=(node:ReactNode)=><div className="v-legacy">{node}</div>;
@@ -102,8 +112,9 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
  // Your wallets
  const walletRows=shown.filter(sc=>safes.some(s=>s.name===sc.safe&&realSafe(s))||!safes.length).map(sc=>{
   const notConfirmed=safes.some(x=>x.name===sc.safe&&x.ownership_not_confirmed);
-  const unfinished=!notConfirmed&&statuses.value&&openSetupStep(status(sc),sc)==='setup',s=settingsOf(sc);
-  return <Row key={sc.safe} {...rowProps(`w:${sc.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={name(sc)}/>} label={name(sc)} value={unfinished?'Setup not finished':undefined} mark={unfinished?'todo':undefined}>
+  const unused=!notConfirmed&&!!sc.notSetUp;
+  const unfinished=!notConfirmed&&!unused&&statuses.value&&openSetupStep(status(sc),sc)==='setup',s=settingsOf(sc);
+  return <Row key={sc.safe} {...rowProps(`w:${sc.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={network(sc)}/>} label={name(sc)} value={unfinished?'Setup not finished':unused?NOT_SET_UP:undefined} mark={unfinished?'todo':undefined}>
    {unfinished&&onContinueSetup&&<div className="v-fix"><Do><button type="button" className="v-btn primary" onClick={()=>onContinueSetup(sc)}>Continue setup</button></Do></div>}
    {notConfirmed?<p className="v-warnp" role="note">{NOT_CONFIRMED_NOTE}</p>:<FullAddress value={sc.address} name={`${name(sc)} wallet`} href={s?.explorer_url}/>}
   </Row>;
@@ -126,20 +137,33 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
  });
 
  // Protection
- const setupOff=statuses.value&&onContinueSetup?shown.filter(sc=>protectionOpensSetup(statuses.value,[...shown],sc)).map(sc=>sc.safe):[];
+ const read=statuses.value?.map((v,i)=>reread[shown[i]?.safe]??v)??null;
+ const setupOff=read&&onContinueSetup?shown.filter(sc=>protectionOpensSetup(read,[...shown],sc)).map(sc=>sc.safe):[];
+ // It runs, and Orbit says that only its wallet's network fees are missing: never "Off".
+ const needsFees=(safe:string)=>setupOff.includes(safe)&&protection[safe]==='on'&&read?.[shown.findIndex(s=>s.safe===safe)]?.protection?.status==='needs_funding';
+ // Turned on elsewhere, say by the agent: "Off" and its card come from an earlier status, so that wallet's is read again.
+ // The card only goes when the status says so (protection can run while its wallet still needs network fees), and a read
+ // that fails changes nothing.
+ const onButOff=setupOff.filter(s=>protection[s]==='on').join('|');
+ useEffect(()=>{if(!onButOff)return;let alive=true;
+  const again=()=>{for(const safe of onButOff.split('|'))consoleCall<OnboardingStatus>('get_onboarding_status',{safe},{fresh:true}).then(v=>{if(alive&&v)setReread(o=>({...o,[safe]:v}));},()=>{});};
+  again();const t=setInterval(again,PROTECTION_STATUS_RECHECK_MS);return()=>{alive=false;clearInterval(t);};
+ },[onButOff]);
  const protectionRows=shown.map(sc=>{
-  const st=setupOff.includes(sc.safe)?'off':protection[sc.safe]??'loading',p=PROTECTION[st];
-  return <Row key={sc.safe} {...rowProps(`p:${sc.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={name(sc)}/>} label={name(sc)} value={p.v} mark={p.mark}>
+  // Orbit doesn't watch it, and says so: "Couldn't check" would leave open whether it does.
+  if(sc.notSetUp)return <Row key={sc.safe} {...rowProps(`p:${sc.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={network(sc)}/>} label={name(sc)} value={NOT_SET_UP}><p>{UNUSED_NOT_WATCHED}</p></Row>;
+  const st=setupOff.includes(sc.safe)?'off':protection[sc.safe]??'loading',fees=needsFees(sc.safe),p=fees?NEEDS_FEES:PROTECTION[st];
+  return <Row key={sc.safe} {...rowProps(`p:${sc.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={network(sc)}/>} label={name(sc)} value={p.v} mark={p.mark}>
    {st==='unverified'?<><p className="v-warnp">Couldn’t check protection just now.</p><Do><button type="button" className="v-btn" onClick={()=>setProtectionRead(n=>n+1)}>Try again</button></Do></>
-    :setupOff.includes(sc.safe)?legacy(<ProtectionOffCard identity={{safe:sc.safe,expected_safe:sc.address,expected_chain_id:sc.chainId}} network={name(sc)} onSetup={()=>onContinueSetup!(sc)} onChanged={()=>{statuses.retry();setProtectionRead(n=>n+1);}}/>)
-    :legacy(panelFor('watchdog',sc))}
+    :setupOff.includes(sc.safe)?legacy(<ProtectionOffCard on={fees} identity={{safe:sc.safe,expected_safe:sc.address,expected_chain_id:sc.chainId}} network={network(sc)} onSetup={()=>onContinueSetup!(sc)} onChanged={()=>{statuses.retry();setProtectionRead(n=>n+1);}}/>)
+    :legacy(<><EarlierPayment on={st==='on'} identity={{safe:sc.safe,expected_safe:sc.address,expected_chain_id:sc.chainId}}/>{panelFor('watchdog',sc)}</>)}
   </Row>;
  });
  const guarded=shown.map(sc=>({sc,s:settingsOf(sc)})).filter((x):x is {sc:SafeScope;s:SafeSettings}=>!!x.s?.onchain.guardian?.address);
  const guardians=[...new Set(guarded.map(x=>x.s.onchain.guardian.address!.toLowerCase()))];
  const protectionWallet=guarded.length>0&&<Row {...rowProps('pw')} label="Protection wallet">
   <p>It pays the network fees for an emergency pause. It isn’t part of your total.</p>
-  <ul className="v-amounts">{guarded.map(({sc,s})=>{const b=s.onchain.guardian.native_balance_wei;const q=b.status==='observed'&&b.value!==null&&/^\d+$/.test(b.value)?humanQuantity(formatUnits(BigInt(b.value),18)):null;return <li key={sc.safe}><NetworkIcon chain={sc.chainId} name={name(sc)}/><span>{name(sc)}</span><span className="amt">{q&&s.native_symbol?`${q} ${s.native_symbol}`:'Couldn’t check'}</span></li>;})}</ul>
+  <ul className="v-amounts">{guarded.map(({sc,s})=>{const b=s.onchain.guardian.native_balance_wei;const q=b.status==='observed'&&b.value!==null&&/^\d+$/.test(b.value)?humanQuantity(formatUnits(BigInt(b.value),18)):null;return <li key={sc.safe}><NetworkIcon chain={sc.chainId} name={network(sc)}/><span>{name(sc)}</span><span className="amt">{q&&s.native_symbol?`${q} ${s.native_symbol}`:'Couldn’t check'}</span></li>;})}</ul>
   {guardians.length===1&&<FullAddress value={guarded[0].s.onchain.guardian.address!} name="protection wallet"/>}
   {legacy(<GuardianPlace machine={guarded[0].sc.safe} kept={guarded[0].s.guardian_kept} move={guarded[0].s.guardian_move} onDone={()=>setTick(t=>t+1)}/>)}
  </Row>;
@@ -147,7 +171,7 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
  // Hyperliquid
  const hl=shown.find(sc=>sc.chainId===999);
  const hyperliquid=hl&&<Topic id="t-hl" title="Hyperliquid" note="Your account there belongs to your HyperEVM wallet.">
-  <Row {...rowProps('hl-signer')} label="Who signs leverage and margin">{legacy(<HyperliquidSigner safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} chainLabel={name(hl)}/>)}</Row>
+  <Row {...rowProps('hl-signer')} label="Who signs leverage and margin">{legacy(<HyperliquidSigner safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} chainLabel={network(hl)}/>)}</Row>
   <Row {...rowProps('hl-lev')} label="Leverage and margin">{legacy(<HyperliquidAccountSettings safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} onRegisterSigner={()=>setOpen('hl-signer')}/>)}</Row>
   <Row {...rowProps('hl-hype')} label="HYPE for Hyperliquid fees">{legacy(hlTopUp?<><CoreHypeTopUp safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId}/><Do><button type="button" className="v-btn" onClick={()=>setHlTopUp(false)}>Back</button></Do></>
    :<HyperliquidTransfers safe={hl.safe} safeAddress={hl.address} chainId={hl.chainId} onTopUp={()=>setHlTopUp(true)}/>)}</Row>
@@ -193,7 +217,7 @@ export function SettingsPage({item,scope,safes,scopes,panelFor,actions,note,onAd
    {/* Prices and swaps are rules each wallet keeps; they live on the Rules page. */}
    <LinkRow id="prices" label="Prices and swaps" sub="Where your wallet reads prices and makes swaps." onClick={onRules}/>
   </Topic>
-  <StopForGoodTopic shown={shown} rowProps={rowProps}/>
+  <StopForGoodTopic shown={shown} rowProps={rowProps} name={safe=>labels.get(safe)}/>
   <Topic id="t-about" title="About Orbit">
    <Row {...rowProps('ver')} label="Version" value={version.value?.version}>{legacy(panelFor('orbit-version'))}</Row>
    <Row {...rowProps('conf')} label="Orbit configuration">{shown.map(sc=><div key={sc.safe}>{shown.length>1&&<h3>{name(sc)}</h3>}{legacy(panelFor('kit-configuration',sc))}</div>)}</Row>

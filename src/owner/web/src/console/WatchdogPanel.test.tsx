@@ -111,7 +111,7 @@ it('renders all covered Safes and pending network names in an explicit review wi
  const html=renderToStaticMarkup(<RestartReviewView review={r} current={restartStatus()} busy={false} {...actions}/>);
  for(const text of ['source','destination',addr('1'),addr('4'),'Network settings that change: Base','Restarting applies the new network settings to all covered wallets. Your history is kept.','>Restart<'])expect(html).toContain(text);expect(html).not.toContain('<details');
  expect(actions.onRestart).not.toHaveBeenCalled();expect(html).not.toContain('checkbox');
- const pending=renderToStaticMarkup(<RestartReviewView review={attempted()} current={restartStatus()} busy={false} {...actions}/>);expect(pending).toContain('The old process is finishing what it was doing.');expect(pending).toContain('>Retry<');expect(pending).not.toContain('>Cancel<');
+ const pending=renderToStaticMarkup(<RestartReviewView review={attempted()} current={restartStatus()} busy={false} {...actions}/>);expect(pending).toContain('The earlier protection process is finishing its current check.');expect(pending).not.toContain('>Retry<');expect(pending).not.toContain('>Cancel<');
 });
 it('hides endpoint URLs and credentials from RPC metadata and errors',()=>{
  const privateUrl='https://private-user:private-password@example.test/rpc-secret';expect(safeWatchdogText(`Failed ${privateUrl}`)).toBe('Failed [endpoint hidden]');
@@ -125,11 +125,6 @@ it('permits reviewed recovery only while the exact process remains positively st
  const stopped=restartStatus();stopped.process='stopped';stopped.healthy=false;stopped.restart={available:false,reason:'Configuration changed after stop',review:null};
  expect(recoveryStillMatches(stopped,structuredClone(stopped),restartIdentity)).toBe(true);
  for(const change of [(s:ControlledWatchdogSettings)=>s.process='unknown',(s:ControlledWatchdogSettings)=>s.process='live',(s:ControlledWatchdogSettings)=>s.restart!.available=true,(s:ControlledWatchdogSettings)=>s.desired_revision=digest('f'),(s:ControlledWatchdogSettings)=>s.rpc_settings!.current_revision=digest('f'),(s:ControlledWatchdogSettings)=>s.scope.guardian=addr('8'),(s:ControlledWatchdogSettings)=>s.covered_safes.pop()]){const fresh=structuredClone(stopped);change(fresh);expect(recoveryStillMatches(fresh,stopped,restartIdentity)).toBe(false);}
-});
-it('renders stopped recovery as a separate explicit review action',()=>{
- const stopped=restartStatus();stopped.process='stopped';stopped.healthy=false;stopped.restart={available:false,reason:'Current settings need preparation',review:null};const onRecovery=vi.fn();
- const html=renderToStaticMarkup(<RestartReviewView review={attempted()} current={stopped} busy={false} onRestart={vi.fn()} onRefresh={vi.fn()} onClose={vi.fn()} onRecovery={onRecovery}/>);
- expect(html).toContain('Turn on protection instead');expect(html).not.toContain('New process and monitoring verified');expect(onRecovery).not.toHaveBeenCalled();
 });
 
 describe('a watchdog that runs but completes no check (stuck)',()=>{

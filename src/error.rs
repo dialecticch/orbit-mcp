@@ -71,15 +71,25 @@ pub enum Error {
     BroadcastUnknown(String),
 
     /// The agent wallet can't pay this action's gas at
-    /// the fee its send would sign with. Nothing was sent: either Orbit's own
-    /// check before the send, or the network's definitive "insufficient
-    /// funds" answer, which the node gives before it accepts anything.
+    /// the fee its send would sign with. Nothing was signed: Orbit's own check
+    /// before the send found it. After a signed send: [`Error::SendRefusedForGas`].
     #[cfg(feature = "write")]
     #[error("{}", operator_gas_short_sentence(chain))]
     OperatorGasShort {
         chain: String,
         have_wei: String,
         need_wei: String,
+    },
+
+    /// The network refused a signed send because the agent wallet can't pay its gas. It may still
+    /// arrive, so Orbit keeps watching it, and only the same key may go out again.
+    #[cfg(feature = "write")]
+    #[error("{}", send_refused_for_gas_sentence(chain))]
+    SendRefusedForGas {
+        chain: String,
+        have_wei: String,
+        need_wei: String,
+        idempotency_key: String,
     },
 
     #[error("rootfile: {}", crate::redact::scrub(.0))]
@@ -216,7 +226,7 @@ pub enum Error {
     /// A simulation receipt is valid for one wall-clock window on every chain.
     #[cfg(feature = "write")]
     #[error(
-        "simulation expired: the receipt is {age_s}s old and is valid for {window_s}s — simulate again"
+        "Nothing was sent. The simulation is {age_s} seconds old, and one is valid for {window_s} seconds. Simulate again."
     )]
     SimulationExpired { age_s: i64, window_s: i64 },
 
@@ -426,6 +436,25 @@ pub(crate) fn operator_gas_short_sentence(chain: &str) -> String {
 /// The agent's next step for [`Error::OperatorGasShort`].
 #[cfg(feature = "write")]
 pub const OPERATOR_GAS_SHORT_NEXT: &str = "Nothing was sent. Tell the user the agent wallet needs gas on this network. get_gas_top_up says whether the Safe can refill it; prepare_gas_route can bring gas from another network. Then simulate again.";
+
+/// In [`send_refused_for_gas_sentence`] only: how a review's stored reason is told apart.
+pub(crate) const GAS_REFUSED_MARK: &str = "Orbit keeps watching it";
+
+/// Words for a signed send that the network refused for want of gas.
+#[cfg(feature = "write")]
+pub(crate) fn send_refused_for_gas_sentence(chain: &str) -> String {
+    let native = crate::kit_chain::network_by_key(chain).map_or("gas", |n| n.native_symbol);
+    format!(
+        "The network refused this action because your agent's wallet doesn't have enough {native} \
+         on {}. It hasn't gone through as far as Orbit knows, and Orbit keeps watching it. Top the \
+         wallet up, then have your agent repeat this same action, not start a new one.",
+        crate::kit_chain::display_name(chain)
+    )
+}
+
+/// The agent's next step for [`Error::SendRefusedForGas`].
+#[cfg(feature = "write")]
+pub const SEND_REFUSED_FOR_GAS_NEXT: &str = "The network refused the signed transaction for want of gas, and it may still go through. Tell the user the agent wallet needs gas on this network. get_gas_top_up says whether the Safe can refill it; prepare_gas_route can bring gas from another network. Then simulate again and execute with this same idempotency_key, never a new one: a new one could do the action twice.";
 
 /// Owner-facing (relayed by the agent).
 fn service_busy_sentence(service: &str, retry_after_s: Option<u64>) -> String {

@@ -139,6 +139,12 @@ pub struct Holdings {
     pub rows: Vec<Holding>,
     /// Wallets or accounts with no reading. Never shown as zero, never left out silently.
     pub not_read: Vec<NotRead>,
+    /// Wallets of this owner that aren't set up with Orbit: not in `rows`, and no failed reading.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<crate::portfolio::left_out::LeftOut>,
+    /// Transfers without a known outcome, one entry per wallet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub transfer_checks: Vec<WalletCheck>,
     /// Rows left out for size.
     pub more: usize,
     /// False when the total over `rows` leaves something out or uses an older price.
@@ -204,6 +210,14 @@ pub struct NotRead {
     pub what: &'static str,
 }
 
+/// What Orbit can say about a transfer from or to this wallet whose outcome isn't known.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct WalletCheck {
+    pub chain: u64,
+    pub safe: String,
+    pub state: crate::bridges::transfer_check::TransferCheck,
+}
+
 impl Holdings {
     /// Text cleaned and cut to length, rows in the order they are kept: loans and rows without a
     /// value first (never cut before a valued one), then by value, largest first.
@@ -222,6 +236,10 @@ impl Holdings {
         }
         for n in &mut self.not_read {
             label(&mut n.wallet);
+        }
+        for l in &mut self.left_out {
+            label(&mut l.safe);
+            l.display_name.iter_mut().for_each(label);
         }
         let size = |r: &Holding| match (&r.value_usd, r.kind) {
             (None, _) | (_, HoldingKind::Loan) => alloy::primitives::U256::MAX,

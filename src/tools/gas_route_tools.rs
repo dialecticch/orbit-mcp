@@ -291,6 +291,61 @@ impl Service {
         }
     }
 
+    /// The route a sent plan's status is read with. A status read never fetches
+    /// past the cache, and a route that can't be read now keeps the plan's own
+    /// reviewed Relay API for reading.
+    async fn route_for_status(
+        &self,
+        ctx: &crate::pipeline::PipelineCtx,
+        plan_id: alloy::primitives::B256,
+    ) -> Option<RelayRoutes> {
+        match self.gas_route().await {
+            GasRoute::Installed(r) | GasRoute::Catalog(r) => Some(r),
+            GasRoute::None => None,
+            GasRoute::Unreadable(_) => crate::gas_route::reviewed_routes(ctx, plan_id),
+        }
+    }
+
+    /// For the life of the process, in the acting one only: sent gas transfers
+    /// are marked as finished without anyone asking (`gas_route::finish`).
+    pub(crate) fn spawn_gas_route_finish_watch(&self) {
+        static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if SPAWNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let svc = self.clone();
+        handle.spawn(async move {
+            let mut looks = crate::gas_route::finish::Looks::default();
+            let mut returns = std::collections::BTreeMap::new();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    crate::gas_route::finish::LOOK_EVERY_S as u64,
+                ))
+                .await;
+                if svc.renewal_check_may_act() {
+                    svc.finish_gas_routes_once(&mut looks).await;
+                    let at = chrono::Utc::now().timestamp();
+                    crate::writes::gas_return::look(&svc.pipeline(), &mut returns, at).await;
+                }
+            }
+        });
+    }
+
+    /// One pass of [`Self::spawn_gas_route_finish_watch`]: at most one transfer.
+    /// Nothing is read, not even the catalog, when none is due.
+    pub(crate) async fn finish_gas_routes_once(&self, looks: &mut crate::gas_route::finish::Looks) {
+        use crate::gas_route::finish;
+        let ctx = self.pipeline();
+        let now = chrono::Utc::now().timestamp();
+        if let Some(id) = finish::next_due(&ctx, looks, now) {
+            let routes = self.route_for_status(&ctx, id).await;
+            finish::look(&ctx, routes.as_ref(), id, looks).await;
+        }
+    }
+
     /// Serve `routes` as this service's catalog route, as if just read.
     #[cfg(test)]
     pub(crate) fn serve_catalog_route(&self, routes: RelayRoutes) {
@@ -408,7 +463,7 @@ impl Service {
         F: FnOnce(String, Address, Option<String>) -> Fut,
         Fut: std::future::Future<Output = Option<U256>>,
     {
-        self.plan_gas_route_capped(routes, args, read_need, None, None)
+        self.plan_gas_route_capped(routes, args, read_need, None, None, None)
             .await
             .map_err(crate::gas_route::PlanError::into_message)
     }
@@ -422,6 +477,7 @@ impl Service {
         read_need: F,
         cap: Option<crate::gas_route::SpendCap>,
         need_ceiling: Option<U256>,
+        dest_price: Option<u128>,
     ) -> Result<serde_json::Value, crate::gas_route::PlanError>
     where
         F: FnOnce(String, Address, Option<String>) -> Fut,
@@ -451,8 +507,43 @@ impl Service {
             stated_need,
             need_ceiling,
             cap,
+            dest_price,
         )
         .await
+    }
+
+    /// For a plan that funds the protection wallet on `chain`: an earlier top-up of that wallet out
+    /// of a Safe there that may still arrive, so the person can check it before they approve another.
+    /// A Safe whose protection wallet can't be determined counts too.
+    fn earlier_top_up_note(&self, chain: &str) -> Option<serde_json::Value> {
+        use super::protection_tools::{EARLIER_TOP_UP_NEXT, TOP_UP_UNANSWERED};
+        let ctx = self.pipeline();
+        let state = ctx.settings.state_dir();
+        let operator = ctx.operator?;
+        let paid = self.guardian_for_chain(chain);
+        let may_arrive = ctx
+            .settings
+            .machines
+            .iter()
+            .filter(|(_, c)| crate::kit_chain::canonicalize(&c.chain) == chain)
+            .filter(|(_, c)| {
+                crate::settings::guardian_address_for(c, &state)
+                    .is_none_or(|its| paid.is_none_or(|paid| its.address == paid))
+            })
+            .any(|(machine, c)| {
+                let payer = crate::writes::earlier_top_up::Payer {
+                    state: &state,
+                    machine,
+                    safe: c.safe,
+                    chain: &c.chain,
+                    operator,
+                };
+                crate::writes::earlier_top_up::open(&ctx.indexer, &payer, "")
+                    .is_ok_and(|open| !open.is_empty())
+            });
+        may_arrive.then(
+            || serde_json::json!({"owner_words": TOP_UP_UNANSWERED, "next": EARLIER_TOP_UP_NEXT}),
+        )
     }
 
     pub(crate) fn guardian_for_chain(&self, chain: &str) -> Option<alloy::primitives::Address> {
@@ -485,12 +576,19 @@ impl Service {
             GasRoute::None => return Err(error(crate::gas_route::NO_ROUTE)),
             GasRoute::Unreadable(why) => return Err(error(why)),
         };
-        let value = self
+        let role = crate::gas_route::Role::parse(args.recipient.as_deref()).map_err(error)?;
+        let to = crate::kit_chain::canonicalize(&args.to_chain);
+        let mut value = self
             .plan_gas_route(&routes, args, |chain, operator, machine| async move {
                 self.setup_need(&chain, operator, machine.as_deref()).await
             })
             .await
             .map_err(error)?;
+        if role == crate::gas_route::Role::Guardian
+            && let Some(note) = self.earlier_top_up_note(&to)
+        {
+            value["earlier_top_up"] = note;
+        }
         Ok(CallToolResult::success(vec![Content::text(json_pretty(
             &value,
         ))]))
@@ -594,7 +692,7 @@ impl Service {
     }
 
     #[tool(
-        description = "READ. Status of a reviewed gas plan by plan_id (a route or a leftover-gas return): prepared, expired or sent; whether the source transaction is confirmed; for a return, what is left behind; for a route, Relay's delivery (delivered, refunded, failed or still on its way) and the sentence to relay as status_line. Call again until it says delivered, refunded or failed."
+        description = "READ. Status of a reviewed gas plan by plan_id (a route or a leftover-gas return): prepared, expired or sent; whether the source transaction is confirmed; for a return, what is left behind; for a route, Relay's delivery (delivered, refunded, failed, failed_for_good or still on its way) and the sentence to relay as status_line. A failed one can still arrive or be refunded: follow next."
     )]
     pub(crate) async fn get_gas_send_status(
         &self,
@@ -602,13 +700,7 @@ impl Service {
     ) -> Result<CallToolResult, McpError> {
         let ctx = self.pipeline();
         let value = if crate::gas_route::is_route(&ctx, args.plan_id) {
-            // A status read never fetches past the cache, and a route that can't
-            // be read now keeps the plan's own reviewed Relay API for reading.
-            let routes = match self.gas_route().await {
-                GasRoute::Installed(r) | GasRoute::Catalog(r) => Some(r),
-                GasRoute::None => None,
-                GasRoute::Unreadable(_) => crate::gas_route::reviewed_routes(&ctx, args.plan_id),
-            };
+            let routes = self.route_for_status(&ctx, args.plan_id).await;
             crate::gas_route::status(&ctx, routes.as_ref(), args.plan_id).await
         } else if crate::writes::gas_return::is_return(&ctx, args.plan_id) {
             crate::writes::gas_return::status(&ctx, args.plan_id).await

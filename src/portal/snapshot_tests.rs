@@ -252,6 +252,8 @@ fn with_holdings(rows: Vec<Holding>) -> Parts {
             account: None,
             what: "hyperliquid",
         }],
+        left_out: vec![],
+        transfer_checks: vec![],
         more: 0,
         complete: true,
     });

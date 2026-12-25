@@ -12,10 +12,12 @@
 //! [`BUDGET`]; what is left is read at the watch's next cycle (a minute later), and once nothing is
 //! left it doesn't run again in this process. A receipt that can't be read is tried again at the
 //! next start, at most [`MAX_ATTEMPTS`] times in all. In the ledger it writes nothing but the
-//! `core_order` field of rows that have none; its own progress is kept in
-//! `hyperliquid/core-order-backfill-v2-<safe>.json`. The v2 name (0.1.19) makes it run once more
+//! `core_order` field of rows that record no order; its own progress is kept in
+//! `hyperliquid/core-order-backfill-v3-<safe>.json`. The v2 name (0.1.19) made it run once more
 //! after the upgrade: before 0.1.19 an order approved through a review got no block either, and a
-//! Safe whose backfill had finished never read those rows.
+//! Safe whose backfill had finished never read those rows. The v3 name (0.1.20) does so again:
+//! before 0.1.19 a spot order (HYPE bought or sold) got a block without its order. An alert that is
+//! already open is not touched by this; only its owner answers it.
 
 use crate::indexer::IndexerStore;
 use crate::indexer::store::ExecutionRow;
@@ -73,7 +75,7 @@ pub struct Outcome {
 fn marker_path(state: &Path, safe: Address) -> PathBuf {
     state
         .join("hyperliquid")
-        .join(format!("core-order-backfill-v2-{safe:x}.json"))
+        .join(format!("core-order-backfill-v3-{safe:x}.json"))
 }
 
 pub fn load_marker(state: &Path, safe: Address) -> Marker {
@@ -107,16 +109,26 @@ pub fn block_from_logs(logs: &[Log], safe: Address) -> Option<Value> {
         .then_some(block)
 }
 
-/// Rows that may need the block: succeeded, have a transaction, and have no order block yet.
+/// No order is recorded yet: there is no block, or (0.1.18, for a spot order) a block
+/// that says an order was sent but not which one.
+fn lacks_order(stored: &Value) -> bool {
+    match stored.get("core_order") {
+        None | Some(Value::Null) => true,
+        Some(block) => {
+            block["execution"] == "enqueued" && block.get("order").is_none_or(Value::is_null)
+        }
+    }
+}
+
+/// Rows that may need the block: succeeded, have a transaction, and record no order yet.
 fn needs_block(row: &ExecutionRow) -> bool {
     row.status == "success"
         && row.tx_hash.is_some()
-        && serde_json::from_str::<Value>(&row.result_json)
-            .is_ok_and(|v| v.get("core_order").is_none_or(Value::is_null))
+        && serde_json::from_str::<Value>(&row.result_json).is_ok_and(|v| lacks_order(&v))
 }
 
-/// Write the block into the row's stored result, and nothing else. A row that has a block by now
-/// is left alone.
+/// Write the block into the row's stored result, and nothing else. A row that records its order
+/// by now is left alone.
 fn write_block(store: &Mutex<IndexerStore>, key: &str, block: Value) -> bool {
     let Ok(store) = store.lock() else {
         return false;
@@ -127,7 +139,7 @@ fn write_block(store: &Mutex<IndexerStore>, key: &str, block: Value) -> bool {
     let Ok(mut stored) = serde_json::from_str::<Value>(&row.result_json) else {
         return false;
     };
-    if !stored.get("core_order").is_none_or(Value::is_null) {
+    if !lacks_order(&stored) {
         return false;
     }
     stored["core_order"] = block;

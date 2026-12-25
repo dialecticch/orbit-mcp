@@ -43,6 +43,8 @@ export class Calm {
       if (p === PLAN && this.sent) this.through('Finish', 'the setup card');
     });
     page.on('response', r => {
+      // The page doesn't read every answer to its end, and then no end is reported. For the steps themselves the end counts.
+      if (!WORK.test(path(r.request()))) this.open.delete(r.request());
       if (path(r.request()) === SUBMIT && r.ok()) { this.sent = true; this.through('send the signed approval'); }
     });
     const ended = (r: Request) => { if (this.open.delete(r) && WORK.test(path(r))) this.worked = Date.now(); };

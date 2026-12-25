@@ -3053,6 +3053,10 @@ impl Service {
             .reviewed_batch
             .as_ref()
             .ok_or_else(|| err("Exact reviewed batch identity is required"))?;
+        if let Some(done) = self.finalize_earlier_setup(args, id).await? {
+            self.spawn_activation(&id.safe, &done);
+            return Ok(done);
+        }
         self.recover_setup_artifact(args)?;
         let bytes =
             std::fs::read(binding_path(&self.settings().state_dir(), &id.safe)).map_err(err)?;
@@ -3064,6 +3068,39 @@ impl Service {
         // Package steps run off this path.
         self.spawn_activation(&id.safe, &answer);
         Ok(answer)
+    }
+
+    /// `id` names an earlier first setup that was replaced and ran all the same: setup is finished
+    /// with that one. `None`: `id` is the current review, or no such setup is active.
+    async fn finalize_earlier_setup(
+        &self,
+        args: &SetupArtifactArgs,
+        id: &ReviewedBatchStatusArgs,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        let settings = self.settings();
+        let state = settings.state_dir();
+        let identity = crate::onboard::setup_scope::validate_artifact(
+            &settings,
+            &args.chain,
+            args.setup_scope.as_ref(),
+        )
+        .map_err(err)?;
+        let kept = discard::discarded_dir(&state, &id.safe)
+            .join(format!("{:x}.binding.json", id.safe_tx_hash));
+        if identity.safe.as_deref() != Some(id.safe.as_str())
+            || identity.address != Some(id.expected_safe)
+            || identity.chain_id != id.expected_chain_id
+            || self.current_reviewed_digest(&id.safe).ok() == Some(id.safe_tx_hash)
+            || !kept.is_file()
+        {
+            return Ok(None);
+        }
+        let cfg = self.machine_cfg(&id.safe)?;
+        let waiting = std::fs::read(binding_path(&state, &id.safe))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Binding>(&bytes).ok());
+        self.finish_from_discarded_setup(&id.safe, &cfg, None, waiting.map(|b| b.root))
+            .await
     }
 
     pub(crate) async fn bind_initial_setup_batch(
@@ -3248,6 +3285,8 @@ impl Service {
                         serde_json::json!({"safe":machine,"expected_safe":previous.safe,"expected_chain_id":previous.chain_id,"safe_tx_hash":safe_tx_hash}),
                     );
                 }
+                discard::keep_replaced(&settings.state_dir(), machine, &previous, &bytes)?;
+                crate::onboard::setup_send::forget_fee(&settings.state_dir(), chain_id);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(err(e)),
@@ -3714,6 +3753,22 @@ impl Service {
         });
         if prepare_again {
             answer["next_action"] = serde_json::json!({"tool": "discard_setup_batch", "args": {"chain": b.chain, "safe": args.safe}});
+        }
+        // An earlier setup ran instead and isn't finished here yet: said on every read until it is,
+        // so a reloaded page finds it again.
+        if b.is_first_setup()
+            && !b.finalized
+            && !confirmed
+            && current.rootfile.is_none()
+            && let Some((ran, _)) = self
+                .earlier_setup_that_ran(&args.safe, &current, root, Some(&b))
+                .await?
+        {
+            answer["earlier_setup"] =
+                self.setups_compared(Some(args.safe.as_str()), ran, args.safe_tx_hash);
+            answer["next"] = discard::EARLIER_SETUP_ACTIVE.into();
+            answer["next_action"] =
+                serde_json::json!({"tool": "run_quick_setup", "args": {"chain": b.chain}});
         }
         Ok(answer)
     }
@@ -4229,6 +4284,17 @@ impl Service {
             )
             .await?;
             return Err(root_update_differs_after(&observed));
+        }
+        // An earlier setup with these same permissions may be the one that ran.
+        if b.is_first_setup()
+            && !b.finalized
+            && cfg.rootfile.is_none()
+            && self
+                .earlier_setup_that_ran(machine, &cfg, live_root, Some(&b))
+                .await?
+                .is_some()
+        {
+            return Err(discard::another_setup_ran());
         }
         // Finalization identifies an outcome, not the transaction that delivered it: an owner who
         // executes the reviewed calldata from their own wallet produces the reviewed state at a nonce
@@ -7465,5 +7531,29 @@ mod ran_change_read {
         assert!(!crate::kit_chain::is_public_default(
             "https://base-mainnet.g.alchemy.com/v2/owner-key"
         ));
+    }
+}
+
+#[cfg(test)]
+mod settled_each_tests {
+    use super::settled_each;
+    use crate::onboard::rpc_stub_tests_support as rpc;
+    use alloy::primitives::B256;
+
+    /// Every connection gives its own settled block, in the order of the list.
+    #[tokio::test]
+    async fn every_connection_is_asked_for_its_own_settled_block() {
+        let urls = [
+            rpc::serve(rpc::state(100, 0x11)).await,
+            rpc::serve(rpc::state(200, 0x22)).await,
+        ];
+        let p = crate::chain::provider_from_endpoints(&urls, "rpc_urls").unwrap();
+        assert_eq!(
+            settled_each(&p, &urls, None).await,
+            [
+                Some((100, B256::repeat_byte(0x11))),
+                Some((200, B256::repeat_byte(0x22))),
+            ]
+        );
     }
 }

@@ -38,11 +38,12 @@ alloy::sol! {
     );
 }
 
-/// How far back a first scan looks when no cursor exists (302,400 blocks: about 17 hours on Base
-/// at 5 blocks a second, 3.5 days on HyperEVM at 1 a second).
+/// How far back a wallet without a cursor is searched, by the blocks' own timestamps. The search for
+/// new burns starts at the newest block; the older part is read after it in each round, newest first
+/// ([`older_pass`]), so a new burn waits for at most one such pass and not for all of them.
 ///
 /// A burn older than this and unknown to the ledger is not discovered automatically.
-pub const FIRST_SCAN_LOOKBACK_BLOCKS: u64 = 7 * 24 * 60 * 60 / 2;
+pub const OLDER_SEARCH_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 /// Whether a ledger row was written by this search, not by a send.
 pub(crate) fn is_discovered(op_id: &str) -> bool {
@@ -312,7 +313,7 @@ pub(crate) async fn scan_pass(
         .checkpoint(&cursor_key(machine))
         .ok()
         .flatten();
-    let (mut burns, reached, complete) = scan_windows(
+    let (mut burns, reached, mut complete) = scan_windows(
         machine,
         cfg,
         store,
@@ -324,11 +325,19 @@ pub(crate) async fn scan_pass(
     .await;
     burns.sort_by_key(|b| b.block);
     // The stored cursor is the floor: a failed window never moves it back.
-    let scanned_to = match (reached, cursor_from) {
+    let mut scanned_to = match (reached, cursor_from) {
         (Some(r), Some(c)) => Some(r.max(c)),
         (None, Some(c)) => Some(c),
         (r, None) => r,
     };
+    // Without the older search the first position would leave the blocks before it unread for good.
+    if let (Some(first), None) = (scanned_to, cursor_from)
+        && let Err(error) = start_first(&store.lock().unwrap(), machine, first)
+    {
+        tracing::warn!(machine, %error, "cctp discovery: the older search could not be saved; starting over next time");
+        scanned_to = None;
+        complete = false;
+    }
     let progressed = match (scanned_to, cursor_from) {
         (Some(s), Some(c)) => s > c,
         (Some(_), None) => true,
@@ -381,16 +390,14 @@ async fn scan_windows(
         remember_verified(key);
         head
     };
-    let mut cursor = cursor_from
-        .unwrap_or_else(|| head.saturating_sub(FIRST_SCAN_LOOKBACK_BLOCKS))
-        .min(head);
+    let mut cursor = cursor_from.unwrap_or(head).min(head);
     if cursor_from.is_none() {
         tracing::info!(
             machine,
             from = cursor,
             head,
-            "cctp discovery: no cursor yet — first scan is bounded to {FIRST_SCAN_LOOKBACK_BLOCKS} \
-             blocks; an older burn unknown to the ledger is NOT discovered automatically"
+            "cctp discovery: no cursor yet — new burns are read from the newest block on, the last 7 \
+             days beside it; an older burn unknown to the ledger is NOT discovered automatically"
         );
     }
     let chunk = settings.mcp.event_chunk_size.max(1);
@@ -410,20 +417,31 @@ async fn scan_windows(
     let mut scan =
         super::log_scan::Scan::new(learned_window, chunk).on(providers.endpoints(&cfg.chain));
     while let Some(to) = scan.end(cursor, head) {
-        let filter = Filter::new()
-            .address(deployment.token_messenger)
-            .event_signature(DepositForBurn::SIGNATURE_HASH)
-            // depositor is the module — this Safe's burns and nobody else's.
-            .topic2(cfg.module.into_word())
-            .from_block(cursor)
-            .to_block(to);
-        let mut logs = match super::log_scan::read(provider, &filter).await {
+        let filter = burn_filter(cfg, deployment, cursor, to);
+        let logs = match super::log_scan::read(provider, &filter).await {
             Ok(l) => l,
             Err(e) if scan.retry_smaller(&e) => {
                 let _ = store
                     .lock()
                     .unwrap()
                     .set_checkpoint(&window_key, scan.window());
+                continue;
+            }
+            // The saved position is older than what this connection keeps: go on at the newest block
+            // and leave the blocks in between to the older search, so new burns are found.
+            Err(e)
+                if cursor_from.is_some_and(|c| c.min(head) == cursor)
+                    && !crate::indexer::event_sync::is_transient_connection_error(&e)
+                    && only_older_is_refused(provider, cfg, deployment, cursor, to, head).await
+                    && hand_over(&store.lock().unwrap(), machine, cursor, head).is_ok() =>
+            {
+                tracing::info!(
+                    machine,
+                    from = cursor,
+                    head,
+                    "cctp discovery: the connection refuses the saved position; the blocks from there on are read beside the new ones"
+                );
+                cursor = head;
                 continue;
             }
             // Never advance the cursor past a window that failed to read.
@@ -444,47 +462,10 @@ async fn scan_windows(
                 .unwrap()
                 .set_checkpoint(&window_key, scan.window());
         }
-        logs.sort_by_key(|log| (log.block_number, log.log_index));
-        for log in &logs {
-            let (Some(tx), Some(block), Some(log_index)) =
-                (log.transaction_hash, log.block_number, log.log_index)
-            else {
-                return (out, cursor.checked_sub(1), false);
-            };
-            let source_tx = format!("{tx:?}");
-            let existing = match store.lock().unwrap().operations_by_tx_hash(&source_tx) {
-                Ok(rows) => rows,
-                Err(_) => return (out, block.checked_sub(1), false),
-            };
-            let Ok(ev) = DepositForBurn::decode_log(&log.inner) else {
-                return (out, block.checked_sub(1), false);
-            };
-            // The block timestamp is the anchor; a burn whose block cannot be read is left
-            // for a later pass.
-            let Ok(Some(blk)) = provider
-                .get_block_by_number(block.into())
-                .await
-                .map(|b| b.map(|b| b.header.timestamp))
-            else {
-                return (out, block.checked_sub(1), false);
-            };
-            let burn = DiscoveredBurn {
-                source_tx,
-                block,
-                log_index,
-                burn_unix: blk as i64,
-                amount: ev.amount,
-                burn_token: ev.burnToken,
-                mint_recipient: Address::from_word(ev.mintRecipient),
-                destination_domain: ev.destinationDomain,
-                max_fee: ev.maxFee,
-                depositor: ev.depositor,
-            };
-            // A burn on chain whose row was closed as never sent is a contradiction: reopen it.
-            reopen_closed_burn_row(store, &existing, chrono::Utc::now().timestamp());
-            if !recorded_burn(&existing, &burn, &cfg.chain, &routes, &mut consumed) {
-                out.push(burn);
-            }
+        if let Err(unread) =
+            take_burns(provider, cfg, store, &routes, logs, &mut consumed, &mut out).await
+        {
+            return (out, unread.unwrap_or(cursor).checked_sub(1), false);
         }
         if to == head {
             return (out, Some(to), true);
@@ -494,6 +475,438 @@ async fn scan_windows(
     // The pass budget ran out (or there was nothing past the cursor).
     let complete = cursor > head;
     (out, cursor.checked_sub(1), complete)
+}
+
+/// The burns whose depositor is the module, this Safe's and nobody else's, in an inclusive range.
+fn burn_filter(
+    cfg: &MachineConfig,
+    deployment: &super::metadata::Deployment,
+    from: u64,
+    to: u64,
+) -> Filter {
+    Filter::new()
+        .address(deployment.token_messenger)
+        .event_signature(DepositForBurn::SIGNATURE_HASH)
+        .topic2(cfg.module.into_word())
+        .from_block(from)
+        .to_block(to)
+}
+
+/// Adds the burns in `logs` that the ledger doesn't have to `out`, oldest first. An error names the
+/// block that could not be read, or none when the log itself didn't say.
+async fn take_burns(
+    provider: &crate::chain::RootProvider,
+    cfg: &MachineConfig,
+    store: &Arc<Mutex<IndexerStore>>,
+    routes: &[super::metadata::Route],
+    mut logs: Vec<alloy::rpc::types::Log>,
+    consumed: &mut std::collections::HashSet<String>,
+    out: &mut Vec<DiscoveredBurn>,
+) -> Result<(), Option<u64>> {
+    logs.sort_by_key(|log| (log.block_number, log.log_index));
+    for log in &logs {
+        let (Some(tx), Some(block), Some(log_index)) =
+            (log.transaction_hash, log.block_number, log.log_index)
+        else {
+            return Err(None);
+        };
+        let source_tx = format!("{tx:?}");
+        let (existing, probes) = {
+            let s = store.lock().unwrap();
+            let existing = s.operations_by_tx_hash(&source_tx);
+            (existing, s.probe_operations())
+        };
+        let (existing, probes) = (
+            existing.map_err(|_| Some(block))?,
+            probes.map_err(|_| Some(block))?,
+        );
+        // A send whose answer was lost is in the ledger by the hash saved before it left. The
+        // pass finds it by that hash; here it would become a second record of one transfer.
+        if probes
+            .iter()
+            .any(|op| op.kind == "bridge" && crate::reliability::first_send::signed(op, tx))
+        {
+            continue;
+        }
+        let ev = DepositForBurn::decode_log(&log.inner).map_err(|_| Some(block))?;
+        // The block timestamp is the anchor; a burn whose block cannot be read is left
+        // for a later pass.
+        let burn_unix = block_unix(provider, block).await.ok_or(Some(block))?;
+        let burn = DiscoveredBurn {
+            source_tx,
+            block,
+            log_index,
+            burn_unix: burn_unix as i64,
+            amount: ev.amount,
+            burn_token: ev.burnToken,
+            mint_recipient: Address::from_word(ev.mintRecipient),
+            destination_domain: ev.destinationDomain,
+            max_fee: ev.maxFee,
+            depositor: ev.depositor,
+        };
+        // A burn on chain whose row was closed as never sent is a contradiction: reopen it.
+        reopen_closed_burn_row(store, &existing, chrono::Utc::now().timestamp());
+        if !recorded_burn(&existing, &burn, &cfg.chain, routes, consumed) {
+            out.push(burn);
+        }
+    }
+    Ok(())
+}
+
+async fn block_unix(provider: &crate::chain::RootProvider, block: u64) -> Option<u64> {
+    let block = provider.get_block_by_number(block.into()).await.ok()??;
+    Some(block.header.timestamp)
+}
+
+/// One stored number of the search for older burns, beside the cursor: `next` (the newest block not
+/// read yet; 0 once done), `until` (the timestamp to stop at), `stop` (or the block, see
+/// [`hand_over`]), `window`, `failures`, `due`, `refused` (how often in a row the connection refused
+/// these blocks), `refused_since`, `once` (see [`LOOK_BACK_UNDECIDED`]) and `connection` (which one
+/// the look back last asked).
+fn older_key(machine: &str, name: &str) -> String {
+    format!("{}:older_{name}", cursor_key(machine))
+}
+
+/// Installs from before the 7 days searched a fixed number of blocks at the start, on Base about 17
+/// hours. The days that left out are searched once, slowly ([`begin_look_back`]).
+const LOOK_BACK_UNDECIDED: u64 = 0;
+/// Done, or never needed.
+const LOOK_BACK_OVER: u64 = 1;
+const LOOK_BACK_RUNNING: u64 = 2;
+/// The connection doesn't keep these blocks: goes on from here once there is another one.
+const LOOK_BACK_REFUSED: u64 = 3;
+/// At least this long between two passes of it.
+const LOOK_BACK_WAIT_S: u64 = 300;
+
+/// A wallet that is new here: its first search has all 7 days, so it needs no look back.
+fn start_first(store: &IndexerStore, machine: &str, first_cursor: u64) -> crate::Result<()> {
+    store.set_checkpoint(&older_key(machine, "once"), LOOK_BACK_OVER)?;
+    start_older(store, machine, first_cursor)
+}
+
+/// The one look back of an install from before the 7 days: from its oldest saved reading, which is up
+/// to a day younger than its start (older readings are thinned to one a day), to 7 days before that.
+async fn begin_look_back(
+    machine: &str,
+    store: &Arc<Mutex<IndexerStore>>,
+    provider: &crate::chain::RootProvider,
+    now: u64,
+) -> Option<()> {
+    let (oldest, cursor) = {
+        let s = store.lock().unwrap();
+        if older(&s, machine, "once") != LOOK_BACK_UNDECIDED || bridge_in_flight(&s, machine) {
+            return None;
+        }
+        let Some(oldest) = s.oldest_snapshot_ts(machine).ok()? else {
+            return s
+                .set_checkpoint(&older_key(machine, "once"), LOOK_BACK_OVER)
+                .ok();
+        };
+        // If the block can't be found now, not again at once.
+        s.set_checkpoint(
+            &older_key(machine, "due"),
+            now.saturating_add(LOOK_BACK_WAIT_S),
+        )
+        .ok()?;
+        let cursor = s.checkpoint(&cursor_key(machine)).ok()??;
+        (u64::try_from(oldest).ok()?, cursor)
+    };
+    let at = block_at(provider, oldest, cursor).await?;
+    let until = oldest.saturating_sub(OLDER_SEARCH_SECONDS + 24 * 60 * 60);
+    let s = store.lock().unwrap();
+    start_older(&s, machine, 0).ok()?;
+    s.set_checkpoint(&older_key(machine, "until"), until.max(1))
+        .ok()?;
+    s.set_checkpoint(&older_key(machine, "once"), LOOK_BACK_RUNNING)
+        .ok()?;
+    s.set_checkpoint(&older_key(machine, "next"), at).ok()
+}
+
+fn is_look_back(store: &IndexerStore, machine: &str) -> bool {
+    matches!(
+        older(store, machine, "once"),
+        LOOK_BACK_RUNNING | LOOK_BACK_REFUSED
+    )
+}
+
+/// Whether the look back may ask `endpoints` now. Another connection than last time starts with a
+/// clean count.
+fn look_back_may_go_on(store: &IndexerStore, machine: &str, endpoints: &[String]) -> bool {
+    if bridge_in_flight(store, machine) {
+        return false;
+    }
+    // Kept as a number, so no address is stored.
+    let hash = alloy::primitives::keccak256(endpoints.join("\n"));
+    let mut first = [0; 8];
+    first.copy_from_slice(&hash[..8]);
+    let connection = u64::from_be_bytes(first) >> 1;
+    if connection == older(store, machine, "connection") {
+        return older(store, machine, "once") == LOOK_BACK_RUNNING;
+    }
+    [
+        ("refused", 0),
+        ("window", 0),
+        ("failures", 0),
+        ("once", LOOK_BACK_RUNNING),
+        ("connection", connection),
+    ]
+    .into_iter()
+    .all(|(name, value)| {
+        store
+            .set_checkpoint(&older_key(machine, name), value)
+            .is_ok()
+    })
+}
+
+/// The first block after `unix`, at most `newest`: about 25 small reads.
+async fn block_at(provider: &crate::chain::RootProvider, unix: u64, newest: u64) -> Option<u64> {
+    if block_unix(provider, newest).await? <= unix {
+        return Some(newest);
+    }
+    let (mut before, mut after) = (0, newest);
+    while after - before > 1 {
+        let mid = before + (after - before) / 2;
+        if block_unix(provider, mid).await? <= unix {
+            before = mid;
+        } else {
+            after = mid;
+        }
+    }
+    Some(after)
+}
+
+/// Starts the search for older burns below the first cursor. `next` is written last: without it
+/// nothing has started.
+fn start_older(store: &IndexerStore, machine: &str, first_cursor: u64) -> crate::Result<()> {
+    for name in ["until", "stop", "window", "failures", "due", "refused"] {
+        store.set_checkpoint(&older_key(machine, name), 0)?;
+    }
+    store.set_checkpoint(&older_key(machine, "next"), first_cursor.saturating_sub(1))
+}
+
+/// Gives the blocks from the saved position `from` up to `head` to the older search. All of them,
+/// also past [`OLDER_SEARCH_SECONDS`]: Orbit has promised to read them. An older search that isn't
+/// done keeps its own end, which lies below `from`, and starts again from the newest block.
+fn hand_over(store: &IndexerStore, machine: &str, from: u64, head: u64) -> crate::Result<()> {
+    if older(store, machine, "next") == 0 {
+        start_older(store, machine, 0)?;
+        store.set_checkpoint(&older_key(machine, "stop"), from)?;
+    } else if is_look_back(store, machine) {
+        // Part of a search now that must not be given up.
+        store.set_checkpoint(&older_key(machine, "once"), LOOK_BACK_OVER)?;
+    }
+    store.set_checkpoint(&older_key(machine, "due"), 0)?;
+    store.set_checkpoint(&older_key(machine, "next"), head.saturating_sub(1))
+}
+
+/// Whether the connection answers a range as large as the refused `from..=to` at the newest block:
+/// then the age was the reason, not the size.
+async fn only_older_is_refused(
+    provider: &crate::chain::RootProvider,
+    cfg: &MachineConfig,
+    deployment: &super::metadata::Deployment,
+    from: u64,
+    to: u64,
+    head: u64,
+) -> bool {
+    let newest = head.saturating_sub(to - from);
+    newest > to
+        && super::log_scan::read(provider, &burn_filter(cfg, deployment, newest, head))
+            .await
+            .is_ok()
+}
+
+/// What one pass over the older blocks learned. Saved ([`OlderPass::save`]) only once its burns are
+/// durable.
+#[derive(Debug, Default)]
+pub(crate) struct OlderPass {
+    pub burns: Vec<DiscoveredBurn>,
+    next: u64,
+    window: u64,
+    failed: bool,
+    /// It failed because the connection refused the blocks, not because it was busy or silent.
+    refused: bool,
+}
+
+/// Refusals in a row before the user is told. Each one asked for a much smaller range than the one
+/// before ([`super::log_scan::Scan::window_after`]), so by the third the size isn't the reason.
+const REFUSALS_BEFORE_SAYING: u64 = 3;
+
+/// Since when this machine's connection has refused the older blocks while the search for new burns
+/// works. `None` otherwise, and again as soon as an older block was read.
+pub(crate) fn older_refused_since(store: &IndexerStore, machine: &str) -> Option<i64> {
+    let told = older(store, machine, "next") > 0
+        && !is_look_back(store, machine)
+        && older(store, machine, "refused") >= REFUSALS_BEFORE_SAYING
+        && load_schedule(store, machine).failures == 0;
+    told.then(|| i64::try_from(older(store, machine, "refused_since")).unwrap_or(0))
+}
+
+/// The state [`older_refused_since`] reads, for the tests of the places that show it.
+#[cfg(test)]
+pub(crate) fn set_older_refused(store: &IndexerStore, machine: &str, times: u64, since: u64) {
+    for (name, value) in [("next", 1), ("refused", times), ("refused_since", since)] {
+        store
+            .set_checkpoint(&older_key(machine, name), value)
+            .unwrap();
+    }
+}
+
+impl OlderPass {
+    pub(crate) fn save(&self, store: &IndexerStore, machine: &str, now: u64, cadence_s: u64) {
+        let set = |name, value| {
+            let _ = store.set_checkpoint(&older_key(machine, name), value);
+        };
+        let failures = if self.failed {
+            older(store, machine, "failures") + 1
+        } else {
+            0
+        };
+        let wait = crate::portfolio::poller::backoff_delay(
+            cadence_s,
+            u32::try_from(failures).unwrap_or(u32::MAX),
+        );
+        // A busy or silent connection says nothing about the blocks: the count stays.
+        if self.refused {
+            let refused = older(store, machine, "refused");
+            if refused == 0 {
+                set("refused_since", now);
+            }
+            set("refused", refused + 1);
+        } else if !self.failed {
+            set("refused", 0);
+        }
+        let look_back = is_look_back(store, machine);
+        if look_back && self.next == 0 {
+            set("once", LOOK_BACK_OVER);
+        } else if look_back && older(store, machine, "refused") >= REFUSALS_BEFORE_SAYING {
+            set("once", LOOK_BACK_REFUSED);
+        }
+        set("next", self.next);
+        set("window", self.window);
+        set("failures", failures);
+        set(
+            "due",
+            if self.failed {
+                now.saturating_add(wait)
+            } else if look_back {
+                now.saturating_add(LOOK_BACK_WAIT_S)
+            } else {
+                0
+            },
+        );
+    }
+}
+
+fn older(store: &IndexerStore, machine: &str, name: &str) -> u64 {
+    let value = store.checkpoint(&older_key(machine, name));
+    value.ok().flatten().unwrap_or(0)
+}
+
+/// One bounded pass over the blocks before the first cursor, from the newest down to
+/// [`OLDER_SEARCH_SECONDS`] before it, or to where [`hand_over`] says. `None` when there is nothing to do now. It has its own size
+/// and its own waits: a connection that keeps no old logs never holds back the search for new burns.
+pub(crate) async fn older_pass(
+    machine: &str,
+    cfg: &MachineConfig,
+    store: &Arc<Mutex<IndexerStore>>,
+    providers: &Providers,
+    settings: &Settings,
+    deployment: &super::metadata::Deployment,
+    now: u64,
+) -> Option<OlderPass> {
+    let (next, saved_until, stop) = {
+        let s = store.lock().unwrap();
+        if now < older(&s, machine, "due") {
+            return None;
+        }
+        let get = |name| older(&s, machine, name);
+        (get("next"), get("until"), get("stop"))
+    };
+    let provider = providers.get(&cfg.chain).ok()?;
+    if next == 0 {
+        // Starts with the next pass.
+        let _ = begin_look_back(machine, store, provider, now).await;
+        return None;
+    }
+    {
+        let s = store.lock().unwrap();
+        let endpoints = providers.endpoints(&cfg.chain).unwrap_or(&[]);
+        if is_look_back(&s, machine) && !look_back_may_go_on(&s, machine, endpoints) {
+            return None;
+        }
+    }
+    let until = if saved_until > 0 || stop > 0 {
+        saved_until
+    } else {
+        let until = block_unix(provider, next)
+            .await?
+            .saturating_sub(OLDER_SEARCH_SECONDS)
+            .max(1);
+        let _ = store
+            .lock()
+            .unwrap()
+            .set_checkpoint(&older_key(machine, "until"), until);
+        until
+    };
+    let installed = crate::packages::registry::PackageRegistry::new(settings.registry_dir())
+        .list(machine)
+        .unwrap_or_default();
+    let scope =
+        super::selection::BridgeScope::read(provider, &cfg.chain, cfg.module, &installed).await;
+    let routes = super::metadata::tracking_routes(settings, machine, &scope).ok()?;
+    let window = older(&store.lock().unwrap(), machine, "window");
+    // Refusals here can be about age, so they are remembered apart from the other searches'.
+    let mut connection = providers.endpoints(&cfg.chain).unwrap_or(&[]).to_vec();
+    connection.push("older".into());
+    let chunk = settings.mcp.event_chunk_size.max(1);
+    let mut scan =
+        super::log_scan::Scan::new((window > 0).then_some(window), chunk).on(Some(&connection));
+    let mut pass = OlderPass::default();
+    let mut consumed = std::collections::HashSet::new();
+    // Counted downwards: `read` blocks below and including `next` are done.
+    let mut read = 0;
+    pass.window = loop {
+        let Some(to) = scan.end(read, next.saturating_sub(stop)) else {
+            break scan.window();
+        };
+        let filter = burn_filter(cfg, deployment, next - to, next - read);
+        match super::log_scan::read(provider, &filter).await {
+            Ok(logs) => {
+                scan.answered();
+                let out = &mut pass.burns;
+                if take_burns(provider, cfg, store, &routes, logs, &mut consumed, out)
+                    .await
+                    .is_err()
+                {
+                    break scan.window();
+                }
+                read = to + 1;
+            }
+            Err(e) if scan.retry_smaller(&e) => {}
+            Err(e) => {
+                tracing::warn!(machine, from = next - to, to = next - read, error = %crate::redact::url(&e), "cctp discovery: older blocks could not be read; trying again later");
+                pass.refused =
+                    read == 0 && !crate::indexer::event_sync::is_transient_connection_error(&e);
+                break scan.window_after(&e);
+            }
+        }
+    };
+    pass.failed = read == 0;
+    pass.next = next.saturating_sub(read);
+    let lowest = (pass.next + 1).min(next);
+    let at_the_end = if stop > 0 {
+        lowest <= stop
+    } else {
+        block_unix(provider, lowest)
+            .await
+            .is_some_and(|t| t <= until)
+    };
+    if !pass.failed && at_the_end {
+        tracing::info!(machine, lowest, "cctp discovery: the older blocks are read");
+        pass.next = 0;
+    }
+    Some(pass)
 }
 
 /// Reopens the ledger row (keyed on the burn's own tx hash) that was closed as never sent
@@ -548,6 +961,15 @@ pub(crate) fn run_id() -> u64 {
         // Within i64: the checkpoints table stores a signed integer.
         (u64::from_be_bytes(word[..8].try_into().unwrap_or_default()) & i64::MAX as u64).max(1)
     })
+}
+
+/// Every checkpoint this scan keeps for one wallet.
+pub(crate) fn scan_keys(machine: &str) -> Vec<String> {
+    let base = cursor_key(machine);
+    [base.clone(), format!("{base}:window")]
+        .into_iter()
+        .chain(schedule_keys(machine))
+        .collect()
 }
 
 fn schedule_keys(machine: &str) -> [String; 3] {
@@ -633,12 +1055,12 @@ pub(crate) fn after_pass(
     }
 }
 
-/// Whether this machine has a bridge in flight (a pending bridge row). An
+/// Whether this machine's wallet has a transfer on its way (`own_transfer`). An
 /// unreadable ledger counts as in flight: the caller's own pace, as before.
 pub(crate) fn bridge_in_flight(store: &IndexerStore, machine: &str) -> bool {
     store.pending_operations().map_or(true, |rows| {
         rows.iter()
-            .any(|op| op.machine == machine && op.kind == "bridge")
+            .any(|op| store.own_transfer(op, machine).unwrap_or(true))
     })
 }
 
@@ -914,6 +1336,65 @@ mod tests {
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
+
+    /// Handing over the blocks from a saved position: a finished older search ends there, one that is
+    /// still going keeps its own, earlier end.
+    #[test]
+    fn a_hand_over_never_shortens_a_search_that_is_still_going() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IndexerStore::open(&dir.path().join("t.db")).unwrap();
+        let state = || ["next", "stop", "until"].map(|n| older(&store, "m", n));
+        hand_over(&store, "m", 500, 900).unwrap();
+        assert_eq!(state(), [899, 500, 0]);
+        // Refused again before the position was saved.
+        hand_over(&store, "m", 500, 950).unwrap();
+        assert_eq!(state(), [949, 500, 0]);
+        // A first search on its way down to a timestamp.
+        start_older(&store, "m", 400).unwrap();
+        store.set_checkpoint(&older_key("m", "until"), 77).unwrap();
+        hand_over(&store, "m", 500, 1_000).unwrap();
+        assert_eq!(state(), [999, 0, 77]);
+    }
+
+    /// Only refusals count. A busy or silent connection neither adds one nor takes one away, and
+    /// nothing is said while the search for new burns fails too.
+    #[test]
+    fn only_refusals_in_a_row_are_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IndexerStore::open(&dir.path().join("t.db")).unwrap();
+        let save = |failed: bool, refused: bool, now: u64| {
+            let pass = OlderPass {
+                next: 100,
+                window: 1,
+                failed,
+                refused,
+                ..Default::default()
+            };
+            pass.save(&store, "m", now, 60);
+        };
+        let said = || older_refused_since(&store, "m");
+        for now in 1..=10 {
+            save(true, false, now);
+        }
+        assert_eq!(said(), None, "busy or silent only");
+        save(true, true, 20);
+        save(true, true, 21);
+        save(true, false, 22);
+        assert_eq!(said(), None, "two refusals");
+        save(true, true, 23);
+        assert_eq!(said(), Some(20));
+        let schedule = |failures| Schedule {
+            run: 1,
+            next_due: 0,
+            failures,
+        };
+        save_schedule(&store, "m", schedule(1));
+        assert_eq!(said(), None, "new burns aren't found either");
+        save_schedule(&store, "m", schedule(0));
+        assert_eq!(said(), Some(20));
+        save(false, false, 24);
+        assert_eq!(said(), None, "an older block was read");
+    }
 
     fn pass(complete: bool, progressed: bool) -> ScanPass {
         ScanPass {

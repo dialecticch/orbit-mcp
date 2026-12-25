@@ -348,7 +348,8 @@ async fn e2e_fork_execution() {
         // estimate, which on this fork is the live chain.
         None,
         &Default::default(),
-        None, // request_digest
+        None,  // request_digest
+        false, // not a close
     )
     .await;
     assert!(
@@ -390,7 +391,8 @@ async fn e2e_fork_execution() {
         // estimate, which on this fork is the live chain.
         None,
         &Default::default(),
-        None, // request_digest
+        None,  // request_digest
+        false, // not a close
     )
     .await;
     assert!(
@@ -432,7 +434,8 @@ async fn e2e_fork_execution() {
         // estimate, which on this fork is the live chain.
         None,
         &Default::default(),
-        None, // request_digest
+        None,  // request_digest
+        false, // not a close
     )
     .await
     .unwrap();
@@ -506,7 +509,8 @@ async fn e2e_fork_execution() {
         // estimate, which on this fork is the live chain.
         None,
         &Default::default(),
-        None, // request_digest
+        None,  // request_digest
+        false, // not a close
     )
     .await
     .unwrap();
@@ -591,7 +595,8 @@ async fn e2e_fork_execution() {
         // estimate, which on this fork is the live chain.
         None,
         &Default::default(),
-        None, // request_digest
+        None,  // request_digest
+        false, // not a close
     )
     .await
     .unwrap();
@@ -777,7 +782,8 @@ async fn mainnet_gate_requires_non_dev_signer() {
         // estimate, which on this fork is the live chain.
         None,
         &Default::default(),
-        None, // request_digest
+        None,  // request_digest
+        false, // not a close
     )
     .await;
     assert!(
@@ -948,7 +954,8 @@ above_daily = "1900"
             &std::sync::Arc::new(orbit_mcp::orbit_hook::OrbitHook::default()),
             None,
             &Default::default(),
-            None, // request_digest
+            None,  // request_digest
+            false, // not a close
         )
         .await
     }
@@ -1498,7 +1505,8 @@ impl HookedSendFixture {
             hook,
             None,
             &Default::default(),
-            None, // request_digest
+            None,  // request_digest
+            false, // not a close
         )
         .await
     }

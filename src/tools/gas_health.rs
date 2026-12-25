@@ -1035,8 +1035,7 @@ impl Service {
             .map(|row| row.balances_json);
         let deadline = tokio::time::Instant::now() + GAS_READS_WITHIN;
         let reads = async {
-            let identity = provider
-                .get_chain_id()
+            let identity = crate::chain::read_cache::chain_id(provider)
                 .await
                 .map_err(|_| "RPC chain identity unavailable")?;
             if crate::chain::chain_id_for(&cfg.chain) != Some(identity) {

@@ -43,10 +43,15 @@ pub(crate) struct Relay {
     /// The wait it names in a refusal.
     retry_after: Option<&'static str>,
     value: U256,
+    /// It asks as much as it delivers, instead of `value`.
+    value_is_amount: bool,
     answered: usize,
     refused: usize,
-    /// The later networks' gas price.
+    /// The later networks' gas price, and the tip paid there on top (0: no fee history).
     price: u128,
+    tip: u128,
+    /// What every wallet holds on the later networks.
+    balance: U256,
 }
 
 pub(crate) type Shared = Arc<Mutex<Relay>>;
@@ -92,7 +97,12 @@ pub(crate) async fn setup(limit: bool) -> (Fixture, Shared) {
                     let at = now(&s.api_base);
                     if s.limit.as_mut().is_none_or(|l| l.answers(at)) {
                         s.answered += 1;
-                        return Json(quote(&req, s.value)).into_response();
+                        let value = if s.value_is_amount {
+                            req["amount"].as_str().unwrap().parse().unwrap()
+                        } else {
+                            s.value
+                        };
+                        return Json(quote(&req, value)).into_response();
                     }
                     s.refused += 1;
                     let mut refused = StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -116,7 +126,16 @@ pub(crate) async fn setup(limit: bool) -> (Fixture, Shared) {
                     let result = match req["method"].as_str().unwrap() {
                         "eth_chainId" => format!("{id:#x}"),
                         "eth_gasPrice" => format!("{:#x}", s.lock().unwrap().price),
-                        "eth_getBalance" => "0x0".to_owned(),
+                        "eth_getBalance" => format!("{:#x}", s.lock().unwrap().balance),
+                        "eth_feeHistory" if s.lock().unwrap().tip > 0 => {
+                            let (base, tip) = {
+                                let s = s.lock().unwrap();
+                                (format!("{:#x}", s.price), format!("{:#x}", s.tip))
+                            };
+                            return Json(json!({ "jsonrpc": "2.0", "id": req["id"], "result": {
+                                "oldestBlock": "0x1", "baseFeePerGas": [base, base],
+                                "gasUsedRatio": [0.5], "reward": [[tip]] } }));
+                        }
                         // A setup estimate asks for more; it is left without an answer.
                         _ => {
                             return Json(json!({ "jsonrpc": "2.0", "id": req["id"],
@@ -154,9 +173,13 @@ pub(crate) async fn setup(limit: bool) -> (Fixture, Shared) {
     (f, relay)
 }
 
-/// What Relay asks for a transfer from now on.
-fn set_value(relay: &Shared, value: U256) {
+pub(crate) fn set_value(relay: &Shared, value: U256) {
     relay.lock().unwrap().value = value;
+}
+
+/// The wallets on the later networks were filled by hand.
+pub(crate) fn fill(relay: &Shared, balance: U256) {
+    relay.lock().unwrap().balance = balance;
 }
 
 /// Forget the pause and the prices of this stand-in.
@@ -167,13 +190,14 @@ fn forget(f: &Fixture) {
 
 /// The offer to move gas to `to`, as every status read there works it out.
 async fn offer(f: &Fixture, to: &str) -> Value {
-    offer_for(f, to, 10u128.pow(16)).await
+    offer_for(f, to, 10u128.pow(16), None).await
 }
 
-async fn offer_for(f: &Fixture, to: &str, need: u128) -> Value {
+async fn offer_for(f: &Fixture, to: &str, need: u128, ceiling: Option<u128>) -> Value {
     let route = GasRoute::Catalog(f.routes.clone());
-    let need = Some(U256::from(need));
-    route_offer(&f.ctx, &route, to, f.ctx.operator.unwrap(), None, need).await
+    let (me, need) = (f.ctx.operator.unwrap(), Some(U256::from(need)));
+    let ceiling = ceiling.map(U256::from);
+    route_offer(&f.ctx, &route, to, me, None, need, ceiling).await
 }
 
 /// What two later networks' setups needed in a real first setup, in wei: the figure counts it at
@@ -244,7 +268,7 @@ async fn figure(f: &Fixture, operator: Address, networks: &[&str]) -> Option<U25
 /// The spending plan's prices: one network after the other, ending at the first refusal.
 pub(crate) async fn plan(f: &Fixture, networks: &[&str]) -> Result<(), PlanError> {
     for to in networks {
-        price_for_plan(&f.ctx, &f.routes, "base", to, None, None).await?;
+        price_for_plan(&f.ctx, &f.routes, "base", to, None, None, None).await?;
     }
     Ok(())
 }
@@ -269,58 +293,73 @@ async fn a_first_setup_with_three_networks_gets_its_plan() {
     assert_eq!(asked(&relay), 4, "the plan: one per later network");
 }
 
+/// The offers for both later networks, as a status read there works them out.
+async fn offers_for_setup(f: &Fixture, available: bool) {
+    for (n, (to, need)) in OFFER_NEEDS.into_iter().enumerate() {
+        let offer = offer_for(f, to, need, Some(FIGURE_NEEDS[n].1)).await;
+        assert_eq!(offer["available"], available, "{to}: {offer}");
+        if !available {
+            assert_eq!(offer["reason"], "no_spare_source_gas", "{to}: {offer}");
+        }
+    }
+}
+
 /// The same with what the figure and the offers really need, which differ by about half: figure,
-/// both offers, figure again, then the plan, within a minute. The offers ask nothing, whether the
-/// agent's wallet on Base is still empty or already funded, and nobody's price is thrown away.
+/// both offers, figure again, then the plan, within a minute. It fits whichever is read first and
+/// whether the agent's wallet on Base is still empty or already funded.
 #[tokio::test]
 async fn the_figure_and_the_offers_leave_the_first_plan_its_answers() {
-    for funded in [false, true] {
+    for (funded, offers_first) in [(false, false), (true, false), (false, true), (true, true)] {
+        let why = format!("funded: {funded}, offers first: {offers_first}");
         let (f, relay) = setup(true).await;
         if !funded {
             f.set_base_payer_balance(U256::ZERO);
         }
-        assert!(figure_for_setup(&f).await.is_some());
-        pass(&f, 2);
-        for (to, need) in OFFER_NEEDS {
-            let offer = offer_for(&f, to, need).await;
-            assert_eq!(offer["available"], funded, "{to}: {offer}");
-            if !funded {
-                assert_eq!(offer["reason"], "no_spare_source_gas", "{to}: {offer}");
-            }
+        if offers_first {
+            offers_for_setup(&f, funded).await;
+            pass(&f, 2);
         }
+        assert!(figure_for_setup(&f).await.is_some(), "{why}");
+        pass(&f, 2);
+        offers_for_setup(&f, funded).await;
         pass(&f, 5);
-        assert!(figure_for_setup(&f).await.is_some());
-        assert_eq!(asked(&relay), 2, "the figure: one per later network");
+        assert!(figure_for_setup(&f).await.is_some(), "{why}");
+        assert_eq!(asked(&relay), 2, "one per later network; {why}");
         pass(&f, 24);
-        assert_eq!(plan(&f, &TWO).await, Ok(()), "funded: {funded}");
-        assert_eq!(asked(&relay), 4, "the plan: one per later network");
+        assert_eq!(plan(&f, &TWO).await, Ok(()), "{why}");
+        assert_eq!(asked(&relay), 4, "the plan: one per later network; {why}");
     }
 }
 
-/// The figure's price is for more than the offer needs. When the wallet can't pay that, the offer
-/// asks for its own amount and says what that price allows; the figure keeps its own.
+/// The wallet can pay for what the offer needs, but not for the larger amount the figure counts:
+/// the offer prices its own amount and says yes, whoever was first. When it can't pay that either,
+/// it says no. The figure keeps its own price all along.
 #[tokio::test]
-async fn an_offer_asks_only_when_the_larger_price_does_not_fit() {
-    let (to, need) = OFFER_NEEDS[1];
-    let larger = 10u128.pow(15);
-    for (spare, own_price, asks, fits) in [
-        (larger, larger, false, true),
-        (larger / 2, larger / 4, true, true),
-        (larger / 2, larger * 10, true, false),
+async fn an_offer_asks_for_its_own_amount_when_the_larger_does_not_fit() {
+    let ((to, need), (_, ceiling)) = (OFFER_NEEDS[1], FIGURE_NEEDS[1]);
+    for (spare, asks, fits) in [
+        (ceiling * 2, 0, true),
+        (need + need / 2, 1, true),
+        (need / 4, 1, false),
     ] {
-        let (f, relay) = setup(false).await;
-        base_spares(&f, spare);
-        assert!(figure_for_setup(&f).await.is_some());
-        set_value(&relay, U256::from(own_price));
-        for _ in 0..2 {
-            let offer = offer_for(&f, to, need).await;
-            assert_eq!(offer["available"], fits, "{spare} {own_price}: {offer}");
-            if !fits {
-                assert_eq!(offer["reason"], "no_spare_source_gas", "{offer}");
+        for offer_first in [false, true] {
+            let why = format!("{spare}, offer first: {offer_first}");
+            let (f, relay) = setup(false).await;
+            relay.lock().unwrap().value_is_amount = true;
+            base_spares(&f, spare);
+            if !offer_first {
+                assert!(figure_for_setup(&f).await.is_some(), "{why}");
             }
+            for _ in 0..2 {
+                let offer = offer_for(&f, to, need, Some(ceiling)).await;
+                assert_eq!(offer["available"], fits, "{why}: {offer}");
+                if !fits {
+                    assert_eq!(offer["reason"], "no_spare_source_gas", "{why}: {offer}");
+                }
+            }
+            assert!(figure_for_setup(&f).await.is_some(), "{why}");
+            assert_eq!(asked(&relay), 2 + asks, "{why}");
         }
-        assert!(figure_for_setup(&f).await.is_some());
-        assert_eq!(asked(&relay), 2 + usize::from(asks), "{spare} {own_price}");
     }
 }
 
@@ -512,4 +551,50 @@ fn a_plan_refused_for_now_says_when_to_try_again() {
         (r.code, r.retry),
         (Some("gas_price_unavailable"), Some(true))
     );
+}
+
+/// What a network pays in tips counts in what is delivered there, like its base fee.
+#[tokio::test]
+async fn the_tip_counts_in_what_is_delivered() {
+    let (f, relay) = setup(false).await;
+    let delivered = || async {
+        let (v, _) = price_for_plan(&f.ctx, &f.routes, "base", "optimism", None, None, None)
+            .await
+            .unwrap();
+        v["amount_out_raw"]
+            .as_str()
+            .unwrap()
+            .parse::<U256>()
+            .unwrap()
+    };
+    let floor = |price| crate::setup::gas_floor_wei(crate::setup::GasRole::Operator, price);
+    assert_eq!(delivered().await, floor(100_000_000));
+    relay.lock().unwrap().tip = 2_000_000_000;
+    assert_eq!(delivered().await, floor(2_100_000_000));
+}
+
+/// The tip jumps by half and falls again while the page reads the figure. The plan comes, or is
+/// refused with the known sentence and comes a minute later.
+#[tokio::test]
+async fn a_tip_that_jumps_while_the_figure_is_read_still_leaves_a_plan() {
+    let (f, relay) = setup(true).await;
+    let me = f.ctx.operator.unwrap();
+    for step in 0..11 {
+        relay.lock().unwrap().tip = if (4..7).contains(&step) {
+            50_000_000
+        } else {
+            0
+        };
+        figure(&f, me, &TWO).await;
+        pass(&f, 5);
+    }
+    let figure_asked = asked(&relay);
+    let first = plan(&f, &TWO).await;
+    println!(
+        "figure asked {figure_asked}, plan {first:?}, asked {}",
+        asked(&relay)
+    );
+    assert!(first == Ok(()) || first == busy(), "{first:?}");
+    pass(&f, 60);
+    assert_eq!(plan(&f, &TWO).await, Ok(()));
 }

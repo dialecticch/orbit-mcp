@@ -3,6 +3,9 @@ use crate::{settings::Settings, watchdog_config as config, watchdog_runtime as r
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[path = "watchdog_restart_progress.rs"]
+pub mod progress;
+
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RestartArgs {
@@ -414,6 +417,13 @@ pub fn outside_supervisor_note(state: &Path) -> Option<String> {
     ))
 }
 impl Instance {
+    fn gone(&self) -> bool {
+        !crate::single_instance::ProcessStamp {
+            pid: self.pid,
+            start: Some(self.process_start.clone()),
+        }
+        .is_live()
+    }
     fn live(&self) -> bool {
         self.version == 1
             && crate::single_instance::ProcessStamp {
@@ -657,13 +667,10 @@ fn resume_review(
     let state = settings.state_dir();
     let request = read::<Request>(&path(&state, "restart-request.json")).ok()??;
     let ack = read::<Request>(&path(&state, "restart-ack.json")).ok()??;
-    let stamp = crate::single_instance::ProcessStamp {
-        pid: request.instance.pid,
-        start: Some(request.instance.process_start.clone()),
-    };
     if !same_identity(&request.identity, identity)
         || !ack_matches(&request, &ack)
-        || stamp.is_live()
+        || !request.instance.gone()
+        || crate::watchdog_autostart::turned_off(&state).is_some()
     {
         return None;
     }
@@ -792,70 +799,78 @@ pub(crate) fn stop_running(state: &Path, polls: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Holds StartupLock, asks the exact capable daemon to exit, then acquires its
-/// RuntimeLock. Caller starts via prepare_watchdog only after this returns ready.
-pub async fn stop_and_refresh(
+/// [`ask_to_stop`]'s refusal while a turn-off is under way.
+pub const TURNING_OFF: &str = "Protection is being turned off. Nothing was changed.";
+
+/// What came of asking for a stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// The request is valid until then.
+    Until(i64),
+    /// This restart is over: another process runs already.
+    Over,
+}
+/// Whether another process than `old` has registered here and runs.
+fn another_runs(state: &Path, old: &Instance) -> bool {
+    read::<Instance>(&path(state, "control.json"))
+        .ok()
+        .flatten()
+        .is_some_and(|i| i.instance_id != old.instance_id && i.live())
+}
+/// A turn-off whose command ended early: `instance` was asked to stop for it and still may, or has
+/// agreed to.
+fn turning_off(state: &Path, instance_id: &str) -> Result<bool, String> {
+    if crate::watchdog_autostart::turned_off(state).is_none() {
+        return Ok(false);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let for_it = |r: &Request| r.instance.instance_id == instance_id && r.rpc_revision.is_empty();
+    let asked = read::<Request>(&path(state, "restart-request.json"))?
+        .is_some_and(|r| for_it(&r) && r.expires_at >= now);
+    let agreed = read::<Request>(&path(state, "restart-ack.json"))?.is_some_and(|r| for_it(&r));
+    Ok(asked || agreed)
+}
+
+/// Asks the exact reviewed process to stop between two polls. Holds the startup lock only to ask, so
+/// protection can still be turned off while it is waited for. The same review again asks nothing
+/// new and doesn't make the wait longer.
+pub fn ask_to_stop(
     settings: &Settings,
     args: &RestartArgs,
     current: impl Fn() -> Settings,
-) -> Result<bool, String> {
+) -> Result<Asked, String> {
     let state = settings.state_dir();
     let _startup = runtime::StartupLock::acquire(&state)?;
+    if turning_off(&state, &args.expected_instance_id)? {
+        return Err(TURNING_OFF.into());
+    }
     let config_path = path(&state, "watchdog.toml");
     let before = config::read(&config_path)?;
     let expected = crate::watchdog_settings::scope(settings, &args.identity)?;
     let request_path = path(&state, "restart-request.json");
-    let prior = read::<Request>(&request_path)?.filter(|r| {
-        r.instance.instance_id == args.expected_instance_id
-            && r.before_revision == args.expected_revision
-            && r.rpc_revision == args.expected_rpc_revision
-            && same_identity(&r.identity, &args.identity)
-    });
-    // A retry after the replacement was saved must never stop its new process.
+    let prior = read::<Request>(&request_path)?
+        .into_iter()
+        .chain(progress::request(&state))
+        .find(|r| is_for(r, args));
     if let Some(prior) = &prior {
-        let ack = read::<Request>(&path(&state, "restart-ack.json"))?;
-        let stamp = crate::single_instance::ProcessStamp {
-            pid: prior.instance.pid,
-            start: Some(prior.instance.process_start.clone()),
-        };
-        if prior.after_revision == runtime::digest(&before)
-            && !stamp.is_live()
-            && ack.as_ref().is_some_and(|a| ack_matches(prior, a))
-        {
-            let cfg = config::parse(&before)?;
-            if rpc_metadata(settings, Some(&cfg))["current_revision"].as_str()
-                != Some(args.expected_rpc_revision.as_str())
-            {
-                return Err(
-                    "RPC settings changed after restart; review the current configuration".into(),
-                );
+        // It has stopped: only its start is left. A new process is never stopped for an old review.
+        if prior.instance.gone() {
+            if another_runs(&state, &prior.instance) {
+                return Ok(Asked::Over);
             }
-            config::validate_startup_settings(&before, &current(), expected.guardian)?;
-            return Ok(true);
+            check_reviewed(settings, args, &before, &prior.after_revision)?;
+            progress::ask_again(&state, prior)?;
+            return Ok(Asked::Until(prior.expires_at));
+        }
+        if progress::is_open(&state) && progress::request(&state).is_some_and(|r| r.id == prior.id)
+        {
+            return Ok(Asked::Until(prior.expires_at));
         }
     }
     let after = planned(settings, args, &before)?;
-    let mut request = if let Some(prior) = prior {
-        prior
-    } else {
-        let instance = confirmed_instance(&state, &before, &expected)?;
-        if instance.instance_id != args.expected_instance_id {
-            return Err(
-                "The watchdog process changed since review; refresh before restarting".into(),
-            );
-        }
-        Request {
-            id: format!("{:032x}", rand::random::<u128>()),
-            identity: args.identity.clone(),
-            instance,
-            before_revision: args.expected_revision.clone(),
-            after_revision: runtime::digest(&after),
-            rpc_revision: args.expected_rpc_revision.clone(),
-            expires_at: 0,
-        }
-    };
-    if request.after_revision != runtime::digest(&after) {
-        return Err("Prepared restart changed; refresh the review".into());
+    let instance = confirmed_instance(&state, &before, &expected)?;
+    if instance.instance_id != args.expected_instance_id {
+        return Err("The watchdog process changed since review; refresh before restarting".into());
     }
     let fresh = current();
     if fresh.state_dir() != state || planned(&fresh, args, &before)? != after {
@@ -864,31 +879,81 @@ pub async fn stop_and_refresh(
     if config::read(&config_path)? != before {
         return Err("Watchdog configuration changed before restart; refresh the review".into());
     }
-    // The request is durable. Timeout is pending, not permission to kill or duplicate.
-    request.expires_at = chrono::Utc::now().timestamp() + 300;
+    // It runs and the person wants it running, so a mark left behind doesn't count.
+    crate::watchdog_autostart::clear_turned_off(&state)?;
+    let request = Request {
+        id: format!("{:032x}", rand::random::<u128>()),
+        identity: args.identity.clone(),
+        instance,
+        before_revision: args.expected_revision.clone(),
+        after_revision: runtime::digest(&after),
+        rpc_revision: args.expected_rpc_revision.clone(),
+        // Running out is not permission to kill or duplicate.
+        expires_at: chrono::Utc::now().timestamp() + 300,
+    };
+    progress::begin(&state, &request)?;
     write(&request_path, &request)?;
-    for _ in 0..120 {
-        let ack = read::<Request>(&path(&state, "restart-ack.json"))?;
-        let stamp = crate::single_instance::ProcessStamp {
-            pid: request.instance.pid,
-            start: Some(request.instance.process_start.clone()),
-        };
-        if ack.as_ref().is_some_and(|a| ack_matches(&request, a)) && !stamp.is_live() {
-            let _runtime = runtime::RuntimeLock::acquire(&state)?;
-            let fresh = current();
-            if fresh.state_dir() != state || planned(&fresh, args, &before)? != after {
-                return Err(
-                    "Watchdog stopped, but Orbit settings changed; refresh before starting it"
-                        .into(),
-                );
-            }
-            config::validate_startup_settings(&after, &fresh, expected.guardian)?;
-            config::save_startup(&config_path, Some(&before), &after)?;
-            return Ok(true);
+    Ok(Asked::Until(request.expires_at))
+}
+fn is_for(r: &Request, args: &RestartArgs) -> bool {
+    r.instance.instance_id == args.expected_instance_id
+        && r.before_revision == args.expected_revision
+        && r.rpc_revision == args.expected_rpc_revision
+        && same_identity(&r.identity, &args.identity)
+}
+
+/// Whether the reviewed process has stopped and no other runs.
+pub fn has_stopped(state: &Path) -> bool {
+    progress::request(state).is_some_and(|r| r.instance.gone())
+        && runtime::RuntimeLock::claim_for_start(state).is_ok()
+}
+
+/// The saved settings are the reviewed ones, or become them; returns those to save.
+fn check_reviewed(
+    settings: &Settings,
+    args: &RestartArgs,
+    before: &[u8],
+    after_revision: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    if runtime::digest(before) == after_revision {
+        let expected = crate::watchdog_settings::scope(settings, &args.identity)?;
+        let cfg = config::parse(before)?;
+        if rpc_metadata(settings, Some(&cfg))["current_revision"].as_str()
+            != Some(args.expected_rpc_revision.as_str())
+        {
+            return Err(
+                "RPC settings changed after restart; review the current configuration".into(),
+            );
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        config::validate_startup_settings(before, settings, expected.guardian)?;
+        return Ok(None);
     }
-    Ok(false)
+    let after = planned(settings, args, before)?;
+    if runtime::digest(&after) != after_revision {
+        return Err("Prepared restart changed; refresh the review".into());
+    }
+    Ok(Some(after))
+}
+
+/// Saves the reviewed settings after the old process stopped. The caller keeps both locks up to the
+/// start.
+pub fn save_reviewed(
+    settings: &Settings,
+    args: &RestartArgs,
+    _startup: &runtime::StartupLock,
+    _runtime: &runtime::RuntimeLock,
+) -> Result<(), String> {
+    let state = settings.state_dir();
+    let request = progress::request(&state)
+        .filter(|r| is_for(r, args))
+        .ok_or("No restart with this review is known here; refresh the review")?;
+    let config_path = path(&state, "watchdog.toml");
+    let before = config::read(&config_path)?;
+    if let Some(after) = check_reviewed(settings, args, &before, &request.after_revision)? {
+        progress::keep_earlier(&state, &before)?;
+        config::save_startup(&config_path, Some(&before), &after)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

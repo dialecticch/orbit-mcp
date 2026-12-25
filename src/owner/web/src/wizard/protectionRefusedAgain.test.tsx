@@ -34,14 +34,14 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
    :<SetupProtection context={context} live={live} protection={protection} navigate={()=>{}}/>);});
   await settle();
  };
- const refuseOnce=async()=>{await open();await press(APPROVE);expect(text()).toContain('Protection isn’t on yet.');expect(button(APPROVE)).toBeUndefined();expect(enable).toHaveBeenCalledOnce();};
+ const refuseOnce=async()=>{await open();await press(APPROVE);expect(text()).toContain(WORDS);expect(button(APPROVE)).toBeUndefined();expect(enable).toHaveBeenCalledOnce();};
  beforeEach(()=>{read=vi.fn(async()=>plan);enable=vi.fn(async()=>({})).mockRejectedValueOnce(refused());});
 
  it.each(['none','refused'] as const)('Check again brings back the plan with its amounts and Approve, and sends nothing (last request: %s)',async lastEnable=>{
   await refuseOnce();
   read.mockImplementation(async()=>({...plan,revision:'r2',lastEnable}));
   await press('Check again');
-  expect(text()).not.toContain('Protection isn’t on yet.');
+  expect(text()).not.toContain(WORDS);
   expect(text()).toContain('will be sent from your agent’s wallet.');
   expect(button(APPROVE)!.props.disabled).toBe(false);
   expect(enable).toHaveBeenCalledOnce();
@@ -54,7 +54,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
   await refuseOnce();
   enable.mockRejectedValueOnce(refused());
   await press('Check again');await press(APPROVE);
-  expect(text()).toContain('Protection isn’t on yet.');expect(button(APPROVE)).toBeUndefined();
+  expect(text()).toContain(WORDS);expect(button(APPROVE)).toBeUndefined();
   await press('Check again');
   expect(button(APPROVE)).toBeTruthy();
   expect(enable).toHaveBeenCalledTimes(2);
@@ -68,7 +68,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
   await refuseOnce();
   read.mockRejectedValueOnce(new Error('connection reset'));
   await press('Check again');
-  expect(text()).toContain('Protection isn’t on yet.');expect(button(APPROVE)).toBeUndefined();
+  expect(text()).toContain(WORDS);expect(button(APPROVE)).toBeUndefined();
   await act(async()=>{await vi.advanceTimersByTimeAsync(6_000);});await settle();
   expect(button(APPROVE)).toBeTruthy();expect(enable).toHaveBeenCalledOnce();
  });
@@ -76,7 +76,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
   await refuseOnce();
   read.mockImplementation(async()=>({...plan,revision:'r2',lastEnable,...(lastEnable==='pending'?{transactionHash:'0x'+'5'.repeat(64)}:{})}));
   await press('Check again');
-  if(lastEnable==='unknown')expect(text()).toContain('Protection isn’t on yet.');
+  if(lastEnable==='unknown')expect(text()).toContain(WORDS);
   expect(button(APPROVE)).toBeUndefined();expect(enable).toHaveBeenCalledOnce();
   await act(async()=>{await vi.advanceTimersByTimeAsync(WAITING_GAS_RECHECK_MS+1_000);});await settle();
   expect(button(APPROVE)).toBeUndefined();expect(enable).toHaveBeenCalledOnce();
@@ -89,7 +89,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
   await refuseOnce();
   read.mockImplementation(async()=>({...plan,revision:'r2',available:false}));
   await press('Check again');
-  expect(text()).toContain('Protection isn’t on yet.');expect(button(APPROVE)).toBeUndefined();
+  expect(text()).toContain(WORDS);expect(button(APPROVE)).toBeUndefined();
  });
  it('a read that began before Check again doesn’t bring Approve back; the one after it does',async()=>{
   read.mockImplementation(async()=>({...plan,expires_at:Math.floor(Date.now()/1000)+5}));
@@ -100,7 +100,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
   await act(async()=>{await vi.advanceTimersByTimeAsync(5_500);});await settle();expect(early).toBeTruthy();
   await press('Check again');expect(late).toBeTruthy();
   await act(async()=>{early({...plan,revision:'old'});});await settle();
-  expect(text()).toContain('Protection isn’t on yet.');expect(button(APPROVE)).toBeUndefined();
+  expect(text()).toContain(WORDS);expect(button(APPROVE)).toBeUndefined();
   await act(async()=>{late({...plan,revision:'new'});});await settle();
   expect(button(APPROVE)).toBeTruthy();expect(enable).toHaveBeenCalledOnce();
  });
@@ -109,7 +109,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
   read.mockImplementation(async()=>({...plan,revision:'r2'}));
   await act(async()=>{await vi.advanceTimersByTimeAsync(WAITING_GAS_RECHECK_MS+1_000);});await settle();
   expect(read.mock.calls.length).toBeGreaterThan(2);
-  expect(text()).toContain('Protection isn’t on yet.');expect(enable).toHaveBeenCalledOnce();
+  expect(text()).toContain(WORDS);expect(enable).toHaveBeenCalledOnce();
  });
  it('a plan the page would start by itself waits for the click after Check again',async()=>{
   await refuseOnce();
@@ -123,7 +123,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
  it('protection was on and only its fees are short: Add fees comes back, and one press is one request',async()=>{
   read.mockImplementation(async()=>({...plan,lastEnable:'confirmed'}));
   await open();await press('Add fees');
-  expect(text()).toContain('Protection isn’t on yet.');expect(button('Add fees')).toBeUndefined();
+  expect(text()).toContain(WORDS);expect(button('Add fees')).toBeUndefined();
   read.mockImplementation(async()=>({...plan,revision:'r2',lastEnable:'confirmed'}));
   await press('Check again');
   expect(text()).toContain('Your protection wallet needs fees.');expect(enable).toHaveBeenCalledOnce();
@@ -135,7 +135,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
   await refuseOnce();
   read.mockImplementation(async()=>short);
   await press('Check again');
-  expect(text()).not.toContain('Protection isn’t on yet.');
+  expect(text()).not.toContain(WORDS);
   expect(text()).toContain('Add to your agent’s wallet');expect(text()).toContain('0x'+'6'.repeat(40));expect(text()).toContain('0.002');
   expect(button(APPROVE)).toBeUndefined();
   read.mockImplementation(async()=>({...plan,revision:'r3'}));
@@ -146,7 +146,7 @@ describe.each(['setup','added network'] as const)('after a refused request (%s)'
   await refuseOnce();
   read.mockImplementation(async()=>({...short,lastEnable}));
   await press('Check again');
-  expect(text()).toContain('Protection isn’t on yet.');expect(button(APPROVE)).toBeUndefined();expect(enable).toHaveBeenCalledOnce();
+  expect(text()).toContain(WORDS);expect(button(APPROVE)).toBeUndefined();expect(enable).toHaveBeenCalledOnce();
  });
  it('waiting for gas stays the quiet wait: Check now brings no Approve',async()=>{
   enable=vi.fn(async()=>({})).mockRejectedValueOnce(refused('protection_waiting_for_gas',{retry:true}));

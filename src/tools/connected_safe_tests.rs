@@ -49,6 +49,7 @@ async fn connect(svc: &Service, apply: bool) -> Result<serde_json::Value, McpErr
                 module: None,
             }]),
             apply_config: Some(apply),
+            disconnect: None,
         }))
         .await?;
     Ok(serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap())
@@ -223,6 +224,11 @@ async fn an_unknown_owner_is_listed_marked_and_never_asked_for_money() {
     assert!(row(&page, "base-safe")["safe"].is_string(), "{page}");
     assert_eq!(row(&page, "base-safe")["ownership_not_confirmed"], true);
     assert!(row(&page, "demo")["ownership_not_confirmed"].is_null());
+    // A wallet Orbit can't confirm is said to be that, and nothing else.
+    for rows in [&agent, &page] {
+        assert!(row(rows, "base-safe")["not_set_up"].is_null(), "{rows}");
+        assert!(row(rows, "demo")["not_set_up"].is_null(), "{rows}");
+    }
 
     // get_first_action and get_onboarding_status: nothing asks for money.
     #[cfg(feature = "write")]
@@ -249,7 +255,11 @@ async fn an_unknown_owner_is_listed_marked_and_never_asked_for_money() {
         let text = r.content[0].as_text().unwrap().text.clone();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["ownership_not_confirmed"], true, "{what}: {v}");
-        assert_eq!(v["next"], connected_safe::NOT_CONFIRMED_NEXT, "{what}: {v}");
+        assert_eq!(
+            v["next"],
+            connected_safe::not_confirmed_next(true),
+            "{what}: {v}"
+        );
         assert!(
             !text.contains("deposit into the Safe") && !text.contains("Fund this Safe"),
             "{what}: {text}"
@@ -536,6 +546,13 @@ fn every_request_for_money_is_held_back_or_is_about_something_else() {
                 "the deposit address is a completion fact",
             ],
         ),
+        (
+            "says which actions are refused right now; nobody is asked for anything",
+            &[
+                "actions that add money are refused until it can be",
+                "the loss check has stopped actions that add money",
+            ],
+        ),
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = vec![root.clone()];
@@ -593,6 +610,7 @@ fn every_request_for_money_is_held_back_or_is_about_something_else() {
     for said in [
         connected_safe::NOT_CONFIRMED,
         connected_safe::NOT_CONFIRMED_NEXT,
+        connected_safe::OUT_FIRST,
     ] {
         assert!(!connected_safe::asks_for_money(said));
     }
@@ -795,6 +813,7 @@ async fn a_supplied_module_the_safe_has_not_enabled_is_refused() {
                 module: Some(MODULE.to_checksum(None)),
             }]),
             apply_config: Some(true),
+            disconnect: None,
         }))
         .await
         .unwrap_err();
@@ -861,4 +880,52 @@ fn a_module_record_that_names_no_safe_lets_none_through() {
     assert_eq!(store.set_up_here("base", safe), Ok(true));
     let other = Address::repeat_byte(0x5b);
     assert_eq!(store.set_up_here("base", other), Ok(false));
+}
+
+/// Taken out and connected again: judged by the same check, and marked again.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn a_wallet_taken_out_is_judged_and_marked_again_when_connected_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = network(Some(STRANGER));
+    {
+        // This Orbit has no key yet; the module is still asked whether it is Orbit's.
+        use crate::chain::module::IMakinaXModule as M;
+        use alloy::sol_types::{SolCall as _, SolValue as _};
+        let account = Address::ZERO;
+        for call in [
+            M::isOperatorCall(account).abi_encode(),
+            M::isGuardianCall { account }.abi_encode(),
+        ] {
+            let mut st = stub.lock().unwrap();
+            st.calls.insert((MODULE, call), false.abi_encode());
+        }
+    }
+    let url = rpc::serve(stub).await;
+    reference_rpc::set_test_references(vec![url.clone()]);
+    let svc = service(dir.path(), &url).await;
+    // The only other wallet has no role to ask about here; what matters is the connected one.
+    let s = svc.settings();
+    std::fs::write(s.config_path(), toml::to_string(&s).unwrap()).unwrap();
+    connect(&svc, true).await.unwrap();
+    let name = "base-safe-2266";
+    assert!(connected_safe::not_confirmed(&svc.settings(), name));
+    let out = |svc: &Service| {
+        let args =
+            serde_json::from_value(serde_json::json!({"safe": name, "disconnect": true})).unwrap();
+        let svc = svc.clone();
+        async move { svc.disconnect_wallet(args).await }
+    };
+    out(&svc).await.unwrap();
+    assert!(!svc.settings().machines.contains_key(name));
+    // A lost mark would come back too.
+    std::fs::remove_dir_all(dir.path().join("connected-safes")).unwrap();
+    let v = connect(&svc, true).await.unwrap();
+    assert_eq!(v["approval_keys"][0]["ownership"], "not_confirmed", "{v}");
+    assert!(connected_safe::not_confirmed(&svc.settings(), name));
+    out(&svc).await.unwrap();
+    // Refused when the user's key is known by now and doesn't control it.
+    finished_setup(dir.path(), "mainnet", OTHER_SAFE, USER);
+    let e = connect(&svc, true).await.unwrap_err();
+    assert_eq!(code(&e), "not_the_users_safe", "{}", e.message);
 }

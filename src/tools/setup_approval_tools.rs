@@ -37,6 +37,17 @@ use alloy::primitives::{Address, keccak256};
 use rmcp::ErrorData as McpError;
 use serde_json::{Value, json};
 
+/// No limits were ever activated on this Orbit: no limits document or record on disk
+/// ([`crate::policy::ever_governed::never_governed`]) and no activated limits in the proposal
+/// journal. Unreadable counts as activated (fail closed).
+pub(crate) fn never_governed(ctx: &crate::pipeline::PipelineCtx) -> bool {
+    crate::policy::ever_governed::never_governed(&ctx.mandates)
+        && ctx.indexer.lock().ok().is_some_and(|i| {
+            i.activated_proposal_bodies(crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY)
+                .is_ok_and(|b| b.is_empty())
+        })
+}
+
 const SIGNATURE_UNREADABLE: Refused = Refused {
     code: "owner_signature_unreadable",
     message: "That signature couldn't be read. Nothing was changed. Ask the owner to copy the whole signature again.",
@@ -486,17 +497,9 @@ impl Service {
         Ok(out)
     }
 
-    /// No limits were ever activated on this Orbit: no limits
-    /// document or record on disk ([`crate::policy::ever_governed::never_governed`])
-    /// and no activated limits in the proposal journal. Unreadable counts
-    /// as activated (fail closed).
-    fn never_governed(&self) -> bool {
-        let ctx = self.pipeline();
-        crate::policy::ever_governed::never_governed(&ctx.mandates)
-            && ctx.indexer.lock().ok().is_some_and(|i| {
-                i.activated_proposal_bodies(crate::policy::g1_runtime::GLOBAL_PROPOSAL_KEY)
-                    .is_ok_and(|b| b.is_empty())
-            })
+    /// [`never_governed`] on this service's pipeline.
+    pub(super) fn never_governed(&self) -> bool {
+        never_governed(&self.pipeline())
     }
 
     /// Whether no Safe exists yet.

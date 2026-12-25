@@ -2,7 +2,7 @@
 //! an explicit enable retains the selected source and exact operation identities.
 // Needed only by this file's `#[cfg(test)]` submodules (via `use super::*`); the unused-import
 // lint does not see through an anonymous trait import (see `Providers::from_settings`).
-use super::Service;
+use super::{Service, onboard_tools::StartAs};
 #[allow(unused_imports)]
 use crate::chain::ProvidersExt as _;
 use crate::{
@@ -19,6 +19,8 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+mod top_up_wait;
 type Result<T> = std::result::Result<T, String>;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -77,6 +79,33 @@ struct Review {
     /// and the top-up after it is not: a slow swap receipt must not leave the guardian unfunded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     steps_expire_at: Option<i64>,
+    /// The approved payment this review takes the place of, while that one is still open. It always
+    /// needs its own approval, and only one of the two payments can go through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<Replaced>,
+    /// What the guardian held when this review was made, on its way to [`store`]: a top-up out of the
+    /// Safe is refused once it holds more. Never in the plan's own file, which an earlier Orbit must
+    /// still read.
+    #[serde(skip)]
+    guardian_balance: Option<U256>,
+    /// This review says that Orbit can close its payment for the network fee once it isn't needed
+    /// ([`CLOSABLE`]), so approving it covers that. Absent on reviews from before that sentence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    closable: bool,
+}
+/// What such a review tells the owner before they approve it.
+const CLOSABLE: &str =
+    "If this payment is no longer needed, Orbit can close it and pays only the network fee.";
+/// A payment to the guardian that is still open.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replaced {
+    /// The saved record it belongs to.
+    record: B256,
+    /// The revision it was approved under, which the plan goes on showing until this one is approved.
+    revision: B256,
+    plan_id: B256,
+    amount: U256,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,9 +122,99 @@ struct Record {
     /// review, not yet approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consent: Option<Consent>,
+    /// Whether protection was started for this enable, once it is approved. Absent before that, and
+    /// on a record from an Orbit that didn't keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<Start>,
+}
+/// The watchdog start an approved enable leads to.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Start {
+    /// A start for this enable answered; its first check may still be to come.
+    made: bool,
+    /// Orbit's own rounds for it so far, and when the next one is due
+    /// ([`Service::approved_starts_once`]).
+    #[serde(default)]
+    rounds: usize,
+    #[serde(default)]
+    next_at: i64,
+    /// The start was made with what the guardian held, while the payment was still open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    payment_open: bool,
+    /// Why such a start didn't come about, in the owner's words. The payment stays tracked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<String>,
+}
+/// The pause in seconds before each of Orbit's own rounds for an approved enable whose request ended
+/// before protection started. After the last one Orbit reads and starts nothing more by itself.
+const START_ROUND_PAUSES_S: [i64; 4] = [60, 120, 300, 900];
+/// How long past its due time a plan read still waits for a round.
+const START_ROUND_LATE_S: i64 = 120;
+impl Start {
+    fn approved(now: i64) -> Self {
+        Self {
+            made: false,
+            next_at: now + START_ROUND_PAUSES_S[0],
+            ..Self::default()
+        }
+    }
+    /// `rounds` are used up; the next one, if any, waits its pause from `now`.
+    fn after(rounds: usize, now: i64) -> Self {
+        Self {
+            rounds,
+            next_at: now + START_ROUND_PAUSES_S.get(rounds).copied().unwrap_or(0),
+            ..Self::default()
+        }
+    }
+}
+impl Record {
+    fn start_made(&self) -> bool {
+        self.start.as_ref().is_some_and(|s| s.made)
+    }
+    /// Funded, and the start this enable leads to is still to be made.
+    fn start_to_come(&self) -> bool {
+        self.status == "funded" && self.start.as_ref().is_some_and(|s| !s.made)
+    }
+    /// The payment still isn't confirmed, and Orbit no longer looks for it by itself: its rounds
+    /// are used up, or none came in time.
+    fn start_checks_ended(&self, now: i64) -> bool {
+        self.status == "unknown"
+            && self.start.as_ref().is_some_and(|s| {
+                !s.made
+                    && (s.rounds >= START_ROUND_PAUSES_S.len()
+                        || now > s.next_at + START_ROUND_LATE_S)
+            })
+    }
 }
 /// Mirrors the credential flow's consent anchor (`credential_tools::Consent`): the original
 /// review shown fixes the caps, so refreshes never compound them.
+/// Which text the owner approved. Only what that text said is covered by the approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovedText {
+    /// The protection plan, with the sentence on closing its payment ([`CLOSABLE`]).
+    PlanWithClosing,
+    /// The protection plan, without it.
+    Plan,
+    /// The setup review.
+    Setup,
+    /// The spending plan.
+    SpendingPlan,
+    /// Something else the owner approved earlier.
+    Other,
+}
+impl ApprovedText {
+    /// `by`: what the owner had approved before this enable, so that nobody was asked about `review`.
+    fn of(by: Option<&str>, review: &Review) -> Self {
+        match by {
+            None if review.closable => Self::PlanWithClosing,
+            None => Self::Plan,
+            Some("setup_permission" | SETUP_APPROVAL) => Self::Setup,
+            Some("spending_plan") => Self::SpendingPlan,
+            Some(_) => Self::Other,
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Consent {
@@ -105,6 +224,9 @@ struct Consent {
     /// whose review disclosed this exact plan ([`SetupDisclosure`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     approved_by: Option<String>,
+    /// Absent on approvals from before it was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<ApprovedText>,
 }
 /// The revision the owner approves: the original review of the consent
 /// that covers this record.
@@ -197,6 +319,7 @@ fn carried_anchor(ctx: &PipelineCtx, identity: &Identity, previous: &Record) -> 
             original: previous.review.clone(),
             approved: false,
             approved_by: None,
+            text: None,
         })
     })
 }
@@ -225,6 +348,11 @@ fn store(
         return Ok((current, record));
     }
     let revision = id(&review)?;
+    if let Some(balance) = review.guardian_balance {
+        let guardian = review.guardian;
+        let held = writes::earlier_top_up::Held { guardian, balance };
+        writes::earlier_top_up::save_held(&ctx.settings.state_dir(), revision, held)?;
+    }
     let record = Record {
         review,
         status: "prepared".into(),
@@ -232,6 +360,7 @@ fn store(
         completed_steps: 0,
         next: None,
         consent,
+        start: None,
     };
     save(&ctx.settings.state_dir(), revision, &record)?;
     crate::watchdog_config::save(
@@ -249,10 +378,58 @@ fn standing_consent(record: &Record) -> Consent {
         original: record.review.clone(),
         approved: false,
         approved_by: None,
+        text: None,
     })
+}
+/// Where the review that would take an open payment's place is kept. The open one stays the scope's
+/// current record until the new one is approved.
+fn offer_path(ctx: &PipelineCtx, identity: &Identity) -> Result<PathBuf> {
+    Ok(key(ctx, identity)?.with_extension("offer.json"))
+}
+fn point(path: &Path, revision: B256) -> Result<()> {
+    crate::watchdog_config::save(
+        path,
+        &serde_json::to_vec(&revision).map_err(|_| "Protection identity invalid")?,
+    )
+}
+/// The offered review that takes the place of the payment sent for `open`, while there is one.
+fn offered(ctx: &PipelineCtx, identity: &Identity, open: B256) -> Option<(B256, Record)> {
+    let bytes = crate::watchdog_config::read(&offer_path(ctx, identity).ok()?).ok()?;
+    let id_: B256 = serde_json::from_slice(&bytes).ok()?;
+    let record = load(&ctx.settings.state_dir(), id_).ok()?;
+    (record.status == "prepared"
+        && matches(ctx, identity, &record.review)
+        && record
+            .review
+            .replaces
+            .as_ref()
+            .is_some_and(|r| r.record == open))
+    .then_some((id_, record))
+}
+/// A replacement that was approved but never signed changed nothing: the payment it would have
+/// replaced is the scope's current one again. Caller holds enable.lock.
+fn back_to_open_payment(
+    ctx: &PipelineCtx,
+    identity: &Identity,
+    record: &Record,
+) -> Result<Option<(B256, Record)>> {
+    let (Some(open), Source::OperatorNative { plan_id }) =
+        (&record.review.replaces, &record.review.source)
+    else {
+        return Ok(None);
+    };
+    if record.status != "refused" || writes::guardian_funding::attempted(ctx, *plan_id)? {
+        return Ok(None);
+    }
+    let prior = load(&ctx.settings.state_dir(), open.record)?;
+    point(&key(ctx, identity)?, open.record)?;
+    let _ = std::fs::remove_file(offer_path(ctx, identity)?);
+    Ok(Some((open.record, prior)))
 }
 /// Two quotes are the same plan when only their timing differs. An agent-wallet transfer's own
 /// plan id carries its issue time too, so it is compared through the review's amounts, fees and gas.
+/// A plan that pays out of the Safe is never the same one: used again, the balance saved with it
+/// would be out of date (`writes::earlier_top_up::held_of`).
 fn same_quote(a: &Review, b: &Review) -> bool {
     let strip = |r: &Review| {
         let mut r = r.clone();
@@ -318,6 +495,7 @@ fn prune_expired(state: &Path, now: i64) {
             && now > record.review.expires_at
         {
             let _ = std::fs::remove_file(&p);
+            writes::earlier_top_up::forget_held(state, id_);
         }
     }
 }
@@ -327,6 +505,14 @@ pub struct EnableArgs {
     pub identity: Identity,
     #[schemars(with = "crate::tools::arg_schema::Bytes32")]
     pub revision: B256,
+    /// Only for a plan's `offer`, once the user has seen its new amount and said yes: the offer's
+    /// `replaces.revision`. Leave it out otherwise.
+    #[schemars(with = "Option<crate::tools::arg_schema::Bytes32>")]
+    pub replaces: Option<B256>,
+    /// Only when `close_payment` says `not_needed`, once the user agreed: its `feeMaxBaseUnits`, the
+    /// most closing the earlier payment may cost. Leave it out otherwise.
+    #[schemars(with = "Option<String>")]
+    pub close_fee_max: Option<U256>,
 }
 /// An enable that leaves out part of the Safe's identity is refused with the exact field names
 /// it is missing, not a bare decode error.
@@ -344,8 +530,19 @@ impl<'de> Deserialize<'de> for EnableArgs {
         struct Raw {
             identity: Option<RawIdentity>,
             revision: Option<B256>,
+            replaces: Option<B256>,
+            close_fee_max: Option<String>,
         }
         let raw = Raw::deserialize(d)?;
+        let close_fee_max = raw
+            .close_fee_max
+            .map(|v| U256::from_str_radix(&v, 10))
+            .transpose()
+            .map_err(|_| {
+                serde::de::Error::custom(
+                    "close_fee_max must be the feeMaxBaseUnits shown, as a decimal string",
+                )
+            })?;
         let identity = raw.identity.unwrap_or(RawIdentity {
             safe: None,
             expected_safe: None,
@@ -377,6 +574,8 @@ impl<'de> Deserialize<'de> for EnableArgs {
                         expected_chain_id,
                     },
                     revision,
+                    replaces: raw.replaces,
+                    close_fee_max,
                 })
             }
             _ => Err(serde::de::Error::custom(missing_fields_words(&missing))),
@@ -479,6 +678,34 @@ fn load(state: &Path, id_: B256) -> Result<Record> {
     }
     Ok(record)
 }
+/// Whether protection was started for this Safe or a review of it can still be used. A record that
+/// can't be read is an error, never "none".
+pub(crate) fn has_plan_for(state: &Path, chain_id: u64, safe: Address) -> Result<bool> {
+    let entries = match std::fs::read_dir(dir(state)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("Protection history unavailable".into()),
+    };
+    for entry in entries {
+        let path = entry.map_err(|_| "Protection history unavailable")?.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let record: Record = serde_json::from_slice(&crate::watchdog_config::read(&path)?)
+            .map_err(|_| "Protection record unavailable")?;
+        let names_it = record.review.identity.expected_safe == safe
+            && record.review.identity.expected_chain_id == chain_id;
+        let over = match record.status.as_str() {
+            "prepared" => chrono::Utc::now().timestamp() > record.review.expires_at,
+            "refused" => true,
+            _ => false,
+        };
+        if names_it && !over {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 fn latest(ctx: &PipelineCtx, identity: &Identity) -> Result<Option<(B256, Record)>> {
     let p = key(ctx, identity)?;
     match std::fs::symlink_metadata(&p) {
@@ -530,7 +757,14 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
         id_,
         match record.status.as_str() {
             "running" | "unknown" => "unknown",
-            "confirmed" | "funded" => "confirmed",
+            "confirmed" => "confirmed",
+            // Turned off by a person: paid as approved, and its own `next` says it is off.
+            "funded" if record.start_made() || record.next.as_deref() == Some(TURNED_OFF_NEXT) => {
+                "confirmed"
+            }
+            "funded" if record.start_to_come() => "unknown",
+            // Paid, and nothing says that protection was ever started.
+            "funded" => WATCHDOG_START_FAILED_OUTCOME,
             // Funded, but the watchdog didn't start: the agent reads this, so never "confirmed".
             FUNDED_WATCHDOG_FAILED => WATCHDOG_START_FAILED_OUTCOME,
             "refused" => "refused",
@@ -564,14 +798,49 @@ fn public(id_: B256, record: &Record, prior: Option<(B256, &str)>) -> Value {
   "expires_at":r.expires_at,
   // A sending plan is sized at today's gas price; say when to re-quote.
   "gas_price_note":(!r.amount.is_zero()).then(|| writes::operator_native::gas_price_note(r.expires_at)),
+  // The plan's ceiling is twice the price it was made at.
+  "fees_unusually_high":(!r.amount.is_zero()).then(|| crate::setup::high_fees_protection_note(&r.chain, r.gas_price / 2)).flatten(),
   "lastEnable":last.1,"lastEnableRevision":last.0,"completion_confirmed":record.status=="confirmed",
-  "next":match record.status.as_str() {"funded" if record.next.as_deref()==Some(TURNED_OFF_NEXT)=>Some(TURNED_OFF_NEXT),"funded"=>Some(AWAITING_CYCLE_NEXT),"confirmed"|"refused"|"prepared"|FUNDED_WATCHDOG_FAILED=>record.next.as_deref(),_=>None},
+  "next":match record.status.as_str() {"funded" if record.start_to_come()&&record.next.as_deref()!=Some(TURNED_OFF_NEXT)=>Some(START_COMING_NEXT),"funded" if record.next.as_deref()==Some(TURNED_OFF_NEXT)=>Some(TURNED_OFF_NEXT),"funded"=>Some(AWAITING_CYCLE_NEXT),"confirmed"|"refused"|"prepared"|FUNDED_WATCHDOG_FAILED=>record.next.as_deref(),_=>None},
   // Also when the last enable funded the guardian but its watchdog did not start, read from a
   // fresh plan that has not run yet.
   "watchdog_start_failed":record.status==FUNDED_WATCHDOG_FAILED||last.1==WATCHDOG_START_FAILED_OUTCOME,
   "watchdog_not_answering":record.status==FUNDED_WATCHDOG_FAILED&&record.message.as_deref()==Some(WATCHDOG_NOT_ANSWERING)});
+    if let Some(open) = &r.replaces {
+        let amount =
+            crate::tools::write_tools::raw_amount_to_human(&open.amount, 18).unwrap_or_default();
+        value["replaces"] = json!({"revision": open.revision, "amountBaseUnits": open.amount.to_string(),
+            "amount": amount, "words": format!(
+                "This replaces the earlier payment of {amount} {}. Only one of the two can go through.",
+                r.native_symbol)});
+    }
+    if r.closable {
+        value["closing"] = json!(CLOSABLE);
+    }
+    // Started with what the guardian held, or tried to, while the payment is still tracked.
+    if record.status == "unknown"
+        && let Some(start) = &record.start
+    {
+        if start.payment_open {
+            value["payment_open"] = json!(true);
+            value["reason"] = json!(STARTED_PAYMENT_OPEN);
+            value["next"] = json!(AWAITING_CYCLE_NEXT);
+        } else if let Some(why) = &start.failed {
+            value["watchdog_start_failed"] = json!(true);
+            value["reason"] = json!(why);
+            value["next"] = json!(START_FAILED_PAYMENT_OPEN_NEXT);
+        }
+    }
     if let Some(a) = approved_cap {
         value["approvedCapBaseUnits"] = json!(a.to_string());
+    }
+    // Never a silent end: the outcome stays open, and the answer says that protection is off.
+    if record.start_checks_ended(chrono::Utc::now().timestamp())
+        && record.start.as_ref().is_some_and(|s| s.failed.is_none())
+    {
+        value["start_checks_ended"] = json!(true);
+        value["reason"] = json!(START_CHECKS_ENDED);
+        value["next"] = json!(START_CHECKS_ENDED_NEXT);
     }
     if record.status == "refused" {
         let (code, words) = refusal(record.message.as_deref(), r.identity.expected_chain_id);
@@ -612,6 +881,8 @@ pub(crate) fn refusal(reason: Option<&str>, chain_id: u64) -> (&'static str, Str
     };
     if reason == SUPERSEDED || reason == QUOTE_EXPIRED || reason.ends_with("review a fresh plan") {
         ("protection_plan_changed", PLAN_CHANGED_WORDS.into())
+    } else if reason == PAYMENT_GAVE_WAY {
+        ("protection_payment_gave_way", PAYMENT_GAVE_WAY.into())
     } else if reason == AGENT_NEEDS_GAS || reason.starts_with(gf::FUND_OPERATOR) {
         (
             "protection_agent_wallet_short",
@@ -622,6 +893,10 @@ pub(crate) fn refusal(reason: Option<&str>, chain_id: u64) -> (&'static str, Str
             "protection_transfer_reverted",
             TRANSFER_REVERTED_WORDS.into(),
         )
+    } else if reason == TOP_UP_UNANSWERED {
+        ("protection_top_up_unanswered", reason.into())
+    } else if let Some(code) = earlier_top_up_code(reason) {
+        (code, reason.into())
     } else if reason == NEEDS_GAS_AGAIN {
         ("protection_needs_gas_again", NEEDS_GAS_AGAIN.into())
     } else if reason == gf::GAS_ON_ITS_WAY || reason == PLAN_PAYS_GUARDIAN {
@@ -629,10 +904,10 @@ pub(crate) fn refusal(reason: Option<&str>, chain_id: u64) -> (&'static str, Str
             "protection_waiting_for_gas",
             waiting_for_gas_words(chain_id),
         )
-    } else if crate::writes::nonce_slot::refusal_data(reason).is_some() {
+    } else if let Some(held) = crate::writes::nonce_slot::refusal_data(reason) {
         (
             crate::writes::nonce_slot::CODE,
-            crate::writes::nonce_slot::HELD.into(),
+            held["owner_words"].as_str().unwrap_or_default().into(),
         )
     } else if reason.starts_with(BUSY) {
         ("protection_busy", NOT_TURNED_ON_WORDS.into())
@@ -640,9 +915,24 @@ pub(crate) fn refusal(reason: Option<&str>, chain_id: u64) -> (&'static str, Str
         ("protection_not_turned_on", NOT_TURNED_ON_WORDS.into())
     }
 }
+/// The code of a payment that wasn't signed because of an earlier top-up, on every route.
+pub(crate) fn earlier_top_up_code(reason: &str) -> Option<&'static str> {
+    use writes::earlier_top_up::{TOP_UP_ARRIVED, TOP_UP_UNREAD, TOP_UP_WAITS};
+    match reason {
+        TOP_UP_WAITS => Some("protection_top_up_unsettled"),
+        TOP_UP_ARRIVED => Some("protection_top_up_arrived"),
+        TOP_UP_UNREAD => Some("protection_top_up_unchecked"),
+        _ => None,
+    }
+}
+/// Whether an earlier top-up may still arrive or couldn't be checked: the next attempt decides again.
+fn top_up_undecided(reason: &str) -> bool {
+    use writes::earlier_top_up::{TOP_UP_UNREAD, TOP_UP_WAITS};
+    [TOP_UP_WAITS, TOP_UP_UNREAD].contains(&reason)
+}
 /// The owner's sentence while protection waits for gas on its way.
 pub(crate) fn waiting_for_gas_words(chain_id: u64) -> String {
-    let network = crate::kit_chain::by_id(chain_id)
+    let network = crate::kit_chain::network_by_id(chain_id)
         .map(|n| crate::kit_chain::display_name(n.key))
         .unwrap_or_else(|| "this network".into());
     format!("Protection is waiting for gas on {network}. Once it arrives, you can turn it on.")
@@ -681,7 +971,7 @@ async fn guardian_funded_now(ctx: &PipelineCtx, r: &Review) -> bool {
     };
     let read = async {
         let balance = provider.get_balance(r.guardian).await.ok()?;
-        let price = provider.get_gas_price().await.ok()?;
+        let price = crate::setup::going_fee_per_gas(provider).await.ok()?;
         Some(
             crate::setup::guardian_reserve(balance, crate::setup::top_up_price(price, r.gas_bid))
                 == crate::setup::GasReserve::Funded,
@@ -692,6 +982,12 @@ async fn guardian_funded_now(ctx: &PipelineCtx, r: &Review) -> bool {
         .ok()
         .flatten()
         .unwrap_or(false)
+}
+
+/// Whether the agent-wallet payment of `r` was certainly never signed; unreadable counts as signed.
+fn nothing_signed(ctx: &PipelineCtx, r: &Review) -> bool {
+    matches!(&r.source, Source::OperatorNative { plan_id }
+        if matches!(writes::guardian_funding::attempted(ctx, *plan_id), Ok(false)))
 }
 
 /// Whether the guardian can start protection as it is ([`crate::setup::protection_can_start`]), at
@@ -874,6 +1170,7 @@ impl Service {
         // One enable only, never a standing approval; none once its automatic attempts gave up.
         if setup_consent_used(&state, machine, digest)
             || setup_attempts_gave_up(&state, machine, digest)
+            || self.waited_top_ups(machine, digest) != top_up_wait::Waited::Nothing
         {
             return None;
         }
@@ -881,20 +1178,30 @@ impl Service {
     }
 
     /// Marks the setup consent for batch `digest` of `machine` as used, before anything is sent
-    /// under it. Already used, or a failed write, refuses the enable (fail closed).
-    fn use_setup_consent(&self, machine: &str, digest: B256) -> Result<()> {
+    /// under it. Already used, or a failed write, refuses the enable (fail closed). Returns the
+    /// record it wrote, which no other attempt writes ([`Self::take_back_setup_consent`]).
+    fn use_setup_consent(&self, machine: &str, digest: B256) -> Result<Vec<u8>> {
         let state = self.settings().state_dir();
         if setup_consent_used(&state, machine, digest) {
             return Err(
                 "The approval given with your setup was already used; nothing was sent.".into(),
             );
         }
-        crate::perms::write_private(
-            &used_path(&state, machine, digest),
-            &serde_json::to_vec(&json!({"at": chrono::Utc::now().timestamp()}))
-                .map_err(|_| "Record invalid")?,
+        let written = serde_json::to_vec(
+            &json!({"at": chrono::Utc::now().timestamp(), "attempt": B256::random()}),
         )
-        .map_err(|_| "Orbit couldn't record using your setup approval; nothing was sent.".into())
+        .map_err(|_| "Record invalid")?;
+        crate::perms::write_private(&used_path(&state, machine, digest), &written)
+            .map_err(|_| "Orbit couldn't record using your setup approval; nothing was sent.")?;
+        Ok(written)
+    }
+
+    /// Takes back exactly the use `written` by this attempt, after a refusal with nothing signed.
+    /// `false` when the record is another one or can't be read or removed: it stays used. Caller
+    /// holds the enable.lock it was written under.
+    fn take_back_setup_consent(&self, machine: &str, digest: B256, written: &[u8]) -> bool {
+        let used = used_path(&self.settings().state_dir(), machine, digest);
+        std::fs::read(&used).is_ok_and(|now| now == written) && std::fs::remove_file(&used).is_ok()
     }
 
     /// Once protection is on for `machine` after its setup ran, however it came on, the setup
@@ -918,8 +1225,11 @@ impl Service {
 
     /// Whether a reviewed plan is covered by the owner's setup approval (acknowledged limits of the executed setup).
     fn covered_by_setup(&self, review: &Review) -> bool {
-        self.setup_limits(&review.identity.safe)
-            .is_some_and(|l| l.cover(review).is_ok())
+        // Taking an open payment's place always needs its own approval.
+        review.replaces.is_none()
+            && self
+                .setup_limits(&review.identity.safe)
+                .is_some_and(|l| l.cover(review).is_ok())
     }
 
     /// The owner's acknowledgement of the protection line shown on their setup review. Called only
@@ -1116,6 +1426,14 @@ impl Service {
                 self.spend_setup_consent(machine, digest);
                 return None;
             }
+            let top_ups = self.waited_top_ups(machine, digest);
+            if top_ups == top_up_wait::Waited::Unread {
+                // Nothing is known, so nothing is sent, and the approval and the note stay.
+                return Some(top_up_answer(
+                    writes::earlier_top_up::TOP_UP_UNREAD,
+                    self.top_up_wait(machine, digest).is_some(),
+                ));
+            }
             let review = match self
                 .build_review(
                     &ctx,
@@ -1137,12 +1455,25 @@ impl Service {
             if !writes::guardian_funding::same_context(&ctx, &self.pipeline(), &identity) {
                 return None;
             }
-            if review.amount.is_zero() && review.steps.is_empty() {
+            let waited = self.top_up_wait(machine, digest).is_some();
+            let nothing_to_send = review.amount.is_zero() && review.steps.is_empty();
+            if nothing_to_send && !waited {
                 // The guardian already has its gas: nothing to send. The setup approval is spent.
                 self.spend_setup_consent(machine, digest);
                 return None;
             }
-            let covered = limits.cover(&review);
+            if !nothing_to_send && top_ups == top_up_wait::Waited::Arrived {
+                // The approval covered the top-up Orbit waited for. It arrived and isn't enough, so
+                // the person is asked.
+                self.use_setup_consent(machine, digest).ok()?;
+                return Some(top_up_answer(writes::earlier_top_up::TOP_UP_ARRIVED, false));
+            }
+            // After a wait nobody else starts protection, so this goes on also with nothing to send.
+            let covered = if nothing_to_send {
+                Ok(())
+            } else {
+                limits.cover(&review)
+            };
             // A later refresh under this approval never sends past the disclosed cap either.
             let mut review = review;
             review.amount_cap = review.amount_cap.map(|c| c.min(limits.cap));
@@ -1163,11 +1494,30 @@ impl Service {
                 EnableArgs {
                     identity: identity.clone(),
                     revision,
+                    replaces: None,
+                    close_fee_max: None,
                 },
                 Some(digest),
             )
             .await;
         Some(match enabled {
+            // Nothing was signed because of an earlier top-up. Undecided, the setup approval still
+            // counts and a later attempt goes on by itself; arrived, the person is asked.
+            Ok(plan) if is_top_up_refusal(&plan) => {
+                let waits = self.top_up_wait(machine, digest).is_some()
+                    && !setup_consent_used(&state, machine, digest);
+                json!({
+                    "turned_on_by": null,
+                    "waits_for_top_up": waits,
+                    "code": plan["refusal"]["code"],
+                    "owner_words": if waits {
+                        json!(top_up_wait::WAITING_WORDS)
+                    } else {
+                        plan["refusal"]["owner_words"].clone()
+                    },
+                    "next": "Read get_protection_plan and follow its next.",
+                })
+            }
             Ok(plan) => json!({
                 "turned_on_by": SETUP_APPROVAL,
                 "owner_words": "Protection is turning on, as approved with your setup.",
@@ -1180,6 +1530,22 @@ impl Service {
             }),
         })
     }
+}
+/// The answer when what is known of an earlier top-up already decides that nothing is sent.
+fn top_up_answer(words: &str, waits: bool) -> Value {
+    json!({
+        "turned_on_by": null,
+        "waits_for_top_up": waits,
+        "code": earlier_top_up_code(words),
+        "owner_words": words,
+        "next": "Read get_protection_plan and follow its next.",
+    })
+}
+/// Whether this enable was refused because of an earlier top-up.
+fn is_top_up_refusal(plan: &Value) -> bool {
+    plan["refusal"]["owner_words"]
+        .as_str()
+        .is_some_and(|words| earlier_top_up_code(words).is_some())
 }
 /// Protection is already on or on its way: approved, or a send that happened (including one
 /// whose answer was lost, `unknown`). The setup approval never sends again then.
@@ -1321,6 +1687,32 @@ fn load_last_enable(ctx: &PipelineCtx, identity: &Identity) -> Option<(B256, Str
         ))
     })?
 }
+/// A new plan that pays says that an earlier top-up out of the Safe can still arrive.
+fn with_earlier_top_up(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Value {
+    let (Some(operator), Some(cfg)) = (ctx.operator, ctx.settings.machines.get(&identity.safe))
+    else {
+        return v;
+    };
+    if v["available"] != true || v["amountBaseUnits"] == "0" {
+        return v;
+    }
+    let state = ctx.settings.state_dir();
+    let payer = writes::earlier_top_up::Payer {
+        state: &state,
+        machine: &identity.safe,
+        safe: identity.expected_safe,
+        chain: &cfg.chain,
+        operator,
+    };
+    // One whose number was used by something else is looked at when the new one is sent.
+    let may_arrive = writes::earlier_top_up::open(&ctx.indexer, &payer, "")
+        .is_ok_and(|all| all.iter().any(|(row, _)| row.status == "never_broadcast"));
+    if may_arrive {
+        v["earlier_top_up"] =
+            json!({"owner_words": TOP_UP_MAY_ALSO_ARRIVE, "next": EARLIER_TOP_UP_NEXT});
+    }
+    v
+}
 /// While an enable's transfer is pending: where the network says it stands (`transfer_state`), so
 /// "on its way" is only said of a transfer the network has.
 async fn with_transfer_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Value {
@@ -1333,9 +1725,57 @@ async fn with_transfer_state(ctx: &PipelineCtx, identity: &Identity, mut v: Valu
     }
     v
 }
+/// An open payment that another action went ahead of: it isn't sent any more, so the answer says what
+/// it waits for, and names a connection that keeps it from ending. A start made with what the
+/// guardian held goes on, so protection isn't called off then.
+async fn with_waiting_payment(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Value {
+    if v["lastEnable"] != "pending" {
+        return v;
+    }
+    let Ok(Some((_, record))) = latest(ctx, identity) else {
+        return v;
+    };
+    let Source::OperatorNative { plan_id } = record.review.source else {
+        return v;
+    };
+    let started = v["payment_open"] == true;
+    if !started && writes::guardian_funding::gives_way(ctx, plan_id) {
+        v["payment_waits"] = json!(true);
+        v["reason"] = json!(PAYMENT_WAITS);
+    }
+    let silent = writes::guardian_funding::held_up_by(ctx, plan_id).await;
+    if !silent.is_empty() {
+        let words = connections_silent_words(&silent, started);
+        if !started {
+            v["payment_waits"] = json!(true);
+            v["reason"] = json!(words);
+        }
+        v["connections_silent"] = json!({"names": silent, "words": words});
+        v["next"] = json!(CONNECTIONS_SILENT_NEXT);
+    }
+    v
+}
+fn connections_silent_words(silent: &[String], started: bool) -> String {
+    let (verb, pronoun, is) = if silent.len() == 1 {
+        ("isn't", "it works", "is")
+    } else {
+        ("aren't", "they work", "are")
+    };
+    let until = format!("until {pronoun} again or {is} replaced.");
+    let names = silent.join(" and ");
+    if started {
+        format!("{names} {verb} answering Orbit. The earlier payment stays open {until}")
+    } else {
+        format!(
+            "Protection is off. {names} {verb} answering Orbit, and protection can't go on {until}"
+        )
+    }
+}
 /// What the answer says is live. `completion_confirmed` is the stored outcome AND the watchdog
 /// confirming this Safe now; `watchdog_now` says why not, in the same words as verify_setup.
 /// `lastEnable` keeps the last enable outcome.
+/// One exception: a plan with nothing to send, while the watchdog confirms this Safe and nobody turned
+/// it off. That is confirmed by the live check alone; the plan may have no stored outcome.
 fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Value {
     if v["lastEnable"] == "none"
         && let Some((revision, outcome)) = load_last_enable(ctx, identity)
@@ -1382,7 +1822,22 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
     }
     // A failed start is history once the watchdog runs healthy: the flag says what is true now.
     if healthy_now {
+        if v["start_checks_ended"] == true {
+            v["start_checks_ended"] = json!(false);
+            v["reason"] = json!(PROTECTION_ON);
+            v["next"] = json!(PROTECTION_ON_NEXT);
+        }
         v["watchdog_start_failed"] = json!(false);
+        // It runs and there is nothing to send, so there is nothing to turn on or to ask for.
+        if v["route"] == "already_funded"
+            && v["available"] == true
+            && crate::watchdog_autostart::turned_off(&ctx.settings.state_dir()).is_none()
+        {
+            v["available"] = json!(false);
+            v["completion_confirmed"] = json!(true);
+            v["reason"] = json!(PROTECTION_ON);
+            v["next"] = json!(PROTECTION_ON_NEXT);
+        }
     }
     v["watchdog_now"] = match now {
         Some(c) => json!({"status": c.status, "detail": c.detail, "fix": c.fix}),
@@ -1393,6 +1848,8 @@ fn with_live_state(ctx: &PipelineCtx, identity: &Identity, mut v: Value) -> Valu
 impl Service {
     pub(crate) async fn protection_plan(&self, identity: Identity) -> Result<Value> {
         let ctx = self.pipeline();
+        // Read before the plan, which may already prepare a new one once this payment is settled.
+        let close = self.payment_outlook(&ctx, &identity).await;
         let v = self.protection_plan_inner(&ctx, &identity).await?;
         let v = with_live_state(&ctx, &identity, v);
         let mut v = with_transfer_state(&ctx, &identity, v).await;
@@ -1404,6 +1861,14 @@ impl Service {
         } else if let Some(next) = ask_first_next(&v) {
             v["next"] = json!(next);
         }
+        if !close.is_null() {
+            if close["status"] == "not_needed" {
+                v["next"] = json!(CLOSE_ASK_NEXT);
+            }
+            v["close_payment"] = close;
+        }
+        let v = with_waiting_payment(&ctx, &identity, v).await;
+        let mut v = with_earlier_top_up(&ctx, &identity, v);
         // C7P (b): the Safe top-up and its conversion are agent actions under the mandate's hourly
         // limit. When they don't fit this hour, the plan says when they do instead of "now"; the
         // wallet that pays doesn't change, and the policy gate still refuses at send if the count
@@ -1418,7 +1883,7 @@ impl Service {
                 hold_for_hourly_limit(&mut v, at, limit, need, watching);
             }
         }
-        Ok(v)
+        Ok(self.with_top_up_wait(&identity, v))
     }
 
     /// Whether a live watchdog still watches this Safe (its cycle covers this scope).
@@ -1485,7 +1950,7 @@ impl Service {
         if guard.is_err()
             && let Some((revision, record)) = latest(&ctx, &identity)?
             && matches(&ctx, &identity, &record.review)
-            && ["running", "unknown"].contains(&record.status.as_str())
+            && (["running", "unknown"].contains(&record.status.as_str()) || record.start_to_come())
         {
             return Ok(public(revision, &record, None));
         }
@@ -1494,7 +1959,22 @@ impl Service {
         if let Some((revision, record)) = &mut old {
             // A guardian may cover several Safes. Resolve its earlier request
             // under that request's own scope before allowing a new scope.
+            let was_open = record.status != "funded";
             self.reconcile_protection(&ctx, *revision, record).await?;
+            // Orbit's own check makes the start this enable still lacks: the read leaves the record
+            // to it, and has it look now when this read is the one that found the payment.
+            let now = chrono::Utc::now().timestamp();
+            if matches(&ctx, &identity, &record.review)
+                && record.status == "funded"
+                && self.start_awaited(&ctx, &identity, record, now)
+            {
+                if was_open && let Some(start) = &mut record.start {
+                    start.next_at = now;
+                    record.message = Some(START_COMING.into());
+                    save(&ctx.settings.state_dir(), *revision, record)?;
+                }
+                return Ok(public(*revision, record, None));
+            }
             if !matches(&ctx, &identity, &record.review) {
                 if ["running", "unknown"].contains(&record.status.as_str()) {
                     return Err("Another Safe has an unresolved funding request for this guardian; reconcile it first".into());
@@ -1502,11 +1982,32 @@ impl Service {
                 old = None;
             }
         }
+        if let Some((_, record)) = &mut old {
+            self.settle_missing_start(&identity, record);
+        }
+        if let Some((_, record)) = &old
+            && let Some(open) = back_to_open_payment(&ctx, &identity, record)?
+        {
+            old = Some(open);
+        }
         if let Some((revision, record)) = &old {
             if !matches(&ctx, &identity, &record.review) {
                 return Err("A protection plan for this guardian belongs to a different configured scope; inspect its saved operation first".into());
             }
             if record.status == "running" || record.status == "unknown" {
+                // Its fees rose past what was approved: a new review in its place is offered in its
+                // own field. The plan itself, its revision included, stays the open payment's until
+                // that is approved, so a request that only checks again approves nothing.
+                if let Some((id_, offer)) = self
+                    .offer_in_place(&ctx, &identity, *revision, record)
+                    .await
+                {
+                    let mut value = public(*revision, record, None);
+                    value["offer"] = public(id_, &offer, None);
+                    value["offer"]["next"] = json!(OFFER_NEXT);
+                    value["next"] = json!(OFFER_NEXT);
+                    return Ok(value);
+                }
                 return Ok(public(*revision, record, None));
             }
             let quote_fresh = match &record.review.source {
@@ -1568,6 +2069,60 @@ impl Service {
         }
         Ok(public(revision, &record, prior))
     }
+    /// The review that would take the place of `record`'s payment, when only a new approval can still
+    /// bring it through. `None` whenever that isn't certain, or another way of funding is due.
+    async fn offer_in_place(
+        &self,
+        ctx: &PipelineCtx,
+        identity: &Identity,
+        open: B256,
+        record: &Record,
+    ) -> Option<(B256, Record)> {
+        use writes::guardian_funding::Reviewed;
+        let Source::OperatorNative { plan_id } = &record.review.source else {
+            return None;
+        };
+        if record.status != "unknown"
+            || !writes::guardian_funding::needs_new_approval(ctx, *plan_id)
+                .await
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        if let Some((id_, offer)) = offered(ctx, identity, open)
+            && chrono::Utc::now().timestamp() <= offer.review.expires_at
+        {
+            return Some((id_, offer));
+        }
+        let mut review = self
+            .build_review(ctx, identity, Reviewed::in_place_of(*plan_id))
+            .await
+            .ok()?;
+        if !matches!(review.source, Source::OperatorNative { .. })
+            || !writes::guardian_funding::same_context(ctx, &self.pipeline(), identity)
+        {
+            return None;
+        }
+        review.replaces = Some(Replaced {
+            record: open,
+            revision: consent_revision(record).ok()?,
+            plan_id: *plan_id,
+            amount: record.review.amount,
+        });
+        let id_ = id(&review).ok()?;
+        let offer = Record {
+            review,
+            status: "prepared".into(),
+            message: None,
+            completed_steps: 0,
+            next: None,
+            consent: None,
+            start: None,
+        };
+        save(&ctx.settings.state_dir(), id_, &offer).ok()?;
+        point(&offer_path(ctx, identity).ok()?, id_).ok()?;
+        Some((id_, offer))
+    }
     pub(crate) async fn enable_protection(&self, args: EnableArgs) -> Result<Value> {
         let ctx = self.pipeline();
         let identity = args.identity.clone();
@@ -1594,7 +2149,8 @@ impl Service {
             self.spend_setup_consent(&identity.safe, digest);
         }
         let v = with_live_state(&ctx, &identity, v);
-        Ok(with_transfer_state(&ctx, &identity, v).await)
+        let v = with_transfer_state(&ctx, &identity, v).await;
+        Ok(with_waiting_payment(&ctx, &identity, v).await)
     }
     /// `setup`: the executed setup batch whose owner-acknowledged approval
     /// covers this enable (consent source `setup_approval`, used once).
@@ -1615,9 +2171,39 @@ impl Service {
         if !matches(&ctx, &args.identity, &named.review) {
             return Err(scope_changed(&ctx, &args.identity, &named.review));
         }
+        // A plan in place of an open payment is approved only by a request that names that payment
+        // too: one that doesn't know the new amount can't, whatever revision it sends.
+        let names_it = match &named.review.replaces {
+            Some(open) if !named.consent.as_ref().is_some_and(|c| c.approved) => {
+                args.replaces == Some(open.revision)
+            }
+            Some(open) => args.replaces.is_none_or(|r| r == open.revision),
+            None => args.replaces.is_none(),
+        };
+        if !names_it {
+            return Err(OFFER_NOT_NAMED.into());
+        }
+        // Whether something approved earlier covers it, so that this plan's own text wasn't asked
+        // about; whatever its quote's age is now.
+        let asked_before = approved_by.or_else(|| {
+            let mut shown = public(args.revision, &named, None);
+            shown["available"] = json!(true);
+            shown["approved"] = json!(false);
+            self.protection_preapproval(&args.identity, &shown)
+        });
         // The approved revision names a consent. The current record may be a refresh of it within its
-        // disclosed caps, which that approval still covers.
+        // disclosed caps, which that approval still covers. Or it is the review offered in place of
+        // the current record's open payment.
+        let mut in_place = None;
         let (mut current, mut record) = match latest(&ctx, &args.identity)? {
+            Some((open, r)) if named.review.replaces.is_some() && open != args.revision => {
+                in_place =
+                    offered(&ctx, &args.identity, open).filter(|(id_, _)| *id_ == args.revision);
+                if in_place.is_none() {
+                    return Err(SUPERSEDED.into());
+                }
+                (open, r)
+            }
             Some((id_, r)) if id_ == args.revision || consent_revision(&r)? == args.revision => {
                 (id_, r)
             }
@@ -1628,11 +2214,43 @@ impl Service {
         }
         self.reconcile_protection(&ctx, current, &mut record)
             .await?;
+        if let Some((id_, offer)) = in_place {
+            // The earlier payment landed after all, or ended another way: nothing takes its place.
+            if record.status != "unknown" {
+                self.confirm_funded_protection(&ctx, current, &mut record)
+                    .await?;
+                return Ok(public(current, &record, None));
+            }
+            (current, record) = (id_, offer);
+        }
+        let in_place = record.status == "prepared" && record.review.replaces.is_some();
         // A transfer still unmined that today's fees have priced out is signed again at its own
         // nonce, within the reviewed ceiling the approval covers, then reconciled. One the network
-        // provably doesn't have (its send was refused) goes out again as the same signed bytes. Any
-        // other is left alone; nothing is ever sent at another nonce.
+        // provably doesn't have (its send was refused) goes out again: the same signed bytes, or
+        // signed again when those are priced out. Any other is left alone; nothing is ever sent at
+        // another nonce.
+        let mut close = Value::Null;
+        let mut resend = true;
         if record.status == "unknown"
+            && let Source::OperatorNative { plan_id } = record.review.source
+        {
+            // What the guardian holds may be enough to start, whatever becomes of the payment.
+            self.start_with_payment_open(&ctx, current, &mut record)
+                .await;
+            // And with its whole reserve there, the payment isn't needed any more.
+            if args.close_fee_max.is_some()
+                || writes::guardian_funding::is_closing(&ctx, plan_id)
+                || guardian_funded_now(&ctx, &record.review).await
+            {
+                (close, resend) = self
+                    .close_unneeded(&ctx, plan_id, &record, args.close_fee_max)
+                    .await;
+                self.reconcile_protection(&ctx, current, &mut record)
+                    .await?;
+            }
+        }
+        if resend
+            && record.status == "unknown"
             && let Source::OperatorNative { plan_id } = &record.review.source
             && (writes::guardian_funding::priced_out(&ctx, *plan_id)
                 .await
@@ -1652,18 +2270,44 @@ impl Service {
             self.reconcile_protection(&ctx, current, &mut record)
                 .await?;
         }
+        // Asked for again, so Orbit's own rounds look for this payment again too, whether it had to
+        // be sent again or is still waiting on the network.
+        if resend
+            && record.status == "unknown"
+            && let Some(start) = record.start.as_mut().filter(|s| !s.made)
+        {
+            *start = Start {
+                failed: start.failed.take(),
+                ..Start::approved(chrono::Utc::now().timestamp())
+            };
+            save(&state, current, &record)?;
+        }
         // A funded review whose first watchdog check had not finished is confirmed by the original
         // consent once a fresh matching cycle is observed. Read-only: nothing is signed or sent again.
         self.confirm_funded_protection(&ctx, current, &mut record)
             .await?;
         if record.status != "prepared" {
-            return Ok(public(current, &record, None));
+            let mut answer = public(current, &record, None);
+            if !close.is_null() {
+                if close["status"] == "not_needed" {
+                    answer["next"] = json!(CLOSE_ASK_NEXT);
+                }
+                answer["close_payment"] = close;
+            }
+            return Ok(answer);
+        }
+        // A yes to closing a payment never sends one.
+        if args.close_fee_max.is_some() {
+            let mut answer = public(current, &record, None);
+            answer["close_payment"] =
+                json!({"status": "not_closed", "words": NOTHING_TO_CLOSE_WORDS});
+            return Ok(answer);
         }
         // Protection that isn't on yet starts with what the guardian holds, when that is enough at
         // today's price: nothing is sent, so neither the spending plan nor a new quote matters. A
         // plan that sends nothing is started only on that reading.
         let sends = !record.review.amount.is_zero();
-        let starts_as_it_is = if self.protection_watching(&args.identity) {
+        let starts_as_it_is = if in_place || self.protection_watching(&args.identity) {
             false
         } else {
             match can_start_now(&ctx, &record.review).await {
@@ -1703,9 +2347,10 @@ impl Service {
         let mut nothing_to_send = false;
         let no_longer_enough =
             !sends && !starts_as_it_is && !self.protection_watching(&args.identity);
-        if (sends && starts_as_it_is)
-            || no_longer_enough
-            || guardian_funded_now(&ctx, &record.review).await
+        if !in_place
+            && ((sends && starts_as_it_is)
+                || no_longer_enough
+                || guardian_funded_now(&ctx, &record.review).await)
         {
             let anchor = carried_anchor(&ctx, &args.identity, &record);
             let (review, _) = self
@@ -1731,21 +2376,32 @@ impl Service {
             return Err(AGENT_NEEDS_GAS.into());
         }
         // The setup approval covers this one enable; record its use before anything is sent.
-        if let Some(digest) = setup {
-            self.use_setup_consent(&args.identity.safe, digest)?;
-        }
+        let used = match setup {
+            Some(digest) => Some((digest, self.use_setup_consent(&args.identity.safe, digest)?)),
+            None => None,
+        };
+        let not_approved = record.consent.clone();
+        // Named before the send: one that arrives during it is still known afterwards.
+        let open_top_ups = top_up_wait::open_top_ups(&ctx, &args.identity);
         // The explicit enable of this revision is the owner's approval.
         let original = record
             .consent
             .as_ref()
             .map_or_else(|| record.review.clone(), |c| c.original.clone());
+        let text = ApprovedText::of(asked_before, &original);
         record.consent = Some(Consent {
             original,
             approved: true,
             approved_by: approved_by.map(str::to_string),
+            text: Some(text),
         });
+        record.start = Some(Start::approved(chrono::Utc::now().timestamp()));
         record.status = "running".into();
         save(&state, current, &record)?;
+        if in_place {
+            // Approved: from here on this review is the scope's current one.
+            point(&key(&ctx, &args.identity)?, current)?;
+        }
         let service = self.clone();
         let identity = args.identity.clone();
         let task = tokio::spawn(async move {
@@ -1765,6 +2421,20 @@ impl Service {
                 result = service.run_protection(&ctx, next_id, &mut next).await;
                 (current, record) = (next_id, next);
             }
+            // An earlier top-up arrived after the balance was read, so nothing was signed. When that
+            // is enough, protection starts with it under this same approval; otherwise the refusal
+            // stands and the person is asked.
+            if !in_place
+                && result
+                    .as_ref()
+                    .is_err_and(|m| m == writes::earlier_top_up::TOP_UP_ARRIVED)
+                && let Ok(Some((next_id, mut next))) =
+                    service.start_as_funded(&ctx, &identity, &record).await
+            {
+                result = service.run_protection(&ctx, next_id, &mut next).await;
+                (current, record) = (next_id, next);
+                nothing_to_send = true;
+            }
             if let Err(message) = result {
                 record.message = Some(message);
                 if service
@@ -1773,10 +2443,36 @@ impl Service {
                     .is_err()
                 {
                     record.status = "unknown".into();
+                } else if record.start_to_come()
+                    && record.next.as_deref() != Some(TURNED_OFF_NEXT)
+                    // The payment is there after all, so this request goes on to the start.
+                    && let Err(message) = service
+                        .confirm_funded_protection(&ctx, current, &mut record)
+                        .await
+                {
+                    record.message = Some(message);
+                }
+                // Only an earlier top-up stood in the way and nothing was signed: the setup approval
+                // wasn't used, and this plan stands unapproved again.
+                if let Some((digest, written)) = &used
+                    && let Some(top_ups) = open_top_ups
+                    && record.status == "refused"
+                    && record.message.as_deref().is_some_and(top_up_undecided)
+                    && nothing_signed(&ctx, &record.review)
+                    && service.take_back_setup_consent(&identity.safe, *digest, written)
+                {
+                    record.consent = not_approved;
+                    record.start = None;
+                    record.next = Some(top_up_wait::WAITING_NEXT.into());
+                    service.wait_for_top_up(&identity.safe, *digest, top_ups);
                 }
             }
             if save(&ctx.settings.state_dir(), current, &record).is_err() {
                 return Err("Protection outcome persistence is unverified; inspect the exact saved operation".into());
+            }
+            if in_place {
+                // Refused before anything was signed: the earlier payment stays the current one.
+                let _ = back_to_open_payment(&ctx, &identity, &record);
             }
             let mut answer = public(current, &record, None);
             if nothing_to_send {
@@ -1799,6 +2495,10 @@ impl Service {
         let Source::OperatorNative { plan_id } = &record.review.source else {
             return Ok(None);
         };
+        if record.review.replaces.is_some() {
+            // What was shown is approved as it is, or shown again; never refreshed on the way.
+            return Ok(None);
+        }
         let plan = writes::guardian_funding::reviewed_plan(ctx, *plan_id, identity)?;
         if plan.gas_bid.is_none() {
             // A plan from before gas bids is refused by its own send path.
@@ -1869,6 +2569,35 @@ impl Service {
             return Ok(None);
         };
         next.consent = approved;
+        next.start = Some(Start::approved(chrono::Utc::now().timestamp()));
+        next.status = "running".into();
+        save(&ctx.settings.state_dir(), next_id, &next)?;
+        Ok(Some((next_id, next)))
+    }
+    /// After the send refused because an earlier top-up arrived (nothing signed): the review that
+    /// sends nothing, under the same approval, marked running and saved. `None` when the guardian
+    /// still needs money. Caller holds enable.lock.
+    async fn start_as_funded(
+        &self,
+        ctx: &PipelineCtx,
+        identity: &Identity,
+        record: &Record,
+    ) -> Result<Option<(B256, Record)>> {
+        let mut prepared = record.clone();
+        prepared.status = "prepared".into();
+        let anchor = carried_anchor(ctx, identity, &prepared);
+        let (review, _) = self.build_under(ctx, identity, anchor.as_ref()).await?;
+        if !(review.amount.is_zero() && review.steps.is_empty())
+            || !writes::guardian_funding::same_context(ctx, &self.pipeline(), identity)
+        {
+            return Ok(None);
+        }
+        let (next_id, mut next) = store(ctx, identity, review, anchor)?;
+        if next.consent.is_none() || consent_revision(&next)? != consent_revision(record)? {
+            return Ok(None);
+        }
+        next.consent = record.consent.clone();
+        next.start = Some(Start::approved(chrono::Utc::now().timestamp()));
         next.status = "running".into();
         save(&ctx.settings.state_dir(), next_id, &next)?;
         Ok(Some((next_id, next)))
@@ -1947,6 +2676,9 @@ impl Service {
             reason: "Guardian gas is sufficient. Enable monitoring for this exact Safe.".into(),
             amount_cap: None,
             steps_expire_at: None,
+            replaces: None,
+            guardian_balance: None,
+            closable: false,
         };
         // Protection that isn't on yet starts with what the guardian holds, when that is enough at
         // the price just read; a top-up up to the full reserve stays advised, and possible.
@@ -2040,6 +2772,7 @@ impl Service {
             }
             if let Some(source) = safe_source {
                 review.source = source;
+                review.guardian_balance = Some(observed.guardian_balance_raw);
                 review.reason="Use the active owner-approved Safe top-up, acquiring only its wrapped-native shortfall when needed.".into();
                 if let Source::SafePermission {
                     action,
@@ -2110,6 +2843,7 @@ impl Service {
                     .map_err(|_| "Native funding quote unavailable")?;
                 let plan = writes::guardian_funding::reviewed_plan(ctx, plan_id, identity)?;
                 review.source = Source::OperatorNative { plan_id };
+                review.closable = true;
                 review.amount = plan.amount_raw;
                 review.fee = plan.fee_budget_raw;
                 review.shortfall = plan.operator_shortfall_raw;
@@ -2140,10 +2874,44 @@ impl Service {
             Source::OperatorNative { plan_id } => {
                 let observed = writes::guardian_funding::status(ctx, *plan_id, &r.identity).await?;
                 let status = observed["status"].as_str();
+                if status == Some("transfer_confirmed") {
+                    // Best effort: an earlier plan's row can stay open if this fails, because nothing reads
+                    // this payment again. Protection doesn't wait for it.
+                    let _ = writes::guardian_funding::settle_replaced(ctx, *plan_id).await;
+                    if writes::guardian_funding::is_closing(ctx, *plan_id) {
+                        record_protection_event(ctx, r, "ProtectionPaymentArrived", *plan_id);
+                    }
+                }
+                if status == Some(writes::guardian_funding::PAYMENT_GIVEN_WAY)
+                    && let Err(why) = writes::guardian_funding::settle_replaced(ctx, *plan_id).await
+                {
+                    // Nothing reads this payment again once the enable has ended, so it stays open
+                    // until the payment's row is closed too.
+                    tracing::warn!(%why, "a payment that can't arrive any more is still open");
+                    record.status = "unknown".into();
+                    return Ok(());
+                }
+                if status == Some(writes::guardian_funding::PAYMENT_CLOSED) {
+                    let _ = writes::guardian_funding::settle_replaced(ctx, *plan_id).await;
+                    record_protection_event(ctx, r, "ProtectionPaymentClosed", *plan_id);
+                }
                 record.status = match status {
-                    Some("transfer_confirmed" | "already_funded") => "funded",
+                    // Closed: nothing is open any more. Whether the guardian holds enough is read
+                    // before anything is started or confirmed.
                     Some(
-                        "quote_expired"
+                        "transfer_confirmed"
+                        | "already_funded"
+                        | writes::guardian_funding::PAYMENT_CLOSED,
+                    ) => "funded",
+                    // Started with what the guardian held: that goes on, and its gas is read again.
+                    Some(writes::guardian_funding::PAYMENT_GIVEN_WAY)
+                        if record.start.as_ref().is_some_and(|s| s.made) =>
+                    {
+                        "funded"
+                    }
+                    Some(
+                        writes::guardian_funding::PAYMENT_GIVEN_WAY
+                        | "quote_expired"
                         | "review_required"
                         | "operator_top_up_required"
                         | "transfer_reverted",
@@ -2154,6 +2922,9 @@ impl Service {
                 // A refusal always says why: the run's own reason, else what the transfer shows.
                 if record.status == "refused" && record.message.is_none() {
                     record.message = match status {
+                        Some(writes::guardian_funding::PAYMENT_GIVEN_WAY) => {
+                            Some(PAYMENT_GAVE_WAY.into())
+                        }
                         Some("quote_expired") => Some(QUOTE_EXPIRED.into()),
                         Some("operator_top_up_required") => Some(AGENT_NEEDS_GAS.into()),
                         Some("transfer_reverted") => {
@@ -2248,6 +3019,13 @@ impl Service {
                         record.message=Some("The exact protection operation is awaiting policy review or its execution receipt.".into());
                         break;
                     }
+                    #[cfg(feature = "write")]
+                    if row.as_ref().is_some_and(|o| {
+                        o.status == "never_broadcast"
+                            && crate::reliability::first_send::of(o).is_some()
+                    }) {
+                        record.message = Some(TOP_UP_UNANSWERED.into());
+                    }
                     record.status = match row.as_ref().map(|o| o.status.as_str()) {
                         None
                         | Some(
@@ -2287,6 +3065,30 @@ impl Service {
         }
         save(&ctx.settings.state_dir(), revision, record)
     }
+    /// The approved agent-wallet transfer. One that takes an open payment's place is signed only on
+    /// the enable that approved it.
+    async fn send_reviewed(
+        &self,
+        ctx: &PipelineCtx,
+        plan_id: B256,
+        identity: &Identity,
+        record: &Record,
+    ) -> Result<Value> {
+        use writes::guardian_funding as funding;
+        let by_setup = record
+            .consent
+            .as_ref()
+            .is_some_and(|c| c.approved_by.as_deref() == Some(SETUP_APPROVAL));
+        let current = || {
+            funding::same_context(ctx, &self.pipeline(), identity)
+                && (!by_setup || self.wait_may_send(&identity.safe))
+        };
+        if record.review.replaces.is_some() {
+            funding::execute_again(ctx.clone(), plan_id, identity, current).await
+        } else {
+            funding::execute(ctx.clone(), plan_id, identity, current).await
+        }
+    }
     async fn run_protection(
         &self,
         ctx: &PipelineCtx,
@@ -2302,11 +3104,7 @@ impl Service {
             Source::OperatorNative { plan_id } => {
                 record.status = "unknown".into();
                 save(&ctx.settings.state_dir(), revision, record)?;
-                let value =
-                    writes::guardian_funding::execute(ctx.clone(), *plan_id, identity, || {
-                        writes::guardian_funding::same_context(ctx, &self.pipeline(), identity)
-                    })
-                    .await?;
+                let value = self.send_reviewed(ctx, *plan_id, identity, record).await?;
                 if value["status"] != "already_funded" && value["status"] != "transfer_confirmed" {
                     record.status = "unknown".into();
                     save(&ctx.settings.state_dir(), revision, record)?;
@@ -2314,8 +3112,12 @@ impl Service {
                     let mut confirmed = false;
                     for _ in 0..30 {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                        let value =
-                            writes::guardian_funding::status(ctx, *plan_id, identity).await?;
+                        // A read that fails says nothing about the transfer; the next one may answer.
+                        let Ok(value) =
+                            writes::guardian_funding::status(ctx, *plan_id, identity).await
+                        else {
+                            continue;
+                        };
                         if value["status"] == "transfer_confirmed" {
                             confirmed = true;
                             break;
@@ -2458,28 +3260,7 @@ impl Service {
         if !writes::guardian_funding::same_context(ctx, &self.pipeline(), identity) {
             return Err("Protection context changed after funding".into());
         }
-        if let Some(off) = self.turned_off_words() {
-            // Funded as approved; turning protection on again is the person's to ask for.
-            record.next = Some(TURNED_OFF_NEXT.into());
-            save(&ctx.settings.state_dir(), revision, record)?;
-            return Err(off);
-        }
-        let result = match self.start_watchdog(identity).await {
-            Ok(result) => result,
-            Err(failure) => {
-                // The funding is done; only the watchdog didn't start. Kept as its own state with the start
-                // error, never as the "wait a minute" of a watchdog that runs.
-                let words = failure.owner_words();
-                watchdog_failed(record, identity, &failure);
-                save(&ctx.settings.state_dir(), revision, record)?;
-                return Err(words.into());
-            }
-        };
-        let body: Value = result
-            .content
-            .iter()
-            .find_map(|c| c.as_text().and_then(|t| serde_json::from_str(&t.text).ok()))
-            .ok_or("Watchdog result unavailable")?;
+        let body = self.make_start(ctx, revision, record).await?;
         let current = self.pipeline();
         if !writes::guardian_funding::same_context(ctx, &current, identity) {
             return Err("Protection context changed while starting monitoring".into());
@@ -2498,8 +3279,163 @@ impl Service {
             Err(AWAITING_CYCLE.into())
         }
     }
-    /// Re-checks a `funded` review for completion. Reads the guardian reserve and the watchdog's own
-    /// cycle only; signs and sends nothing, so the original consent covers it. A guardian that needs
+    /// Starts the watchdog for a funded record and saves how that went, before anything else is read.
+    /// Local: nothing is signed or sent. An error is the owner's words for a start that wasn't made.
+    /// Starts protection with what the guardian holds while its payment is still open, when that is
+    /// enough at the balance and price read now. The payment stays tracked (`unknown`). Nothing is
+    /// sent. Caller holds enable.lock and has just read the payment.
+    async fn start_with_payment_open(
+        &self,
+        ctx: &PipelineCtx,
+        revision: B256,
+        record: &mut Record,
+    ) -> bool {
+        let identity = record.review.identity.clone();
+        if record.status != "unknown"
+            || record.start_made()
+            || !record.consent.as_ref().is_some_and(|c| c.approved)
+            || self.protection_watching(&identity)
+            || can_start_now(ctx, &record.review).await != Some(true)
+            || self.turned_off_words().is_some()
+            || !writes::guardian_funding::same_context(ctx, &self.pipeline(), &identity)
+        {
+            return false;
+        }
+        let made = self.start_watchdog(&identity).await;
+        // Turned off while the start was on its way: turned off wins, and it isn't a failure.
+        if made.is_err() && self.turned_off_words().is_some() {
+            return false;
+        }
+        let start = record.start.get_or_insert_default();
+        start.made = made.is_ok();
+        start.payment_open = made.is_ok();
+        start.failed = made.as_ref().err().map(|why| why.owner_words().into());
+        if save(&ctx.settings.state_dir(), revision, record).is_err() || made.is_err() {
+            return false;
+        }
+        record_protection_event(
+            ctx,
+            &record.review,
+            "ProtectionStartedPaymentOpen",
+            revision,
+        );
+        true
+    }
+    /// Closes a payment the guardian no longer needs, within what was approved for it. Answers with
+    /// what the person is told or asked, and whether the payment is needed after all.
+    async fn close_unneeded(
+        &self,
+        ctx: &PipelineCtx,
+        plan_id: B256,
+        record: &Record,
+        agreed: Option<U256>,
+    ) -> (Value, bool) {
+        use writes::guardian_funding as funding;
+        let identity = &record.review.identity;
+        // Only an approval of the text that said so covers it.
+        let covered = record
+            .consent
+            .as_ref()
+            .is_some_and(|c| c.approved && c.text == Some(ApprovedText::PlanWithClosing));
+        let answer = funding::close(ctx.clone(), plan_id, identity, covered, agreed, || {
+            funding::same_context(ctx, &self.pipeline(), identity)
+        })
+        .await;
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(why) => return (json!({"status": "not_closed", "words": why}), false),
+        };
+        match answer["status"].as_str() {
+            // Asked to close it: the yes was to no longer sending it, so it isn't sent either.
+            Some(funding::STILL_NEEDED) if agreed.is_some() => {
+                return (
+                    json!({"status": "not_closed", "words": NEEDED_AGAIN_WORDS}),
+                    false,
+                );
+            }
+            Some(funding::STILL_NEEDED) => return (Value::Null, true),
+            Some(funding::PAYMENT_CLOSING) => {
+                record_protection_event(ctx, &record.review, "ProtectionPaymentClosing", plan_id);
+            }
+            _ => {}
+        }
+        (close_payment(&answer, &record.review), false)
+    }
+    /// What a plan read says about closing the current record's payment. It sends nothing, and a read
+    /// that fails says nothing.
+    async fn payment_outlook(&self, ctx: &PipelineCtx, identity: &Identity) -> Value {
+        use writes::guardian_funding as funding;
+        let Ok(Some((_, record))) = latest(ctx, identity) else {
+            return Value::Null;
+        };
+        let Source::OperatorNative { plan_id } = record.review.source else {
+            return Value::Null;
+        };
+        if !matches(ctx, identity, &record.review)
+            || !(funding::is_closing(ctx, plan_id)
+                || (record.status == "unknown" && guardian_funded_now(ctx, &record.review).await))
+        {
+            return Value::Null;
+        }
+        match funding::closing_outlook(ctx, plan_id, identity).await {
+            Ok(Some(answer)) => close_payment(&answer, &record.review),
+            _ => Value::Null,
+        }
+    }
+    async fn make_start(
+        &self,
+        ctx: &PipelineCtx,
+        revision: B256,
+        record: &mut Record,
+    ) -> Result<Value> {
+        let identity = record.review.identity.clone();
+        let state = ctx.settings.state_dir();
+        let mut failure = WatchdogStart::NeverMade;
+        if self.turned_off_words().is_none() {
+            match self.start_watchdog(&identity).await {
+                Ok(body) => {
+                    record.status = "funded".into();
+                    record.start.get_or_insert_default().made = true;
+                    record.message = Some(AWAITING_CYCLE.into());
+                    record.next = None;
+                    save(&state, revision, record)?;
+                    return Ok(body);
+                }
+                Err(why) => failure = why,
+            }
+        }
+        // Also when it was turned off while the start was on its way: the start gate refused it.
+        if let Some(off) = self.turned_off_words() {
+            // Funded as approved; turning protection on again is the person's to ask for.
+            record.status = "funded".into();
+            record.message = Some(off.clone());
+            record.next = Some(TURNED_OFF_NEXT.into());
+            save(&state, revision, record)?;
+            return Err(off);
+        }
+        // The funding is done; only the watchdog didn't start. Kept as its own state with the start
+        // error, never as the "wait a minute" of a watchdog that runs.
+        watchdog_failed(record, &identity, &failure);
+        save(&state, revision, record)?;
+        Err(failure.owner_words().into())
+    }
+    /// What a plan read says of a payment whose enable ended before protection was started: that it
+    /// didn't start, unless a watchdog covers this Safe or a person turned it off. Starts nothing.
+    fn settle_missing_start(&self, identity: &Identity, record: &mut Record) {
+        if record.status != "funded" || record.start_made() {
+            return;
+        }
+        if let Some(off) = self.turned_off_words() {
+            record.message = Some(off);
+            record.next = Some(TURNED_OFF_NEXT.into());
+        } else if self.protection_watching(identity) {
+            record.start.get_or_insert_default().made = true;
+        } else {
+            watchdog_failed(record, identity, &WatchdogStart::NeverMade);
+        }
+    }
+    /// Re-checks a `funded` review for completion, and makes the watchdog start it still lacks.
+    /// Signs and sends nothing, so the original consent covers it. A guardian that needs
     /// gas again is resolved like reconciliation resolves it: review the current plan.
     async fn confirm_funded_protection(
         &self,
@@ -2517,20 +3453,6 @@ impl Service {
             record.next = Some(TURNED_OFF_NEXT.into());
             return save(&ctx.settings.state_dir(), revision, record);
         }
-        // A watchdog that didn't start is started again here (local; nothing is sent). It is waited on
-        // only once it runs.
-        if record.status == FUNDED_WATCHDOG_FAILED {
-            match self.start_watchdog(&identity).await {
-                Ok(_) => {
-                    record.status = "funded".into();
-                    record.next = None;
-                }
-                Err(failure) => {
-                    watchdog_failed(record, &identity, &failure);
-                    return save(&ctx.settings.state_dir(), revision, record);
-                }
-            }
-        }
         if !writes::guardian_funding::same_context(ctx, &self.pipeline(), &identity) {
             return Err("Protection context changed".into());
         }
@@ -2538,6 +3460,16 @@ impl Service {
             .await?
             .guardian_level()
             .can_act();
+        // A watchdog that didn't start, or that nothing started, is started here (local; nothing is
+        // sent). It is waited on only once a start was made.
+        if funded
+            && (record.status == FUNDED_WATCHDOG_FAILED
+                || !(record.start_made() || self.protection_watching(&identity)))
+            && self.make_start(ctx, revision, record).await.is_err()
+        {
+            // The record says why, also when a person turned protection off meanwhile.
+            return Ok(());
+        }
         if !funded {
             record.status = "refused".into();
             record.message = Some(NEEDS_GAS_AGAIN.into());
@@ -2547,6 +3479,7 @@ impl Service {
             record.message = Some(PROTECTION_ON.into());
             record.next = Some(PROTECTION_ON_NEXT.into());
         } else {
+            record.start.get_or_insert_default().made = true;
             record.message = Some(AWAITING_CYCLE.into());
             record.next = None;
         }
@@ -2560,22 +3493,35 @@ impl Service {
 impl Service {
     /// Starts (or reuses) the watchdog for this Safe, waiting at most [`WATCHDOG_START_WITHIN`]: a
     /// watchdog that stops answering (stopped, hung) ends as [`WatchdogStart::NotAnswering`] instead
-    /// of holding enable open. Only local work runs here; nothing is sent, so a retry is safe.
+    /// of holding enable open. Only local work runs here; nothing is sent, so a retry is safe. It
+    /// never turns on what a person turned off, also not when that happens on the way.
     async fn start_watchdog(
         &self,
         identity: &Identity,
-    ) -> std::result::Result<rmcp::model::CallToolResult, WatchdogStart> {
+    ) -> std::result::Result<Value, WatchdogStart> {
+        #[cfg(test)]
+        if let Some(answer) = stand_in_start_for_test(&self.settings().state_dir()) {
+            return answer;
+        }
         let args = super::PrepareWatchdogArgs {
             machine: Some(identity.safe.clone()),
             expected_safe: Some(identity.expected_safe),
             expected_chain_id: Some(identity.expected_chain_id),
         };
-        match self.prepare_watchdog_within(args).await {
-            Some(started) => {
-                started.map_err(|e| WatchdogStart::Failed(crate::redact::scrub(&e.message)))
-            }
-            None => Err(WatchdogStart::NotAnswering),
+        let started = self
+            .prepare_watchdog_bounded(args, StartAs::Along)
+            .await
+            .ok_or(WatchdogStart::NotAnswering)?
+            .map_err(|e| WatchdogStart::Failed(crate::redact::scrub(&e.message)))?;
+        let body = first_json(&started)
+            .ok_or_else(|| WatchdogStart::Failed("Its answer could not be read.".into()))?;
+        // An answer, but not a start.
+        if body["status"] == "needs_gas" {
+            return Err(WatchdogStart::Failed(
+                "The protection wallet needs network fees first.".into(),
+            ));
         }
+        Ok(body)
     }
 
     /// prepare_watchdog, waiting at most [`WATCHDOG_START_WITHIN`]. `None` is a start that gave no
@@ -2585,13 +3531,17 @@ impl Service {
         &self,
         args: super::PrepareWatchdogArgs,
     ) -> Option<std::result::Result<rmcp::model::CallToolResult, rmcp::ErrorData>> {
+        self.prepare_watchdog_bounded(args, StartAs::ByName).await
+    }
+    /// See [`StartAs`].
+    pub(crate) async fn prepare_watchdog_bounded(
+        &self,
+        args: super::PrepareWatchdogArgs,
+        why: StartAs,
+    ) -> Option<std::result::Result<rmcp::model::CallToolResult, rmcp::ErrorData>> {
         let service = self.clone();
         // Its own task, so the limit still fires on another worker if the start blocks its thread.
-        let mut start = tokio::spawn(async move {
-            service
-                .prepare_watchdog(rmcp::handler::server::wrapper::Parameters(args))
-                .await
-        });
+        let mut start = tokio::spawn(async move { service.prepare_watchdog_as(args, why).await });
         match tokio::time::timeout(WATCHDOG_START_WITHIN, &mut start).await {
             Ok(Ok(started)) => Some(started),
             Ok(Err(join)) => Some(Err(rmcp::ErrorData::internal_error(
@@ -2619,21 +3569,36 @@ impl Service {
         &self,
         args: super::PrepareWatchdogArgs,
     ) -> std::result::Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
-        let Some(off) = self.turned_off_words() else {
-            return self.prepare_watchdog_or_not_answering(args).await;
-        };
+        let identity = serde_json::json!({
+            "safe": args.machine,
+            "expected_safe": args.expected_safe,
+            "expected_chain_id": args.expected_chain_id,
+        });
+        if let Some(answer) = self.turned_off_answer(&identity) {
+            return Ok(answer);
+        }
+        match self.prepare_watchdog_bounded(args, StartAs::Along).await {
+            // Turned off while the start was on its way: the start gate refused it.
+            Some(Err(e)) => self.turned_off_answer(&identity).ok_or(e),
+            Some(started) => started,
+            None => Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::Content::text(watchdog_not_answering(identity).to_string()),
+            ])),
+        }
+    }
+    /// The answer of a step that would start protection while a person has it turned off.
+    pub(crate) fn turned_off_answer(
+        &self,
+        identity: &Value,
+    ) -> Option<rmcp::model::CallToolResult> {
         let answer = serde_json::json!({
             "status": "turned_off",
             "turned_off": true,
-            "reason": off,
+            "reason": self.turned_off_words()?,
             "next": TURNED_OFF_NEXT,
-            "next_action": {"tool": "prepare_watchdog", "args": {
-                "safe": args.machine,
-                "expected_safe": args.expected_safe,
-                "expected_chain_id": args.expected_chain_id,
-            }},
+            "next_action": {"tool": "prepare_watchdog", "args": identity},
         });
-        Ok(rmcp::model::CallToolResult::success(vec![
+        Some(rmcp::model::CallToolResult::success(vec![
             rmcp::model::Content::text(answer.to_string()),
         ]))
     }
@@ -2688,8 +3653,241 @@ impl Service {
     }
 }
 
+/// Rounds that ended before they could be saved with the record (another request held the lock), and
+/// until when the next one waits, by revision.
+type SkippedRounds = std::collections::BTreeMap<B256, (usize, i64)>;
+
+impl Service {
+    /// Makes the start of an approved enable whose request ended before protection started, for
+    /// example because the payment arrived later or Orbit was restarted. In the acting process.
+    pub(crate) fn spawn_approved_start_watch(&self) {
+        static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if SPAWNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let service = self.clone();
+        handle.spawn(async move {
+            let mut skipped = SkippedRounds::new();
+            loop {
+                // Only local records are read until a round is due.
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let now = chrono::Utc::now().timestamp();
+                service.approved_starts_once(&mut skipped, now).await;
+                service.top_up_waits_once(now).await;
+            }
+        });
+    }
+    /// One pass of [`Self::spawn_approved_start_watch`]. It looks only at the latest enable the owner
+    /// approved for a Safe, never at a plan; it signs, sends and asks for nothing. Every round
+    /// counts, also one that finds the lock held or a read failing, so it always ends. Returns the
+    /// starts it made.
+    async fn approved_starts_once(&self, skipped: &mut SkippedRounds, now: i64) -> usize {
+        let ctx = self.pipeline();
+        let state = ctx.settings.state_dir();
+        let mut made = 0;
+        for (safe, cfg) in &ctx.settings.machines {
+            let Some(expected_chain_id) = crate::chain::chain_id_for(&cfg.chain) else {
+                continue;
+            };
+            let identity = Identity {
+                safe: safe.clone(),
+                expected_safe: cfg.safe,
+                expected_chain_id,
+            };
+            let Ok(Some((revision, record))) = latest(&ctx, &identity) else {
+                continue;
+            };
+            let Some(start) = &record.start else {
+                continue;
+            };
+            let (extra, until) = skipped.get(&revision).copied().unwrap_or_default();
+            let rounds = start.rounds + extra;
+            if rounds >= START_ROUND_PAUSES_S.len()
+                || now < start.next_at.max(until)
+                || !self.renewal_check_may_act()
+                || !self.start_is_orbits_to_make(&ctx, &identity, &record)
+            {
+                continue;
+            }
+            let Some(_enable) = enable_lock_soon(&state).await else {
+                skipped.insert(revision, (extra + 1, Start::after(rounds + 1, now).next_at));
+                continue;
+            };
+            skipped.remove(&revision);
+            if self
+                .approved_start_round(&ctx, &identity, revision, rounds + 1, now)
+                .await
+            {
+                made += 1;
+            }
+        }
+        made
+    }
+    /// Caller holds enable.lock. Everything is checked again under it.
+    async fn approved_start_round(
+        &self,
+        ctx: &PipelineCtx,
+        identity: &Identity,
+        revision: B256,
+        rounds: usize,
+        now: i64,
+    ) -> bool {
+        let ours = |record: &Record| {
+            self.renewal_check_may_act() && self.start_is_orbits_to_make(ctx, identity, record)
+        };
+        let Ok(Some((current, mut record))) = latest(ctx, identity) else {
+            return false;
+        };
+        if current != revision || !ours(&record) {
+            return false;
+        }
+        // Counted before anything else, so a round that is cut short is not repeated. Why an earlier
+        // start failed is kept until another one is tried.
+        record.start = Some(Start {
+            failed: record.start.take().and_then(|s| s.failed),
+            ..Start::after(rounds, now)
+        });
+        if save(&ctx.settings.state_dir(), revision, &record).is_err() {
+            return false;
+        }
+        // Reads whether exactly this enable's payment is there; it never sends it again.
+        if self
+            .reconcile_protection(ctx, revision, &mut record)
+            .await
+            .is_err()
+            || !ours(&record)
+        {
+            return false;
+        }
+        if record.status == "unknown" {
+            return self
+                .start_with_payment_open(ctx, revision, &mut record)
+                .await;
+        }
+        // A payment that was closed brought nothing, so what the guardian holds decides.
+        let closed = matches!(&record.review.source, Source::OperatorNative { plan_id }
+            if writes::guardian_funding::is_closing(ctx, *plan_id));
+        if !["funded", FUNDED_WATCHDOG_FAILED].contains(&record.status.as_str())
+            || (closed && can_start_now(ctx, &record.review).await != Some(true))
+            || !ours(&record)
+            || self.make_start(ctx, revision, &mut record).await.is_err()
+        {
+            return false;
+        }
+        record_protection_event(
+            ctx,
+            &record.review,
+            "ProtectionStartedAfterPayment",
+            revision,
+        );
+        let _ = self
+            .confirm_funded_protection(ctx, revision, &mut record)
+            .await;
+        true
+    }
+    /// Whether the start `record` lacks is one Orbit may make by itself: an enable the owner
+    /// approved, for this very scope, that no start was made for; not turned off by a person, and no
+    /// watchdog has covered this Safe before (one that ran and stopped is not this check's business).
+    fn start_is_orbits_to_make(
+        &self,
+        ctx: &PipelineCtx,
+        identity: &Identity,
+        record: &Record,
+    ) -> bool {
+        let state = ctx.settings.state_dir();
+        record.start.as_ref().is_some_and(|s| !s.made)
+            && record.consent.as_ref().is_some_and(|c| c.approved)
+            && ["running", "unknown", "funded", FUNDED_WATCHDOG_FAILED]
+                .contains(&record.status.as_str())
+            && matches(ctx, identity, &record.review)
+            && writes::guardian_funding::same_context(ctx, &self.pipeline(), identity)
+            && crate::watchdog_autostart::turned_off(&state).is_none()
+            && crate::watchdog_settings::scope(&ctx.settings, identity).is_ok_and(|scope| {
+                crate::watchdog_runtime::load(&state).is_none_or(|c| !c.scopes.contains(&scope))
+            })
+    }
+    /// Whether a plan read leaves the start to [`Self::approved_starts_once`]: a round is left and
+    /// not overdue, and some Orbit is there to make it.
+    fn start_awaited(
+        &self,
+        ctx: &PipelineCtx,
+        identity: &Identity,
+        record: &Record,
+        now: i64,
+    ) -> bool {
+        record.start.as_ref().is_some_and(|s| {
+            s.rounds < START_ROUND_PAUSES_S.len() && now <= s.next_at + START_ROUND_LATE_S
+        }) && self.start_is_orbits_to_make(ctx, identity, record)
+            && (self.renewal_check_may_act()
+                || crate::single_instance::acting_holder(&ctx.settings.state_dir()).is_some())
+    }
+}
+
+/// What the person reads about closing a payment, for a plan read and for an enable alike.
+fn close_payment(answer: &Value, review: &Review) -> Value {
+    use writes::guardian_funding as funding;
+    match answer["status"].as_str() {
+        Some(funding::CLOSE_NEEDS_YES) => {
+            let raw = answer["close_fee_max_raw"].as_str().unwrap_or_default();
+            let fee = raw
+                .parse::<U256>()
+                .ok()
+                .and_then(|raw| crate::tools::write_tools::raw_amount_to_human(&raw, 18))
+                .unwrap_or_default();
+            let words = format!(
+                "The earlier payment is no longer needed. Until it's closed, your agent can't send anything else on {}. If you close it, Orbit no longer sends that payment. Closing costs a network fee of at most {fee} {}.",
+                crate::kit_chain::display_name(&review.chain),
+                review.native_symbol
+            );
+            json!({"status": "not_needed", "feeMaxBaseUnits": raw, "feeMax": fee, "words": words})
+        }
+        Some(funding::PAYMENT_CLOSING) => json!({"status": "closing", "words": CLOSING_WORDS}),
+        Some(funding::PAYMENT_CLOSED) => json!({"status": "closed", "words": CLOSED_WORDS}),
+        Some("transfer_confirmed") => json!({"status": "arrived", "words": ARRIVED_WORDS}),
+        _ => Value::Null,
+    }
+}
+/// The activity line for a step of turning protection on, once for each `of`.
+fn record_protection_event(ctx: &PipelineCtx, review: &Review, kind: &str, of: B256) {
+    let row = crate::indexer::EventRow {
+        machine: review.identity.safe.clone(),
+        block: 0,
+        tx_hash: format!("{kind}:{of}"),
+        log_index: 0,
+        kind: kind.into(),
+        initiator: "system".into(),
+        payload_json: json!({"activity_chain": review.chain,
+            "activity_safe_address": review.identity.expected_safe})
+        .to_string(),
+        ts_unix: Some(chrono::Utc::now().timestamp()),
+    };
+    if let Err(error) = ctx
+        .indexer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert_event(&row)
+    {
+        tracing::warn!(%error, kind, "a protection step could not be recorded");
+    }
+}
+/// enable.lock for a background round: a plan read holds it only for a moment, so it is asked for a
+/// few seconds long.
+async fn enable_lock_soon(state: &Path) -> Option<crate::file_lock::ExclusiveFileLock> {
+    for _ in 0..ENABLE_LOCK_TRIES {
+        if let Ok(held) = lock(state) {
+            return Some(held);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    None
+}
+const ENABLE_LOCK_TRIES: usize = if cfg!(test) { 1 } else { 10 };
+
 /// The first text part of a tool answer that parses as JSON.
-fn first_json(result: &rmcp::model::CallToolResult) -> Option<serde_json::Value> {
+pub(super) fn first_json(result: &rmcp::model::CallToolResult) -> Option<serde_json::Value> {
     result
         .content
         .iter()
@@ -2757,6 +3955,38 @@ impl Drop for HungWatchdogForTest {
     }
 }
 
+/// Test hook: what a start for a state dir answers instead of starting a process.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum StandIn {
+    Starts,
+    #[allow(dead_code)]
+    Fails,
+    /// A person turns protection off while the start is on its way, so the start gate refuses it.
+    #[allow(dead_code)]
+    TurnedOffMeanwhile,
+}
+#[cfg(test)]
+static STAND_IN_STARTS: std::sync::Mutex<Vec<(PathBuf, StandIn, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+fn stand_in_start_for_test(state: &Path) -> Option<std::result::Result<Value, WatchdogStart>> {
+    let mut all = STAND_IN_STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_, answer, asked) = all.iter_mut().find(|(dir, ..)| dir == state)?;
+    *asked += 1;
+    Some(match answer {
+        StandIn::Starts => Ok(json!({"status": "starting_or_blocked"})),
+        StandIn::Fails => Err(WatchdogStart::Failed("no program".into())),
+        StandIn::TurnedOffMeanwhile => {
+            let marker = crate::watchdog_runtime::directory(state).join("turned-off.json");
+            crate::watchdog_config::save(&marker, b"{\"since\":1}").unwrap();
+            Err(WatchdogStart::Failed("turned off".into()))
+        }
+    })
+}
+
 /// Why the watchdog did not start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WatchdogStart {
@@ -2764,13 +3994,15 @@ enum WatchdogStart {
     Failed(String),
     /// The start gave no answer within [`WATCHDOG_START_WITHIN`].
     NotAnswering,
+    /// Nothing started it: the payment was confirmed only after its enable had ended.
+    NeverMade,
 }
 
 impl WatchdogStart {
     /// The owner's words for it.
     fn owner_words(&self) -> &'static str {
         match self {
-            Self::Failed(_) => WATCHDOG_START_FAILED,
+            Self::Failed(_) | Self::NeverMade => WATCHDOG_START_FAILED,
             Self::NotAnswering => WATCHDOG_NOT_ANSWERING,
         }
     }
@@ -2782,6 +4014,10 @@ impl WatchdogStart {
                 "The watchdog is not answering (no answer within {} s); it may be stopped or hung, so restart it.",
                 WATCHDOG_START_WITHIN.as_secs()
             ),
+            Self::NeverMade => {
+                "Its payment was confirmed only after the request had ended, so nothing started it."
+                    .into()
+            }
         }
     }
 }
@@ -2791,8 +4027,13 @@ impl WatchdogStart {
 fn watchdog_failed(record: &mut Record, identity: &Identity, failure: &WatchdogStart) {
     record.status = FUNDED_WATCHDOG_FAILED.into();
     record.message = Some(failure.owner_words().into());
+    let fix = if matches!(failure, WatchdogStart::NeverMade) {
+        "Call"
+    } else {
+        "Fix that, then call"
+    };
     record.next = Some(format!(
-        "The watchdog did not start: {} Fix that, then call prepare_watchdog with safe={}, expected_safe={}, expected_chain_id={} (or enable_guardian_protection again with this revision, which starts it). Nothing is sent again.",
+        "The watchdog did not start: {} {fix} prepare_watchdog with safe={}, expected_safe={}, expected_chain_id={} (or enable_guardian_protection again with this revision, which starts it). Nothing is sent again.",
         failure.reason(),
         identity.safe,
         identity.expected_safe,
@@ -2931,8 +4172,30 @@ pub(crate) const WATCHDOG_NOT_ANSWERING: &str = "Your guardian has its gas, but 
 
 /// The agent's step while protection is turned off on this computer by a person.
 const TURNED_OFF_NEXT: &str = "A person turned protection off on this computer. Tell the user it is off. Only when they want it on, call prepare_watchdog for this Safe.";
+/// The payment is there and Orbit's own check is about to make the start.
+const START_COMING: &str =
+    "Your protection wallet has its network fees. Orbit is starting protection now.";
+/// The payment never showed up in Orbit's own rounds.
+/// The guardian held enough to start while the payment for it was still open.
+const CLOSING_WORDS: &str =
+    "The earlier payment is no longer needed. Orbit is closing it and pays only the network fee.";
+/// Another action of the person's was sent at the payment's transaction number.
+const PAYMENT_GAVE_WAY: &str = "Protection is off. Its payment didn't go through, because another transaction went first. Approve protection again to turn it on.";
+const CONNECTIONS_SILENT_NEXT: &str = "Tell the user connections_silent.words. The connection has to answer again or be replaced in Orbit's settings; then read get_protection_plan again.";
+/// The payment gave way, and nothing at its transaction number is final yet.
+const PAYMENT_WAITS: &str = "Protection is off. Another action of yours went ahead of its payment, and Orbit is waiting for the network to confirm that action.";
+const NEEDED_AGAIN_WORDS: &str = "The earlier payment is needed again, because your protection wallet is low on network fees. So it wasn't closed, and nothing was sent.";
+const NOTHING_TO_CLOSE_WORDS: &str = "There is no open payment to close, so nothing was sent.";
+const CLOSED_WORDS: &str = "The earlier payment was closed. Only the network fee was paid.";
+const ARRIVED_WORDS: &str = "The earlier payment went through after all, so it wasn't closed.";
+const CLOSE_ASK_NEXT: &str = "Tell the user close_payment.words and ask whether to close the earlier payment. Only after they agree, call enable_guardian_protection again with this revision and close_fee_max set to close_payment.feeMaxBaseUnits.";
+const STARTED_PAYMENT_OPEN: &str = "Protection was started. The earlier payment is still open.";
+const START_FAILED_PAYMENT_OPEN_NEXT: &str = "The watchdog did not start, and the earlier payment is still open. Call enable_guardian_protection again with this revision, which tries the start again.";
+const START_CHECKS_ENDED: &str = "Protection is off. Its payment isn't confirmed yet.";
+const START_CHECKS_ENDED_NEXT: &str = "Protection is off: its payment was never confirmed, and Orbit no longer checks by itself. Tell the user. Reading get_protection_plan checks the payment again and sends nothing; once it is confirmed, the plan says how to start protection.";
+const START_COMING_NEXT: &str = "The payment arrived and Orbit is starting protection by itself. Read get_protection_plan again in a minute; nothing is sent. Don't tell the user protection is on until it is confirmed.";
 /// The agent's step while a funded review waits for its first fresh cycle.
-const AWAITING_CYCLE_NEXT: &str = "Call enable_guardian_protection again with this same revision in a minute; it only reads, and confirms once the watchdog reports a fresh check. If it is still not confirmed, read get_protection_plan and call enable_guardian_protection with the revision it shows.";
+const AWAITING_CYCLE_NEXT: &str = "Call enable_guardian_protection again with this same revision in a minute; it confirms once the watchdog reports a fresh check. If it is still not confirmed, read get_protection_plan and call enable_guardian_protection with the revision it shows.";
 
 /// The guardian used its gas again after the earlier step finished. Owner words; the agent's
 /// step is [`NEEDS_GAS_AGAIN_NEXT`].
@@ -2959,12 +4222,23 @@ fn new_approval_next(gap: Option<ConsentGap>) -> String {
     format!("{what} {NEEDS_NEW_APPROVAL_NEXT}")
 }
 
+/// A top-up out of the Safe got no answer and was given up. The next plan may pay another way.
+pub(super) const TOP_UP_UNANSWERED: &str = "The last top-up of your protection wallet was never confirmed. It can still arrive, so check that wallet's balance before you try again.";
+/// The same on a new plan that pays again, from the Safe or the agent's wallet (`writes::earlier_top_up`).
+const TOP_UP_MAY_ALSO_ARRIVE: &str = "The last top-up of your protection wallet was never confirmed and can still arrive. Orbit checks again right before sending. In rare cases both top-ups can still arrive; the money then stays in your protection wallet.";
+/// The agent's step with either sentence on a new plan.
+pub(super) const EARLIER_TOP_UP_NEXT: &str =
+    "Tell the user owner_words together with this plan, before they approve it.";
 /// A Safe funding step was mined and reverted.
 const SAFE_STEP_REVERTED: &str =
     "The reviewed protection transaction reverted. Review the current funding plan.";
 /// How the refusal begins while another enable holds the lock.
 const BUSY: &str = "Another protection operation is running";
 /// A stale revision names the way forward.
+/// An enable of a plan in place of an open payment that doesn't name that payment.
+pub(crate) const OFFER_NOT_NAMED: &str = "This would send a new payment in place of an earlier one, and the user has to see its amount and agree first. Nothing was sent. Read get_protection_plan and show the user its offer.";
+/// The agent's step while a new payment is offered in place of an open one.
+const OFFER_NEXT: &str = "The earlier payment can't go through at today's network fees. Show the user offer.replaces.words, the new amount and its fee. Only after they agree, call enable_guardian_protection with revision set to offer.revision and replaces set to offer.replaces.revision. Never send it without that yes.";
 pub(crate) const SUPERSEDED: &str = "This protection plan was replaced by a newer one. Read get_protection_plan again and call enable_guardian_protection with the revision it shows; anything already sent is not sent again.";
 
 /// Read an existing plan without preparing, reconciling or writing any record.
@@ -3073,6 +4347,9 @@ mod protection_recovery_tests {
             reason: "r".into(),
             amount_cap: None,
             steps_expire_at: None,
+            replaces: None,
+            guardian_balance: None,
+            closable: false,
         }
     }
 
@@ -3591,6 +4868,8 @@ mod protection_recovery_tests {
         sends: Vec<Bytes>,
         /// The chain's gas price and an exact guardian balance.
         gas_price: u128,
+        /// The tip people pay on top of it; `None`: the node has no fee history.
+        tip: Option<u128>,
         guardian_balance: Option<U256>,
         /// An exact balance for every other account (the agent wallet).
         operator_balance: Option<U256>,
@@ -3612,15 +4891,27 @@ mod protection_recovery_tests {
         guardian_unread: bool,
         /// The agent wallet's transaction count.
         nonce: u64,
+        /// The same at the final block; `None`: `nonce`.
+        final_nonce: Option<u64>,
         /// A receipt that appears right after the next nonce read (mined between two reads).
         receipt_after_count: Option<(B256, Value)>,
+        /// The guardian holds this from the next pending nonce read on.
+        guardian_gets_after_count: Option<U256>,
         /// Receipt reads fail from the next nonce read on.
         receipts_fail_after_count: bool,
         receipts_fail: bool,
         /// So many sends are refused before the network takes one.
         refuse_sends: usize,
+        /// Another part of Orbit records this when the agent wallet's next number is read, right
+        /// before a payment is signed.
+        recorded_before_signing: Option<(Arc<Mutex<crate::indexer::IndexerStore>>, OperationRow)>,
+        /// The guardian has its gas from the moment this transaction's receipt is read.
+        arrives_with: Option<B256>,
         /// Every read of this method fails.
         failing: Option<&'static str>,
+        /// Mine the next send at once, and then fail this one read a single time.
+        mine_then_fail: Option<&'static str>,
+        fail_once: Option<&'static str>,
     }
     async fn rpc(
         axum::extract::State(state): axum::extract::State<Arc<Mutex<RpcState>>>,
@@ -3629,20 +4920,35 @@ mod protection_recovery_tests {
         let mut state = state.lock().unwrap();
         let method = request["method"].as_str().unwrap();
         state.methods.push(method.into());
-        if state.failing == Some(method) {
+        if state.failing == Some(method) || state.fail_once == Some(method) {
+            state.fail_once = None;
             return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
                 "error":{"code":-32000,"message":"unavailable"}}));
         }
         let result = match method {
             "eth_chainId" => json!(format!("0x{:x}", state.chain_id)),
             "eth_blockNumber" => json!("0x10"),
+            "eth_getBlockByNumber" => {
+                let asked = request["params"][0].as_str().unwrap();
+                let mut block =
+                    alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::default();
+                block.header.inner.number =
+                    u64::from_str_radix(asked.trim_start_matches("0x"), 16).unwrap_or(0x10);
+                block.header.hash = B256::repeat_byte(5);
+                serde_json::to_value(block).unwrap()
+            }
             "eth_getCode" => json!("0x"),
             "eth_gasPrice" => {
                 let price = state.gas_price;
                 state.gas_price += state.gas_price_step;
                 json!(format!("0x{price:x}"))
             }
-            // The send fee asks for fee history; this stub has none, so the going price above is the fee (the fallback).
+            "eth_feeHistory" if state.tip.is_some() => {
+                let base = format!("0x{:x}", state.gas_price);
+                json!({"oldestBlock": "0x1", "gasUsedRatio": [0.5], "baseFeePerGas": [base, base],
+                    "reward": [[format!("0x{:x}", state.tip.unwrap())]]})
+            }
+            // Without a tip this stub has no fee history, so the going price above is the fee (the fallback).
             "eth_feeHistory" => {
                 return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
                     "error":{"code":-32601,"message":"method not found"}}));
@@ -3717,13 +5023,26 @@ mod protection_recovery_tests {
                 }
             }
             "eth_getTransactionCount" => {
+                if request["params"][1] == "pending"
+                    && let Some((store, row)) = state.recorded_before_signing.take()
+                {
+                    store.lock().unwrap().record_operation(&row).unwrap();
+                }
+                if request["params"][1] == "pending"
+                    && let Some(balance) = state.guardian_gets_after_count.take()
+                {
+                    state.guardian_balance = Some(balance);
+                }
                 if let Some((hash, mined)) = state.receipt_after_count.take() {
                     state.receipts.insert(hash, mined);
                 }
                 if state.receipts_fail_after_count {
                     state.receipts_fail = true;
                 }
-                json!(format!("0x{:x}", state.nonce))
+                let last = state
+                    .final_nonce
+                    .filter(|_| request["params"][1] == "finalized");
+                json!(format!("0x{:x}", last.unwrap_or(state.nonce)))
             }
             "eth_getTransactionReceipt" if state.receipts_fail => {
                 return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],
@@ -3731,6 +5050,7 @@ mod protection_recovery_tests {
             }
             "eth_getTransactionReceipt" => {
                 let hash: B256 = request["params"][0].as_str().unwrap().parse().unwrap();
+                state.guardian_funded |= state.arrives_with == Some(hash);
                 state.receipts.get(&hash).cloned().unwrap_or(Value::Null)
             }
             "eth_getTransactionByHash" => {
@@ -3756,7 +5076,15 @@ mod protection_recovery_tests {
                     .transactions
                     .entry(hash)
                     .or_insert_with(|| json!({"hash": hash, "nonce": "0x7", "blockNumber": null}));
-                if state.revert_sends {
+                if let Some(read) = state.mine_then_fail.take() {
+                    let guardian = state.guardian;
+                    state
+                        .receipts
+                        .insert(hash, receipt(hash, Address::ZERO, guardian));
+                    state.guardian_funded = true;
+                    state.fail_once = Some(read);
+                    json!(hash)
+                } else if state.revert_sends {
                     let guardian = state.guardian;
                     let mut mined = receipt(hash, Address::ZERO, guardian);
                     mined["status"] = json!("0x0");
@@ -3815,12 +5143,16 @@ mod protection_recovery_tests {
                     reason: "reviewed fixture".into(),
                     amount_cap: None,
                     steps_expire_at: None,
+                    replaces: None,
+                    guardian_balance: None,
+                    closable: false,
                 },
                 status: status.into(),
                 message: None,
                 completed_steps: 0,
                 next: None,
                 consent: None,
+                start: None,
             }
         }
         fn seed(&self, record: &Record) -> B256 {
@@ -3838,8 +5170,22 @@ mod protection_recovery_tests {
                 .enable_protection(EnableArgs {
                     identity: self.identity.clone(),
                     revision,
+                    replaces: None,
+                    close_fee_max: None,
                 })
                 .await
+        }
+        /// Starts of the watchdog in this fixture answer like this instead of starting a process.
+        fn starts(&self, answer: StandIn) {
+            let dir = self.service.settings().state_dir();
+            let mut all = STAND_IN_STARTS.lock().unwrap();
+            all.retain(|(d, ..)| *d != dir);
+            all.push((dir, answer, 0));
+        }
+        fn starts_asked(&self) -> usize {
+            let dir = self.service.settings().state_dir();
+            let all = STAND_IN_STARTS.lock().unwrap();
+            all.iter().find(|(d, ..)| *d == dir).unwrap().2
         }
         fn step(&self, byte: u8) -> Step {
             let data = Bytes::from(vec![byte; 80]);
@@ -3954,6 +5300,7 @@ mod protection_recovery_tests {
             methods: vec![],
             sends: vec![],
             gas_price: 1_000_000_000,
+            tip: None,
             guardian_balance: None,
             operator_balance: None,
             revert_sends: false,
@@ -3964,11 +5311,17 @@ mod protection_recovery_tests {
             guardian_balance_from_read: None,
             guardian_unread: false,
             nonce: 7,
+            final_nonce: None,
             receipt_after_count: None,
+            guardian_gets_after_count: None,
             receipts_fail_after_count: false,
             receipts_fail: false,
             refuse_sends: 0,
+            recorded_before_signing: None,
+            arrives_with: None,
             failing: None,
+            mine_then_fail: None,
+            fail_once: None,
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -4067,6 +5420,10 @@ mod protection_recovery_tests {
         let f = fixture().await;
         f.rpc.lock().unwrap().guardian_funded = true;
         let mut funded = f.record(Source::AlreadyFunded, vec![], "funded");
+        funded.start = Some(Start {
+            made: true,
+            ..Start::default()
+        });
         funded.message = Some("Guardian is funded; a fresh matching watchdog cycle remains unverified. Check protection before continuing.".into());
         let revision = f.seed(&funded);
 
@@ -4303,13 +5660,19 @@ mod protection_recovery_tests {
             rpc.receipts
                 .insert(hash, receipt(hash, f.ctx.operator.unwrap(), guardian));
         }
+        // The payment is there, so the same request makes the start.
+        f.starts(StandIn::Starts);
         let status = f.recover(revision).await.unwrap();
+        assert_eq!(f.starts_asked(), 1);
         assert_eq!(status["lastEnable"], "confirmed");
         assert_eq!(
             status["completion_confirmed"], false,
             "no watchdog cycle was created"
         );
         assert_eq!(load(f.dir.path(), revision).unwrap().status, "funded");
+        // Its first check is still to come: asked again, nothing is started or sent again.
+        f.recover(revision).await.unwrap();
+        assert_eq!(f.starts_asked(), 1);
         assert_eq!(f.rpc.lock().unwrap().sends.len(), 1);
     }
 
@@ -4363,7 +5726,9 @@ mod protection_recovery_tests {
         let revision = f.seed(&original);
         f.operation(revision, 0, "receipt_unconfirmed", Some(hash));
         f.rpc.lock().unwrap().guardian_funded = true;
+        f.starts(StandIn::Starts);
         let result = f.recover(revision).await.unwrap();
+        assert_eq!(f.starts_asked(), 1);
         assert_eq!(result["lastEnable"], "confirmed");
         assert_eq!(result["completion_confirmed"], false);
         let stored = load(f.dir.path(), revision).unwrap();
@@ -4577,7 +5942,12 @@ mod protection_recovery_tests {
         identity.expected_chain_id = 8453;
         let err = f
             .service
-            .enable_protection(EnableArgs { identity, revision })
+            .enable_protection(EnableArgs {
+                identity,
+                revision,
+                replaces: None,
+                close_fee_max: None,
+            })
             .await
             .unwrap_err();
         assert!(err.contains("expected_chain_id"), "{err}");
@@ -4748,17 +6118,12 @@ mod protection_recovery_tests {
             rpc.receipts
                 .insert(hash, receipt(hash, f.ctx.operator.unwrap(), guardian));
         }
-        // Funded; now the start timed out once (the state a hung start leaves), and the watchdog
-        // still does not answer when enable is asked again.
-        assert_eq!(
-            f.recover(revision).await.unwrap()["lastEnable"],
-            "confirmed"
-        );
-        let (_, mut stored) = latest(&f.ctx, &f.identity).unwrap().unwrap();
-        assert_eq!(stored.status, "funded");
-        watchdog_failed(&mut stored, &f.identity, &WatchdogStart::NotAnswering);
-        save(f.dir.path(), revision, &stored).unwrap();
+        // Funded, and its start gets no answer.
         let _hung = HungWatchdogForTest::new(f.service.state_dir());
+        let first = f.recover(revision).await.unwrap();
+        assert_eq!(first["watchdog_not_answering"], true, "{first}");
+        let (_, stored) = latest(&f.ctx, &f.identity).unwrap().unwrap();
+        assert_eq!(stored.status, FUNDED_WATCHDOG_FAILED);
         // Turned off by a person meanwhile: enable says so, starts nothing and sends nothing.
         let marker =
             crate::watchdog_runtime::directory(&f.service.state_dir()).join("turned-off.json");
@@ -4904,6 +6269,14 @@ mod protection_recovery_tests {
     // A send that holds its wallet's nonce, and how each kind settles:
     // `protection_tools/protection_recovery_tests/slot_settle_tests.rs`.
     mod slot_settle_tests;
+    // The start after the payment, whoever sees it arrive:
+    // `protection_tools/protection_recovery_tests/start_tests.rs`.
+    // An earlier top-up that may still arrive, and the setup approval:
+    // `protection_tools/protection_recovery_tests/top_up_tests.rs`.
+    // A new approved payment in place of an open one:
+    // `protection_tools/protection_recovery_tests/in_place_tests.rs`.
+    // Started while the payment is still open, and closing it:
+    // `protection_tools/protection_recovery_tests/payment_open_tests.rs`.
 }
 
 #[cfg(test)]
@@ -5014,28 +6387,6 @@ mod bounded_start_callers_tests {
         tokio::time::timeout(WATCHDOG_START_WITHIN * 20, f)
             .await
             .expect("the caller must answer within the limit")
-    }
-
-    /// restart_watchdog's start after the old process stopped: not_answering, completion not
-    /// confirmed, the identity kept; the send lock it holds is let go at the limit.
-    #[tokio::test]
-    async fn restart_answers_not_answering_when_the_new_watchdog_does_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = crate::tools::tests::offline_service(dir.path()).await;
-        let _hang = HungWatchdogForTest::new(service.state_dir());
-        let identity = Identity {
-            safe: "demo".into(),
-            expected_safe: alloy::primitives::Address::repeat_byte(1),
-            expected_chain_id: 1,
-        };
-        let answer = within(service.start_after_restart(&identity))
-            .await
-            .expect("a normal answer");
-        let value = text_json(&answer);
-        assert_eq!(value["status"], "not_answering", "{value}");
-        assert_eq!(value["completion_confirmed"], false, "{value}");
-        assert_eq!(value["identity"]["safe"], "demo", "{value}");
-        assert_eq!(value["next_action"]["tool"], "prepare_watchdog", "{value}");
     }
 
     /// fund_guardian with the guardian's gas already sufficient (nothing sent): not_answering.

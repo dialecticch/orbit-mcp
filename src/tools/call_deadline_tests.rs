@@ -53,3 +53,26 @@ fn simulate_and_execute_refresh_inside_their_deadline() {
         "the inline NAV refresh is bounded"
     );
 }
+
+/// The wait for a receipt ends while the call can still answer, and is never skipped.
+#[cfg(feature = "write")]
+#[tokio::test]
+async fn a_receipt_is_waited_for_only_as_long_as_the_call_can_still_answer() {
+    let longest = Duration::from_secs(120);
+    assert_eq!(receipt_wait(longest), longest, "no call around it");
+    let fresh = CallDeadline::starting_now(Duration::from_secs(120));
+    let wait = within(fresh, async { receipt_wait(longest) }).await;
+    assert!(wait <= Duration::from_secs(90) && wait > Duration::from_secs(80));
+    let nearly_over = CallDeadline::starting_now(Duration::from_secs(10));
+    let wait = within(nearly_over, async { receipt_wait(longest) }).await;
+    assert_eq!(wait, SHORTEST_WAIT);
+}
+
+/// `execute_action` runs inside its own deadline, so the wait knows when it ends.
+#[test]
+fn execute_action_passes_its_deadline_on() {
+    const WRITE: &str = include_str!("write_tools.rs");
+    let body = &WRITE[WRITE.find("async fn execute_action(").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    assert!(body.contains("call_deadline::within("));
+}

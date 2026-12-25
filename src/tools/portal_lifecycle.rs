@@ -148,7 +148,7 @@ impl Service {
 #[tool_router(router = portal_lifecycle_tool_router, vis = "pub(crate)")]
 impl Service {
     #[tool(
-        description = "Browsers paired to see Orbit (from portal_link): each with its owner's address, when it was paired, until when it works, and when it was last used. Pass `end` with a pairing's id to end it now; that browser then sees nothing new and can't pause. Only when the person asks about or wants to end a paired browser."
+        description = "Browsers paired to see Orbit (from portal_link): each with its owner's address, when it was paired, until when it works, and when it was last used. `last_link` says what became of the last link: `open`, `paired`, `ended` with a `reason`, or `other_process` with a `note`. Pass `end` with a pairing's id to end it now; that browser then sees nothing new and can't pause. Only when the person asks about or wants to end a paired browser, or a link doesn't connect."
     )]
     pub(crate) async fn portal_pairings(
         &self,
@@ -177,6 +177,9 @@ impl Service {
         let rows = crate::owner::portal_pairings::list(&state).map_err(|_| unreadable())?;
         let list = listing(&rows, unix_now() as i64);
         out["pairings"] = list["pairings"].clone();
+        if let Some(link) = super::portal_link::last_link(&state) {
+            out["last_link"] = link;
+        }
         Ok(CallToolResult::success(vec![Content::text(
             out.to_string(),
         )]))

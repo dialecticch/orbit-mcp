@@ -172,6 +172,7 @@ async fn a_reset_owner_token_voids_the_approval_instead_of_wedging_the_plan() {
         .funding_plan_read(GetFundingPlanArgs {
             refresh: None,
             chains: None,
+            replace_waiting: None,
         })
         .await
         .unwrap();
@@ -288,6 +289,7 @@ async fn the_owner_approves_exactly_the_shown_plan() {
         .funding_plan_read(GetFundingPlanArgs {
             refresh: Some(true),
             chains: None,
+            replace_waiting: None,
         })
         .await
         .unwrap();
@@ -327,6 +329,7 @@ async fn a_plan_with_a_step_being_confirmed_is_never_replaced() {
         .funding_plan_read(GetFundingPlanArgs {
             refresh: Some(true),
             chains: None,
+            replace_waiting: None,
         })
         .await
         .unwrap();
@@ -603,7 +606,10 @@ fn every_send_is_authorised_saved_then_sent() {
     let at = prod
         .find("Due::Send(fresh, send) => {")
         .expect("the send arm");
-    let arm = &prod[at..(at + 4000).min(prod.len())];
+    let end = prod[at..]
+        .find("if record.status(now())")
+        .expect("the run's end");
+    let arm = &prod[at..at + end];
     let authorise = arm
         .find("fp::authorize(&line, &fresh)")
         .expect("authorised");
@@ -704,13 +710,19 @@ fn an_unfinished_step_is_carried_into_the_new_plan_with_its_approved_line() {
     assert_eq!(r.states[&other.id], LineState::Waiting);
 }
 
+/// The read that keeps or replaces a plan, to the end of its function.
+fn plan_read_source(prod: &str) -> &str {
+    let at = prod.find("async fn funding_plan_read_for(").unwrap();
+    let end = prod[at..].find("\n    }\n").unwrap();
+    &prod[at..at + end]
+}
+
 /// Expiry never discards a step that could still land, in the read that replaces a plan.
 #[test]
 fn an_expired_plan_lets_go_only_of_steps_proven_final() {
     const SRC: &str = include_str!("funding_plan_tools.rs");
     let prod = SRC.split("#[cfg(test)]").next().unwrap();
-    let at = prod.find("pub(crate) async fn funding_plan_read").unwrap();
-    let body = &prod[at..at + 4000];
+    let body = plan_read_source(prod);
     let check = body
         .find("self.unfinished_steps(r).await")
         .expect("each step checked");
@@ -748,21 +760,21 @@ async fn a_stopped_plan_with_a_step_being_confirmed_is_replaced_and_the_step_car
     // While in force, it is kept and never replaced.
     assert!(kept_in_force(&r, now()));
     let open = open_attempts(&r);
-    assert!(may_replace(Some(&r), &open, now()).is_err());
+    assert!(may_replace(Some(&r), &open, None, now()).is_err());
     r.stop(fp::Outside::cost("A price rose."));
     fp::save(dir.path(), &key(dir.path()), &r).unwrap();
     assert_eq!(r.status(now()), Status::Stopped);
     // Stopped: not kept, replaceable with exactly its open steps ...
     assert!(!kept_in_force(&r, now()));
-    assert!(may_replace(Some(&r), &open, now()).is_ok());
-    assert!(may_replace(Some(&r), &[], now()).is_err());
+    assert!(may_replace(Some(&r), &open, None, now()).is_ok());
+    assert!(may_replace(Some(&r), &[], None, now()).is_err());
     // ... and the step (no proof it is final) is carried with its line and
     // reference into the new plan.
     let carried = svc.unfinished_steps(&r).await;
     assert_eq!(carried, vec![(line.clone(), reference.clone())]);
     let next = with_carried(vec![], &carried, OPERATOR, now()).unwrap();
     fp::replace(dir.path(), &key(dir.path()), &next, |c| {
-        may_replace(c, &open, now())
+        may_replace(c, &open, None, now())
     })
     .unwrap();
     let saved_now = fp::load(dir.path(), &key(dir.path())).unwrap().unwrap();
@@ -775,15 +787,14 @@ async fn a_stopped_plan_with_a_step_being_confirmed_is_replaced_and_the_step_car
     // The read itself uses the same two checks.
     const SRC: &str = include_str!("funding_plan_tools.rs");
     let prod = SRC.split("#[cfg(test)]").next().unwrap();
-    let at = prod.find("pub(crate) async fn funding_plan_read").unwrap();
-    let body = &prod[at..at + 5000];
+    let body = plan_read_source(prod);
     // The plan in force is kept; any other only without refresh or a changed
     // choice of networks.
-    assert!(body.contains("&& kept_in_force(r, at)"));
+    assert!(body.contains("&& (kept_in_force(r, at) || self.hand_back_waits(r, at))"));
     assert!(body.contains("&& args.refresh != Some(true)"));
     assert!(body.contains("&& !chosen_changed"));
     assert!(body.contains("self.unfinished_steps(r).await"));
-    assert!(body.contains("may_replace(current, &open_before, now())"));
+    assert!(body.contains("may_replace(current, &open_before, waiting, now())"));
 }
 
 #[tokio::test]
@@ -802,6 +813,7 @@ async fn a_new_plan_waits_while_a_run_is_sending() {
         .funding_plan_read(GetFundingPlanArgs {
             refresh: Some(true),
             chains: None,
+            replace_waiting: None,
         })
         .await
         .unwrap_err();
@@ -907,7 +919,7 @@ fn a_deposit_relay_delivered_is_done_and_an_unreadable_receipt_is_not() {
 #[test]
 fn a_refunded_or_failed_delivery_is_never_done() {
     // Landed on the source, but no gas arrived.
-    for delivery in ["refunded", "failed"] {
+    for delivery in ["refunded", "failed_for_good"] {
         assert!(
             matches!(
                 route_outcome(
@@ -928,7 +940,7 @@ fn a_refunded_or_failed_delivery_is_never_done() {
 fn relays_word_alone_never_ends_the_line() {
     // Refunded or failed with the source deposit not confirmed stays being
     // confirmed and is recovered, never final.
-    for delivery in ["refunded", "failed"] {
+    for delivery in ["refunded", "failed", "failed_for_good"] {
         for source in [json!(null), json!("x")] {
             assert!(
                 matches!(
@@ -946,16 +958,19 @@ fn relays_word_alone_never_ends_the_line() {
 #[test]
 fn relays_failed_says_to_check_for_a_refund() {
     // Not "only network fees were paid", which may not hold yet.
-    let Outcome::Failed(why, true) =
-        route_outcome(&json!({"status": "sent", "source_confirmed": true, "delivery": "failed"}))
-    else {
-        panic!("final with the deposit confirmed")
+    let Outcome::Failed(why, true) = route_outcome(
+        &json!({"status": "sent", "source_confirmed": true, "delivery": "failed",
+            "failed_wait_over": true}),
+    ) else {
+        panic!("final once the wait is over")
     };
     assert_eq!(why, RELAY_FAILED);
     assert!(why.contains("check your agent's wallet for a refund"));
     assert!(!why.contains("only network fees"));
     const SRC: &str = include_str!("funding_plan_tools.rs");
-    assert_eq!(SRC.matches("refund_check: why == RELAY_FAILED,").count(), 2);
+    assert_eq!(SRC.matches("refund_check: refund_check(&why),").count(), 2);
+    assert!(refund_check(RELAY_FAILED) && refund_check(RELAY_FAILED_FOR_GOOD));
+    assert!(!refund_check(crate::gas_route::NOT_ON_CHAIN));
 }
 
 /// From chat the plan is approved only by a current owner of the paying Safe
@@ -1095,6 +1110,7 @@ async fn a_network_orbit_does_not_know_makes_no_plan() {
         .funding_plan_read(GetFundingPlanArgs {
             refresh: None,
             chains: Some(vec!["base".into(), "atlantis".into()]),
+            replace_waiting: None,
         })
         .await
         .unwrap_err();

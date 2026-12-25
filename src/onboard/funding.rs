@@ -205,13 +205,7 @@ async fn safe_already_deployed(
     seed: &super::deploy::SafeSeed,
 ) -> Option<bool> {
     use alloy::providers::Provider;
-    alloy::sol! {
-        #[sol(rpc)]
-        interface IFactoryCode { function proxyCreationCode() external pure returns (bytes); }
-    }
-    let code = IFactoryCode::new(super::deploy::SAFE_PROXY_FACTORY, provider)
-        .proxyCreationCode()
-        .call()
+    let code = super::quick_setup::proxy_creation_code(provider)
         .await
         .ok()?;
     let predicted = seed.predict_pinned(&code).ok()?;

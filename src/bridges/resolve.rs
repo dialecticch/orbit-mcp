@@ -454,6 +454,8 @@ pub async fn resolve(
         }
     };
 
+    super::use_connected_name(&mut p, settings);
+
     // CCTP settles by a claim, not a fill, so none of the Across machinery below applies: no
     // depositId, no relayer deadline, no source-side refund. Its arm lives in `cctp_resolve` and
     // shares this function's contract.
@@ -767,7 +769,7 @@ pub async fn poll_pending(
         settings,
         wallet,
         now,
-        crate::bridges::iris::IRIS_BASE_URL,
+        crate::bridges::iris::base_url(),
     )
     .await
 }

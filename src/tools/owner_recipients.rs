@@ -159,7 +159,7 @@ impl Service {
             .filter(|c| !c.safe.is_zero())
             .ok_or("This Safe isn't set up yet.")?;
         let chain = crate::kit_chain::canonicalize(&cfg.chain);
-        let symbol = crate::kit_chain::by_key(&chain)
+        let symbol = crate::kit_chain::network_by_key(&chain)
             .map(|k| k.native_symbol)
             .unwrap_or("");
         let ctx = self.pipeline();

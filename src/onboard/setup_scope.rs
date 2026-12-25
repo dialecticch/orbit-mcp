@@ -90,7 +90,7 @@ pub fn scope_owner_words(code: &str) -> &'static str {
             "Pick the wallet you're adding this network to, then continue. Nothing was changed."
         }
         "setup_name_taken" => {
-            "A wallet connected here earlier can't be used with Orbit and holds the name the new wallet needs. Ask your agent to rename it in Orbit's settings. Nothing was changed."
+            "A wallet connected here earlier can't be used with Orbit and holds the name the new wallet needs. Ask your agent to take it out of Orbit on this device, then start again. The wallet itself stays as it is, and nothing was changed."
         }
         "context_revision_required" => {
             "This page is out of date. Open Add a network again to continue. Nothing was changed."
@@ -216,13 +216,46 @@ fn name_is_free(settings: &Settings, chain: &str) -> Result<(), ScopeError> {
     match settings.machines.get(&name) {
         Some(cfg) if !cfg.safe.is_zero() && Some(cfg.safe) != made => Err(ScopeError {
             message: format!(
-                "A new wallet can't be set up on {} yet: the wallet {} connected there earlier can't be used with Orbit, and it holds the name \"{name}\" that the new wallet needs. This step created nothing. The user can have it renamed in Orbit's settings file ([safes.{name}]), which leaves the wallet itself as it is; then start setup again.",
+                "A new wallet can't be set up on {} yet: the wallet \"{name}\" ({}) connected there earlier can't be used with Orbit, and it holds the name the new wallet needs. This step created nothing. Ask the user whether that wallet may be taken out of Orbit on this device; the wallet itself stays as it is. If they agree, call configure_safe with safe=\"{name}\" and disconnect=true, then start setup again. If that is refused, tell the user why; Dialectic can help them further.",
                 crate::kit_chain::display_name(chain),
-                cfg.safe.to_checksum(None),
+                super::connected_safe::short(&cfg.safe.to_checksum(None)),
             ),
             data: Some(serde_json::json!({"code": "setup_name_taken", "safe": name})),
         }),
         _ => Ok(()),
+    }
+}
+
+/// Why no new wallet can be set up on `chain` while one that was never set up holds its name, in
+/// the words the setup steps refuse with. `None` when nothing is in the way, or when the Safe with
+/// that name was set up.
+pub(crate) fn name_taken(settings: &Settings, chain: &str) -> Option<String> {
+    let network = crate::kit_chain::network_by_key(chain)?;
+    let name = super::corridor::machine_name(network.key);
+    let holder = settings.machines.get(&name)?;
+    if counts_as_set_up(settings, holder) {
+        return None;
+    }
+    name_is_free(settings, network.key)
+        .err()
+        .filter(|e| e.data.is_some())
+        .map(|e| e.message)
+}
+
+/// A status on a network where [`name_taken`]: the way out is the next step, and no other step of
+/// a setup there is offered.
+pub(crate) fn hold_status(body: &mut serde_json::Value, words: &str) {
+    body["ready"] = serde_json::json!(false);
+    body["disposition"] = serde_json::json!("setup_name_taken");
+    body["summary"] = serde_json::json!(scope_owner_words("setup_name_taken"));
+    body["next"] = serde_json::json!(words);
+    if let Some(map) = body.as_object_mut() {
+        map.remove("completion");
+    }
+    for stage in body["stages"].as_array_mut().into_iter().flatten() {
+        if stage.get("next_action").is_some_and(|n| !n.is_null()) {
+            stage["next_action"] = serde_json::json!(words);
+        }
     }
 }
 

@@ -9,7 +9,7 @@ import {approvedPortfolio} from './__fixtures__/portfolio';
 import type {GlobalPortfolioSnapshot,PortfolioSnapshot} from './portfolioModel';
 import {portfolioSummary} from './overviewModel';
 import {HomeView,type HomeViewProps} from './HomePage';
-import {PortfolioPage,PortfolioSummaryView} from './PortfolioPage';
+import {PortfolioPage,PortfolioSummaryView,shortFeeAmount} from './PortfolioPage';
 import {NeedsYouCard} from './NeedsYouCard';
 import {RANGES,drawable,fromTotal,fromWallets} from './valueHistory';
 import real from './fixtures/valueHistory.json';
@@ -220,6 +220,15 @@ describe('Portfolio',()=>{
   expect(html).toContain('Wallets for network fees');expect(html).toContain('0.004 ETH');
   const plain=doc([safe()],{gas_wallets:[{chain:'base',native:{symbol:'ETH',amount:'0.004'}}]});
   expect(renderToStaticMarkup(<PortfolioSummaryView summary={portfolioSummary(plain)} doc={plain} sub="x"/>)).not.toContain('Wallets for network fees');
+ });
+ it('a fee balance shows six decimals at most, never more than is there, with the exact amounts below',()=>{
+  for(const [full,shown] of [['0.998342573991232263','0.998342'],['0.0015529999','0.001552'],['1.0000009','1'],['12.3400001','12.34'],['0.0000004','<0.000001'],['0.00000000','0'],['0.004','0.004'],['7','7'],['','']])expect(shortFeeAmount(full),full).toBe(shown);
+  const wallets=(amount:string)=>doc([safe()],{gas_wallets:[{chain:'base',native:{symbol:'ETH',amount},role:'agent'},{chain:'mainnet',native:{symbol:'ETH',amount:'0.004'},role:'protection'}]});
+  const page=(amount:string)=>{const d=wallets(amount);return renderToStaticMarkup(<PortfolioSummaryView summary={portfolioSummary(d)} doc={d} sub="x"/>);};
+  const [table,exact]=page('0.998342573991232263').split('Exact amounts');
+  expect(table).toContain('0.998342 ETH');expect(table).not.toContain('0.9983425');
+  expect(exact).toContain('Base, agent’s wallet');expect(exact).toContain('0.998342573991232263 ETH');expect(exact).not.toContain('0.004 ETH');
+  expect(page('0.5')).not.toContain('Exact amounts');
  });
  it('shows the saved reading first; a failed fresh read keeps it with its time and Try again',async()=>{
   let fail:(e:unknown)=>void=()=>{};

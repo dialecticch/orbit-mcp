@@ -3335,16 +3335,24 @@ fn an_open_intents_slot_is_held() {
         i.state = st.into();
         save_intent(state, &i).unwrap();
         assert_eq!(
-            crate::tools::perp_stops::held_entry_slots(state, safe()),
+            crate::tools::perp_stops::held_entry_slots(state, safe()).held,
             vec![slot],
             "{st}"
         );
     }
     i.state = "guarding".into();
     save_intent(state, &i).unwrap();
-    assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
+    assert!(
+        crate::tools::perp_stops::held_entry_slots(state, safe())
+            .held
+            .is_empty()
+    );
     crate::tools::perp_stops::close_intent(state, &i);
-    assert!(crate::tools::perp_stops::held_entry_slots(state, safe()).is_empty());
+    assert!(
+        crate::tools::perp_stops::held_entry_slots(state, safe())
+            .held
+            .is_empty()
+    );
 }
 
 /// Three filled orders on one market, each with its stop on the book: a fourth order, the one that
@@ -3365,6 +3373,7 @@ fn three_resting_stops_never_use_up_a_markets_order_slots() {
         }
         assert_eq!(intents(state, safe()).len(), 3);
         let held = crate::tools::perp_stops::held_entry_slots(state, safe())
+            .held
             .into_iter()
             .collect();
         pick_slot(None, 159, "HYPE", &held)
@@ -4297,3 +4306,7 @@ fn two_not_placed_stops_on_one_market_tell_themselves_apart() {
     .unwrap();
     assert_eq!(parsed.ordered_at_ms, None);
 }
+
+// ── A send given up without an answer, whose order arrives later ───────────────────────────────
+
+// ── Orbit's own order that arrives after its send was given up ──────────────

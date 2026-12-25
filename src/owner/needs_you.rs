@@ -41,7 +41,7 @@ pub struct NeedItem {
     pub reset_safe: Option<String>,
     /// A change for the owner's Safe app: `{file_name, tx_builder_json, safe_app_url}`.
     pub batch: Option<Value>,
-    /// Where the page's button goes: `billing`, `wallets`, `connections`,
+    /// Where the page's button goes: `activity`, `billing`, `wallets`, `connections`,
     /// `protection` or `layout` (the last four for `open_safe`), or
     /// `changes` (the Changes-to-approve tray, for `open_safe`).
     pub open: Option<&'static str>,
@@ -304,6 +304,81 @@ pub fn review_terms(
     }
     lines.push(format!("Limit: {}", plain_words::review_excess(&c.reason)));
     Ok(lines)
+}
+
+/// A reviewed action in one line, from what is saved: the review's title with the amounts that
+/// title leaves out. Reads nothing from the network; what can't be named is said to be raw.
+#[cfg(feature = "write")]
+pub(crate) fn review_words(c: &PendingConfirmation, chain: &str, look: &dyn Lookup) -> String {
+    let title = review_item(c, chain, look).title;
+    let call: Value = serde_json::from_str(&c.call_spec_json).unwrap_or_default();
+    let text = |v: &Value| match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    let units = |token: Option<&str>, raw: &str| {
+        token
+            .and_then(|t| {
+                look.amount(chain, t, raw)
+                    .or_else(|| look.amount_of_symbol(chain, t, raw))
+            })
+            .unwrap_or_else(|| format!("{raw} (raw value, its unit isn't known)"))
+    };
+    let mut said = vec![title];
+    match call["kind"].as_str() {
+        Some("bridge") => {
+            let o = &call["order"];
+            let raw = text(&o["input_amount"]).or_else(|| text(&o["amount_raw"]));
+            said.push(match raw {
+                Some(raw) => units(o["input_token"].as_str(), &raw),
+                None => "amount unknown".into(),
+            });
+            said.push(format!(
+                "to {} on {}",
+                text(&o["recipient"]).unwrap_or("a recipient that isn't saved".into()),
+                text(&o["dest_chain"]).unwrap_or("an unknown network".into())
+            ));
+        }
+        Some(kind @ ("manage_position" | "harvest")) => {
+            let name = text(&call["mgmt_action"]).or_else(|| text(&call["action"]));
+            let name = name.unwrap_or_default();
+            let mut parts = name.split('.').skip(1);
+            let (verb, token) = (parts.next().unwrap_or_default(), parts.next());
+            let params = if kind == "harvest" {
+                &call["params"]
+            } else {
+                &call["mgmt_params"]
+            };
+            // HyperCore counts sizes and prices of an order in 8 decimals, on every market.
+            let core = |key: &str| {
+                let raw = text(&params[key])?
+                    .parse::<alloy::primitives::U256>()
+                    .ok()?;
+                Some(crate::portfolio::humanize_u256(raw, 8))
+            };
+            if verb == "place_limit_order" {
+                said.push(core("sz").map_or("size unknown".into(), |v| format!("size {v}")));
+                if let Some(price) = core("limit_px") {
+                    said.push(format!("price limit {price}"));
+                }
+            } else {
+                for (key, value) in params.as_object().into_iter().flatten() {
+                    let Some(raw) = text(value).filter(|_| key.contains("amount")) else {
+                        continue;
+                    };
+                    // As in the review: anything but the action's own amount says what it is.
+                    said.push(if ACTION_TOKEN_AMOUNTS.contains(&key.as_str()) {
+                        units(token, &raw)
+                    } else {
+                        format!("{}: {}", key.replace('_', " "), units(None, &raw))
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    said.join(", ")
 }
 
 /// DIA-3422: what a review adds when the agent relayed the owner's yes from chat.
@@ -577,8 +652,7 @@ pub fn hyperliquid_items(
                 kind: "notice",
                 title: words::ALERT_TITLE.into(),
                 detail: Some(
-                    words::alert_detail(&w, &crate::hl_agent::LocalStop::for_safe(state, safe))
-                        .into(),
+                    words::alert_detail(&crate::hl_agent::LocalStop::for_safe(state, safe)).into(),
                 ),
                 network: chains.get(&w.machine).cloned(),
                 since,
@@ -754,7 +828,6 @@ mod earlier_alert_alone_tests {
         assert_eq!(
             items[0].detail.as_deref(),
             Some(crate::hl_monitor::words::alert_detail(
-                &w,
                 &crate::hl_agent::LocalStop::for_safe(dir.path(), safe)
             ))
         );

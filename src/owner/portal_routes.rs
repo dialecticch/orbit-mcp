@@ -91,6 +91,8 @@ pub(super) async fn needs(
     ));
     items.extend(needs_sources::layout_from_ctx(ctx, now));
     items.extend(needs_sources::stuck_from_store(ctx));
+    items.extend(needs_sources::arrivals_refused_from_store(ctx));
+    items.extend(super::needs_not_carried_out::from_store(ctx));
     #[cfg(feature = "write")]
     items.extend(needs_sources::perp_stops_from_state(ctx));
     items.extend(needs_sources::hl_key_stopped_from_ctx(ctx));

@@ -524,6 +524,63 @@ pub fn write_safe_blocks(
     })
 }
 
+/// The name `orbit-mcp init` gives the block it writes before there is a Safe.
+const STARTER_NAME: &str = "my-safe";
+
+/// Take the block of the Safe `name` out of the config, only while the file is the one that was
+/// loaded (`loaded_digest`) and the block names `safe`. Everything
+/// else in the file stays as it is, with the same staged write and unique backup as
+/// [`rewrite_module`]. `new_default` becomes the default. Orbit doesn't start without a `[safes.*]`
+/// block, so the last one makes room for the empty one `orbit-mcp init` writes. Returns the backup
+/// path.
+pub fn remove_safe(
+    path: &std::path::Path,
+    name: &str,
+    safe: alloy::primitives::Address,
+    new_default: Option<&str>,
+    loaded_digest: Option<&str>,
+) -> std::io::Result<String> {
+    let raw = std::fs::read_to_string(path)?;
+    let changed = || std::io::Error::other("Configuration changed; retry with current settings");
+    if loaded_digest != Some(crate::settings::config_digest(raw.as_bytes()).as_str()) {
+        return Err(changed());
+    }
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| std::io::Error::other("Existing Safe configuration is invalid"))?;
+    let safes = doc
+        .get_mut("safes")
+        .and_then(|s| s.as_table_like_mut())
+        .ok_or_else(changed)?;
+    let entry = safes
+        .get(name)
+        .and_then(|m| m.as_table_like())
+        .ok_or_else(changed)?;
+    let text = |key: &str| entry.get(key).and_then(|v| v.as_str());
+    if text("safe").and_then(|v| v.parse::<alloy::primitives::Address>().ok()) != Some(safe) {
+        return Err(changed());
+    }
+    let chain = text("chain").ok_or_else(changed)?.to_string();
+    safes.remove(name);
+    if let Some(next) = new_default {
+        safes
+            .get_mut(next)
+            .and_then(|m| m.as_table_like_mut())
+            .ok_or_else(changed)?
+            .insert("default_context", toml_edit::value(true));
+    }
+    if safes.is_empty() {
+        let zero = alloy::primitives::Address::ZERO.to_string();
+        let mut table = toml_edit::Table::new();
+        table["chain"] = toml_edit::value(chain);
+        table["safe"] = toml_edit::value(&zero);
+        table["module"] = toml_edit::value(&zero);
+        table["default_context"] = toml_edit::value(true);
+        safes.insert(STARTER_NAME, toml_edit::Item::Table(table));
+    }
+    persist_edit(path, &raw, &doc.to_string())
+}
+
 /// Rewrites ONE machine's `module` from `old` to `new`, nothing else touched, with the same staged
 /// write and timestamped backup as [`write_safe_blocks`]. Refuses when the file no longer says
 /// `old` there. Returns the backup path.
@@ -873,6 +930,42 @@ mod tests {
         let s = crate::settings::Settings::load_from(&path).expect("loads");
         assert_eq!(s.machines.len(), 1);
         assert!(s.machines["mainnet-safe"].default_context);
+    }
+
+    /// Only the wallet's own block goes; the rest of the file is byte for byte what it was.
+    #[test]
+    fn a_removed_safe_leaves_everything_else_as_it_was() {
+        let guest = alloy::primitives::Address::repeat_byte(0x6e);
+        let head = "# mine\n[rpc_urls]\nbase   = \"http://127.0.0.1:1\" # slow\n\n[safes.north] # my own\nchain = \"base\"\nsafe = \"0xA1a1a1a1A1A1A1A1A1a1a1a1a1a1A1A1a1A1a1a1\"\nmodule = '0x00000000000000000000000000000000000000a0'\n";
+        let block = format!(
+            "\n[safes.guest]\nchain = \"base\"\nsafe = \"{guest}\"\nmodule = \"0x00000000000000000000000000000000000000a1\"\n\n[safes.guest.swappers]\nx = 1\n"
+        );
+        let tail = "\n# last\n[owner]\nport = 0 # any\n# end\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let raw = format!("{head}{block}{tail}");
+        std::fs::write(&path, &raw).unwrap();
+        let digest = crate::settings::config_digest(raw.as_bytes());
+        let loaded = Some(digest.as_str());
+        // A file that isn't the loaded one, another address, or a name that isn't there: nothing is written.
+        for (name, safe) in [("guest", alloy::primitives::Address::ZERO), ("no", guest)] {
+            assert!(remove_safe(&path, name, safe, None, loaded).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+        assert!(remove_safe(&path, "guest", guest, None, Some("other")).is_err());
+        assert!(remove_safe(&path, "guest", guest, None, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        let backup = remove_safe(&path, "guest", guest, None, loaded).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{head}{tail}")
+        );
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), raw);
+        // The default moves when asked to.
+        std::fs::write(&path, &raw).unwrap();
+        remove_safe(&path, "guest", guest, Some("north"), loaded).unwrap();
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert!(s.contains("default_context = true"), "{s}");
     }
 
     #[test]

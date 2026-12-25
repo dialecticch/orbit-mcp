@@ -46,6 +46,28 @@ it('a working line turns into Still checking with Check now after a quiet moment
  expect(onCheck).toHaveBeenCalled();
 });
 
+// "Still checking" alone doesn't say what for: after a minute the line names it, Check now keeps it, and the next step starts afresh.
+it('a working line names what it waits for after a minute',async()=>{
+ const {LateLine,NAMED_WAIT_MS}=await import('./QuietChecking');
+ vi.useFakeTimers();
+ const onCheck=vi.fn(),line=(w:string)=><LateLine normal="Nothing for you to do." waitsFor={w} onCheck={onCheck}/>;
+ const press=()=>view.root.findAllByType('button').find(x=>[x.props.children].flat().join('')==='Check now')!.props.onClick();
+ await act(async()=>{view=create(line('Waiting for packages.'));});
+ await act(async()=>{vi.advanceTimersByTime(NAMED_WAIT_MS-1);});
+ expect(text()).toContain('Still checking your setup…');expect(text()).not.toContain('Waiting for packages.');
+ await act(async()=>{vi.advanceTimersByTime(1);});
+ expect(text()).toContain('Waiting for packages.');expect(text()).not.toContain('Still checking');
+ await act(async()=>{press();});
+ expect(onCheck).toHaveBeenCalledTimes(1);expect(text()).toContain('Waiting for packages.');
+ await act(async()=>{view.update(line('Waiting for approval.'));});
+ expect(text()).not.toContain('Waiting for');
+ await act(async()=>{view.update(line('Waiting for packages.'));});
+ expect(text()).not.toContain('Waiting for');
+ await act(async()=>{view.update(line('Waiting for approval.'));});
+ await act(async()=>{vi.advanceTimersByTime(NAMED_WAIT_MS);});
+ expect(text()).toContain('Waiting for approval.');
+});
+
 // A lone "Checking your setup…" heading is still there for a slow read (never a screen without one), but fades in only after a moment,
 // so a read that lands at once shows no flash.
 it('the quiet line waits a moment before it shows',async()=>{

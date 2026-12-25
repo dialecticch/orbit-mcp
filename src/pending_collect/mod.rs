@@ -126,6 +126,26 @@ pub fn words(state: CollectState, label: &str) -> Option<String> {
     }
 }
 
+/// Said beside a waiting withdrawal that pays the lower of two values: the position is still shown
+/// at today's price. Words only, the shown value stays as it is.
+pub const MAY_PAY_LESS: &str =
+    "Its value is shown at today's price. You may be paid less than that.";
+
+/// Adds [`MAY_PAY_LESS`] while the withdrawal waits. In every other state nothing is added.
+pub fn with_lower_value_note(
+    mut status: CollectStatus,
+    pays_the_lower_value: bool,
+) -> CollectStatus {
+    if pays_the_lower_value
+        && status.state == CollectState::Pending
+        && let Some(s) = status.status_for_the_user.as_mut()
+    {
+        s.push(' ');
+        s.push_str(MAY_PAY_LESS);
+    }
+    status
+}
+
 fn next_hint(collect_action: &str) -> String {
     format!(
         "The withdrawal can be collected now. Offer to collect it: simulate_action, then \
@@ -330,6 +350,29 @@ mod tests {
                 "no time promise: {text}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_waiting_withdrawal_says_that_it_may_pay_less() {
+        use CollectState::{Pending, Ready, Unknown};
+        let said = |state, lower| {
+            with_lower_value_note(status(state, "Apple", None), lower)
+                .status_for_the_user
+                .unwrap()
+        };
+        let waiting = said(Pending, true);
+        assert_eq!(
+            waiting,
+            "Your Apple withdrawal is being processed. This can take a few days. Its value is \
+             shown at today's price. You may be paid less than that."
+        );
+        assert!(crate::onboard::owner_words::jargon(&waiting, &[]).is_empty());
+        assert_eq!(said(Pending, false), words(Pending, "Apple").unwrap());
+        for state in [Ready, Unknown] {
+            assert_eq!(said(state, true), words(state, "Apple").unwrap());
+        }
+        let nothing = with_lower_value_note(status(CollectState::None, "Apple", None), true);
+        assert_eq!(nothing.status_for_the_user, None);
     }
 
     #[test]

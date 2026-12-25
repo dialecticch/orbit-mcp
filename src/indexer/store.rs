@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
@@ -15,7 +15,10 @@ pub use core_points::CorePoint;
 pub use policy_reservations::Hold;
 #[cfg(test)]
 mod policy_reservations_tests;
+mod unsaved;
 mod upgrade;
+mod wallet_history;
+pub(crate) use wallet_history::SENT_BY;
 
 /// One known-position row (event-sourced).
 #[derive(Debug, Clone, Serialize)]
@@ -62,7 +65,7 @@ pub struct InterfaceRow {
 }
 
 /// One execution-ledger row (a write Orbit itself performed).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionRow {
     pub idempotency_key: String,
     pub machine: String,
@@ -294,8 +297,16 @@ pub const SYNCED_EVENT_KINDS: &[&str] = &[
     "unknown",
 ];
 
+/// How long a review that ended as failed or dropped is still corrected
+/// ([`IndexerStore::settle_open_reviews`]).
+const LATE_REVIEW_S: i64 = 30 * 86_400;
+
 pub struct IndexerStore {
     conn: Connection,
+    /// The wallets this process's settings name; `None` until it says so.
+    named: std::cell::RefCell<Option<std::sync::Arc<wallet_history::Named>>>,
+    /// Results of sends that could not be written yet, by key ([`unsaved`]).
+    unsaved: std::cell::RefCell<std::collections::BTreeMap<String, ExecutionRow>>,
 }
 
 fn execution_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionRow> {
@@ -414,6 +425,16 @@ impl IndexerStore {
                 "ALTER TABLE pending_confirmations ADD COLUMN claimed_unix INTEGER",
                 "pending_confirmations.claimed_unix",
             ),
+            // The key the agent sent the action under, and the digest of what it asked for: a
+            // repeat finds the review that is already there (NULL on older rows).
+            (
+                "ALTER TABLE pending_confirmations ADD COLUMN agent_key TEXT",
+                "pending_confirmations.agent_key",
+            ),
+            (
+                "ALTER TABLE pending_confirmations ADD COLUMN agent_digest TEXT",
+                "pending_confirmations.agent_digest",
+            ),
             // The policy verdict + evaluated rules that authorized an
             // execution live on the ledger row.
             (
@@ -471,10 +492,17 @@ impl IndexerStore {
                 }
             }
         }
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            named: Default::default(),
+            unsaved: Default::default(),
+        };
         // One-time, idempotent cleanup of rows older versions wrote with
         // status words the reliability taxonomy does not know.
         store.upgrade_hyperliquid_account_statuses()?;
+        if let Err(e) = store.restore_unsaved() {
+            tracing::warn!(error = %e, "results left unsaved by an earlier run could not be looked up");
+        }
         Ok(store)
     }
 
@@ -486,6 +514,9 @@ impl IndexerStore {
     /// and the loss check's observations and holds are never touched. One
     /// unit: everything goes or nothing does.
     pub fn reset(&self, machine: Option<&str>) -> Result<()> {
+        if let Some(name) = machine {
+            self.own_history(name)?;
+        }
         let kinds = SYNCED_EVENT_KINDS
             .iter()
             .map(|k| format!("'{k}'"))
@@ -541,6 +572,7 @@ impl IndexerStore {
     /// zero (fully exited) is left out; a position with no recorded event is
     /// absent, not zero.
     pub fn list_positions(&self, machine: &str) -> Result<Vec<PositionRow>> {
+        self.own_history(machine)?;
         let mut latest: std::collections::BTreeMap<String, PositionRow> =
             std::collections::BTreeMap::new();
         // Ascending (block, log_index): a later row replaces an earlier one.
@@ -753,6 +785,7 @@ impl IndexerStore {
 
     /// The time of `machine`'s oldest kept reading.
     pub fn oldest_snapshot_ts(&self, machine: &str) -> Result<Option<i64>> {
+        self.own_history(machine)?;
         self.conn
             .query_row(
                 "SELECT MIN(ts_unix) FROM snapshots WHERE machine = ?1",
@@ -771,6 +804,7 @@ impl IndexerStore {
     /// `ts_unix`, so a window that starts inside thinned history still
     /// reaches back to the day's start.
     pub fn snapshot_block_at_or_before(&self, machine: &str, ts_unix: i64) -> Result<Option<u64>> {
+        self.own_history(machine)?;
         self.conn
             .query_row(
                 "SELECT block FROM snapshots WHERE machine = ?1 AND ts_unix <= ?2 \
@@ -800,6 +834,7 @@ impl IndexerStore {
     }
 
     pub fn insert_snapshot(&self, row: &SnapshotRow) -> Result<()> {
+        self.own_history(&row.machine)?;
         self.conn
             .execute(
                 "INSERT INTO snapshots (machine, block, ts_unix, nav, nav_currency, positions_json, balances_json, guardrails_json, warnings_json, nav_decimals) \
@@ -821,7 +856,26 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// Every machine with a saved reading, also one no longer configured.
+    pub fn snapshot_machines(&self) -> Result<Vec<String>> {
+        let failed = |e: rusqlite::Error| {
+            Error::Internal(eyre::eyre!(
+                "{}",
+                crate::redact::scrub(&format!("snapshot_machines: {}", e))
+            ))
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT machine FROM snapshots")
+            .map_err(failed)?;
+        stmt.query_map([], |r| r.get(0))
+            .map_err(failed)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(failed)
+    }
+
     pub fn latest_snapshot(&self, machine: &str) -> Result<Option<SnapshotRow>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -845,6 +899,7 @@ impl IndexerStore {
         from_unix: i64,
         to_unix: i64,
     ) -> Result<Vec<SnapshotRow>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -896,7 +951,61 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// The stored answer of an action whose outcome was corrected: one that never settled gets what
+    /// the network shows. A settled answer is never touched.
+    pub fn correct_unsettled_execution(
+        &self,
+        idempotency_key: &str,
+        status: &str,
+        tx_hash: &str,
+    ) -> Result<()> {
+        if self.unsaved_unsettled(idempotency_key) {
+            self.change_unsaved(idempotency_key, |r| {
+                r.status = status.into();
+                r.tx_hash = Some(tx_hash.into());
+            });
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "UPDATE executions SET status = ?2, tx_hash = ?3 WHERE idempotency_key = ?1 \
+                 AND status IN ('pending', 'unknown_broadcast', 'dropped', 'lost')",
+                params![idempotency_key, status, tx_hash],
+            )
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("correct unsettled execution: {}", e))
+                ))
+            })?;
+        Ok(())
+    }
+
+    /// Removes the stored answer of an action that turned out not to have happened, so its key can
+    /// be used again. A settled answer is never touched.
+    pub fn drop_unsettled_execution(&self, idempotency_key: &str) -> Result<()> {
+        if self.unsaved_unsettled(idempotency_key) {
+            self.forget_unsaved(idempotency_key)?;
+        }
+        self.conn
+            .execute(
+                "DELETE FROM executions WHERE idempotency_key = ?1 \
+                 AND status IN ('pending', 'unknown_broadcast', 'dropped', 'lost')",
+                params![idempotency_key],
+            )
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("drop unsettled execution: {}", e))
+                ))
+            })?;
+        Ok(())
+    }
+
     pub fn get_execution(&self, idempotency_key: &str) -> Result<Option<ExecutionRow>> {
+        if let Some(row) = self.unsaved_execution(idempotency_key) {
+            return Ok(Some(row));
+        }
         let mut stmt = self
             .conn
             .prepare(
@@ -915,6 +1024,10 @@ impl IndexerStore {
     }
 
     pub fn get_execution_by_tx(&self, tx_hash: &str) -> Result<Option<ExecutionRow>> {
+        let unsaved = self.unsaved_where(|r| r.tx_hash.as_deref() == Some(tx_hash));
+        if let Some(row) = unsaved.into_iter().next() {
+            return Ok(Some(row));
+        }
         let mut stmt = self
             .conn
             .prepare(
@@ -936,12 +1049,12 @@ impl IndexerStore {
     /// re-recording the same operation (e.g. a reconcile resolving a pending
     /// op) overwrites in place. `created_unix` is preserved on update.
     pub fn record_operation(&self, row: &OperationRow) -> Result<()> {
-        let previous: Option<String> = self
+        let previous: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT detail_json FROM operations WHERE id = ?1",
+                "SELECT status, detail_json FROM operations WHERE id = ?1",
                 params![row.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|e| {
@@ -950,7 +1063,10 @@ impl IndexerStore {
                     crate::redact::scrub(&format!("read operation detail: {}", e))
                 ))
             })?;
-        let detail = keep_slot_marker(previous.as_deref(), &row.status, &row.detail_json);
+        let previous = previous.as_ref().map(|(s, d)| (s.as_str(), d.as_str()));
+        let detail = keep_slot_marker(previous.map(|p| p.1), &row.status, &row.detail_json);
+        let detail = crate::reliability::first_send::keep(previous, &row.kind, &row.status, detail);
+        let detail = wallet_history::keep_sender(previous.map(|p| p.1), &row.kind, detail);
         let row = &OperationRow {
             detail_json: detail,
             ..row.clone()
@@ -968,6 +1084,7 @@ impl IndexerStore {
                 ],
             )
             .map_err(|e| Error::Internal(eyre::eyre!("{}", crate::redact::scrub(&format!("record operation: {}", e)))))?;
+        self.copy_unsaved(&row.id);
         Ok(())
     }
 
@@ -1007,10 +1124,20 @@ impl IndexerStore {
             return Err(Error::Internal(eyre::eyre!("operation identity changed")));
         }
         let detail = keep_slot_marker(Some(&old.detail_json), &new.status, &new.detail_json);
+        let detail = crate::reliability::first_send::keep(
+            Some((&old.status, &old.detail_json)),
+            &new.kind,
+            &new.status,
+            detail,
+        );
+        let detail = wallet_history::keep_sender(Some(&old.detail_json), &new.kind, detail);
         let changed = self.conn.execute(
             "UPDATE operations SET status=?1, reason_code=?2, reason=?3, remediation=?4, tx_hash=?5, detail_json=?6, updated_unix=?7 WHERE id=?8 AND machine=?9 AND kind=?10 AND status=?11 AND reason_code IS ?12 AND reason IS ?13 AND remediation IS ?14 AND tx_hash IS ?15 AND detail_json=?16 AND created_unix=?17 AND updated_unix=?18",
             params![new.status,new.reason_code,new.reason,new.remediation,new.tx_hash,detail,new.updated_unix,old.id,old.machine,old.kind,old.status,old.reason_code,old.reason,old.remediation,old.tx_hash,old.detail_json,old.created_unix,old.updated_unix]
         ).map_err(|e| Error::Internal(e.into()))?;
+        if changed == 1 {
+            self.copy_unsaved(&new.id);
+        }
         Ok(changed == 1)
     }
 
@@ -1183,7 +1310,7 @@ impl IndexerStore {
         let mut stmt = self
             .conn
             .prepare("SELECT id, machine, kind, status, reason_code, reason, remediation, tx_hash, detail_json, created_unix, updated_unix \
-                      FROM operations WHERE detail_json LIKE '%\"broadcast_probe\"%'")
+                      FROM operations WHERE detail_json LIKE '%\"broadcast_probe\"%' OR detail_json LIKE '%\"first_send\"%'")
             .map_err(|e| Error::Internal(eyre::eyre!("{}", crate::redact::scrub(&format!("prepare probe ops: {}", e)))))?;
         let rows = stmt.query_map([], operation_from_row).map_err(|e| {
             Error::Internal(eyre::eyre!(
@@ -1288,6 +1415,7 @@ impl IndexerStore {
     /// plus the older rows that saved a guardian event as "unknown" (only its topic0,
     /// listed in `legacy_topics`), oldest first.
     pub fn role_events(&self, machine: &str, legacy_topics: &[String]) -> Result<Vec<EventRow>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -1328,6 +1456,7 @@ impl IndexerStore {
         to_block: u64,
         limit: usize,
     ) -> Result<Vec<EventRow>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -1388,6 +1517,7 @@ impl IndexerStore {
         to_unix: i64,
         limit: usize,
     ) -> Result<Vec<EventRow>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -1436,6 +1566,7 @@ impl IndexerStore {
         to_unix: i64,
         limit: usize,
     ) -> Result<Vec<EventRow>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -1472,6 +1603,7 @@ impl IndexerStore {
 
     /// Upsert the event-sync checkpoint for a machine.
     pub fn set_checkpoint(&self, machine: &str, block: u64) -> Result<()> {
+        self.own_history(machine)?;
         self.conn
             .execute(
                 "INSERT INTO checkpoints (machine, last_block) VALUES (?1, ?2) \
@@ -1631,6 +1763,14 @@ impl IndexerStore {
     /// send mined after that block, one the chain has not settled, or one whose outcome only a
     /// person can tell or told since. Reverted and lost sends changed nothing.
     pub fn sent_since_reading(&self, machine: &str, block: u64, began_unix: i64) -> Result<bool> {
+        let unsaved = self.unsaved_where(|r| {
+            r.machine == machine
+                && !matches!(r.status.as_str(), "reverted" | "lost")
+                && r.block.map_or(r.ts_unix >= began_unix, |b| b > block)
+        });
+        if !unsaved.is_empty() {
+            return Ok(true);
+        }
         self.conn
             .query_row(
                 &format!(
@@ -1661,6 +1801,9 @@ impl IndexerStore {
     /// Record a reconciled execution's receipt block. Only fills a
     /// missing block; a block already recorded is never rewritten.
     pub fn set_execution_block(&self, idempotency_key: &str, block: u64) -> Result<()> {
+        if self.change_unsaved(idempotency_key, |r| r.block = r.block.or(Some(block))) {
+            return Ok(());
+        }
         self.conn
             .execute(
                 "UPDATE executions SET block = ?2 WHERE idempotency_key = ?1 AND block IS NULL",
@@ -1682,6 +1825,9 @@ impl IndexerStore {
         idempotency_key: &str,
         result_json: &str,
     ) -> Result<()> {
+        if self.change_unsaved(idempotency_key, |r| r.result_json = result_json.into()) {
+            return Ok(());
+        }
         self.conn
             .execute(
                 "UPDATE executions SET result_json = ?2 WHERE idempotency_key = ?1",
@@ -1697,6 +1843,9 @@ impl IndexerStore {
     }
 
     pub fn set_execution_status(&self, idempotency_key: &str, status: &str) -> Result<()> {
+        if self.change_unsaved(idempotency_key, |r| r.status = status.into()) {
+            return Ok(());
+        }
         self.conn
             .execute(
                 "UPDATE executions SET status = ?2 WHERE idempotency_key = ?1",
@@ -1783,7 +1932,9 @@ impl IndexerStore {
                     crate::redact::scrub(&format!("read executions: {}", e))
                 ))
             })?;
-        Ok(rows)
+        Ok(self.with_unsaved(rows, limit, |r| {
+            machine.is_none_or(|m| r.machine == m) && r.ts_unix >= since_unix
+        }))
     }
 
     pub fn executions_page(
@@ -1795,29 +1946,35 @@ impl IndexerStore {
     ) -> Result<Vec<ExecutionRow>> {
         let mut stmt = self.conn.prepare("SELECT idempotency_key, machine, initiator, sim_receipt_id, tx_hash, status, gas_used, block, decoded_events_json, result_json, ts_unix, policy_json FROM executions WHERE (?1 IS NULL OR machine = ?1) AND ts_unix >= ?2 AND (?3 IS NULL OR ts_unix < ?3 OR (ts_unix = ?3 AND idempotency_key < ?4)) ORDER BY ts_unix DESC, idempotency_key DESC LIMIT ?5")
             .map_err(|e| Error::Internal(eyre::eyre!("{}", crate::redact::scrub(&format!("prepare executions page: {e}")))))?;
-        stmt.query_map(
-            params![
-                machine,
-                since,
-                before.map(|v| v.0),
-                before.map(|v| v.1),
-                limit
-            ],
-            execution_from_row,
-        )
-        .map_err(|e| {
-            Error::Internal(eyre::eyre!(
-                "{}",
-                crate::redact::scrub(&format!("query executions page: {e}"))
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| {
-            Error::Internal(eyre::eyre!(
-                "{}",
-                crate::redact::scrub(&format!("read executions page: {e}"))
-            ))
-        })
+        let rows = stmt
+            .query_map(
+                params![
+                    machine,
+                    since,
+                    before.map(|v| v.0),
+                    before.map(|v| v.1),
+                    limit
+                ],
+                execution_from_row,
+            )
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("query executions page: {e}"))
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("read executions page: {e}"))
+                ))
+            })?;
+        Ok(self.with_unsaved(rows, limit, |r| {
+            machine.is_none_or(|m| r.machine == m)
+                && r.ts_unix >= since
+                && before.is_none_or(|b| (r.ts_unix, r.idempotency_key.as_str()) < b)
+        }))
     }
 
     /// Executions across EVERY machine in the window: cadence is a fleet
@@ -1898,6 +2055,62 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// The review queued under the agent's own key, with the digest of the request it was made for.
+    #[cfg(feature = "write")]
+    pub(crate) fn pending_by_agent_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<(PendingConfirmation, String)>> {
+        let found: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, COALESCE(agent_digest, '') FROM pending_confirmations \
+                 WHERE agent_key = ?1 ORDER BY created_unix DESC LIMIT 1",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("query review by key: {}", e))
+                ))
+            })?;
+        let Some((id, digest)) = found else {
+            return Ok(None);
+        };
+        Ok(self.get_pending(&id)?.map(|p| (p, digest)))
+    }
+
+    /// Queues `p` under the agent's key, unless a review is already there: then that one is
+    /// returned and nothing is written. Looked at and written in one step.
+    #[cfg(feature = "write")]
+    pub(crate) fn insert_pending_for_key(
+        &self,
+        p: &PendingConfirmation,
+        key: &str,
+        digest: &str,
+    ) -> Result<Option<(PendingConfirmation, String)>> {
+        self.atomically(|s| {
+            if let Some(there) = s.pending_by_agent_key(key)? {
+                return Ok(Some(there));
+            }
+            s.insert_pending(p)?;
+            s.conn
+                .execute(
+                    "UPDATE pending_confirmations SET agent_key = ?2, agent_digest = ?3 WHERE id = ?1",
+                    params![p.id, key, digest],
+                )
+                .map_err(|e| {
+                    Error::Internal(eyre::eyre!(
+                        "{}",
+                        crate::redact::scrub(&format!("key of a review: {}", e))
+                    ))
+                })?;
+            Ok(None)
+        })
+    }
+
     /// Veto-window reviews whose objection window has elapsed — due for
     /// automatic execution.
     pub fn due_veto_reviews(&self, now_unix: i64) -> Result<Vec<PendingConfirmation>> {
@@ -1975,18 +2188,37 @@ impl IndexerStore {
                 ))
             })?);
         }
-        for p in &out {
-            self.conn
-                .execute(
-                    "UPDATE pending_confirmations SET status = 'expired' WHERE id = ?1",
-                    params![p.id],
-                )
-                .map_err(|e| {
-                    Error::Internal(eyre::eyre!(
-                        "{}",
-                        crate::redact::scrub(&format!("expire pending: {}", e))
-                    ))
-                })?;
+        self.expire_reviews(out, now_unix)
+    }
+
+    /// Ends `id` as expired, unless an approval claimed it or it ended meanwhile. False when it
+    /// did: it isn't expired then.
+    pub(crate) fn expire_pending(&self, id: &str) -> Result<bool> {
+        self.conn
+            .execute(
+                "UPDATE pending_confirmations SET status = 'expired' WHERE id = ?1 AND status = 'pending'",
+                params![id],
+            )
+            .map(|rows| rows == 1)
+            .map_err(|e| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("expire pending: {}", e))
+                ))
+            })
+    }
+
+    /// Expires those of `due` that are still waiting, with their event, and returns them.
+    fn expire_reviews(
+        &self,
+        due: Vec<PendingConfirmation>,
+        now_unix: i64,
+    ) -> Result<Vec<PendingConfirmation>> {
+        let mut out = Vec::new();
+        for p in due {
+            if !self.expire_pending(&p.id)? {
+                continue;
+            }
             let _ = self.record_review_event(
                 &p.machine,
                 &p.id,
@@ -2000,6 +2232,7 @@ impl IndexerStore {
                 }),
                 now_unix,
             );
+            out.push(p);
         }
         Ok(out)
     }
@@ -2084,6 +2317,73 @@ impl IndexerStore {
         Ok(changed)
     }
 
+    /// Gives each review whose outcome was open its real one, once the send's own row knows it: it
+    /// went through, failed, or can't arrive any more. While the send may still arrive, or the
+    /// ledger can't be read, the review stays open. A review of the last [`LATE_REVIEW_S`] that
+    /// reads as failed or dropped is corrected too when its send went through after all. Returns
+    /// the changed rows.
+    pub fn settle_open_reviews(&self, now_unix: i64) -> Result<Vec<PendingConfirmation>> {
+        let ids: Vec<(String, String)> = {
+            let fail = |e: rusqlite::Error| {
+                Error::Internal(eyre::eyre!(
+                    "{}",
+                    crate::redact::scrub(&format!("open reviews: {}", e))
+                ))
+            };
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, status FROM pending_confirmations WHERE status IN ('unresolved', 'broadcast_pending') \
+                          OR (status IN ('failed', 'dropped') AND created_unix >= ?1)",
+                )
+                .map_err(fail)?;
+            let rows = stmt
+                .query_map([now_unix - LATE_REVIEW_S], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(fail)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(fail)?
+        };
+        let open = |status: &str| matches!(status, "unresolved" | "broadcast_pending");
+        let mut changed = Vec::new();
+        for (id, was) in ids {
+            let sent = match self.sent_review(&id) {
+                Ok(Some(sent)) if sent.status == was => continue,
+                Ok(Some(sent)) if !open(&was) && sent.status != "executed" => continue,
+                Ok(None) if !open(&was) => continue,
+                Ok(Some(sent)) if sent.status != "unresolved" => sent,
+                Ok(None) if self.can_no_longer_arrive(&id) => {
+                    let (status, kind) = ("dropped", "ReviewDropped");
+                    SentReview {
+                        status,
+                        kind,
+                        tx_hash: None,
+                        result_json: serde_json::json!({
+                            "idempotency_key": id, "status": status, "tx_hash": null,
+                        })
+                        .to_string(),
+                    }
+                }
+                _ => continue,
+            };
+            let Some(mut p) = self.get_pending(&id)? else {
+                continue;
+            };
+            self.settle_sent_review(&p, &sent, now_unix)?;
+            p.status = sent.status.into();
+            p.result_json = Some(sent.result_json);
+            changed.push(p);
+        }
+        Ok(changed)
+    }
+
+    /// Whether the send under `id` is over without having reached the chain: no signed version of
+    /// it is being watched any more. A row that can't be read, or none, proves nothing.
+    pub(crate) fn can_no_longer_arrive(&self, id: &str) -> bool {
+        use crate::reliability::{first_send, never_reached_chain, status as st};
+        matches!(self.get_operation(id), Ok(Some(op))
+            if (never_reached_chain(&op.status) || op.status == st::SETTLED)
+                && first_send::of(&op).is_none())
+    }
+
     /// What the ledger says became of review `id`'s action. `None`: it was never sent. The
     /// `executions` row is written only after the receipt wait; before that a send shows only in
     /// `operations`, so both are read. A review runs under its own id as the idempotency key.
@@ -2148,11 +2448,13 @@ impl IndexerStore {
             &p.machine,
             &p.id,
             sent.kind,
-            "result",
+            // Its own mark: the run may have recorded a first "result" already, and a second event
+            // under the same mark would be ignored.
+            &format!("ledger-{}", sent.status),
             "system",
             serde_json::json!({
                 "tx_hash": sent.tx_hash,
-                "reason": "the run was cut short after its send; the status is the ledger's",
+                "reason": "the status is what the record of the send says",
             }),
             now_unix,
         );
@@ -2374,8 +2676,27 @@ impl IndexerStore {
         self.conn.execute_batch(sql).unwrap();
     }
 
+    /// Test only: how many rows a table has.
+    #[cfg(all(test, feature = "write"))]
+    pub fn rows_for_tests(&self, table: &str) -> i64 {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        self.conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+    }
+
     /// Test only: change a review's stored call (a call changed
     /// after the owner was asked must be refused).
+    /// As if this operation had been recorded and last written `by_s` seconds earlier.
+    #[cfg(test)]
+    pub fn backdate_operation_for_tests(&self, id: &str, by_s: i64) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE operations SET created_unix = created_unix - ?2, updated_unix = updated_unix - ?2 WHERE id = ?1",
+                params![id, by_s],
+            )
+            .map_err(|e| Error::Internal(e.into()))?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn replace_pending_call_for_tests(&self, id: &str, call_spec_json: &str) -> Result<()> {
         self.conn
@@ -2405,6 +2726,45 @@ impl IndexerStore {
             )
             .map_err(|e| Error::Internal(eyre::eyre!("{}", crate::redact::scrub(&format!("set pending status: {}", e)))))?;
         Ok(())
+    }
+
+    /// Whether anything of this Safe is still open: a review waiting or running, an operation that
+    /// may still do something or whose outcome isn't known, or a send the chain hasn't settled. An
+    /// attempt that never sent anything and can no longer run isn't open.
+    pub fn has_open_work(&self, machine: &str, now_unix: i64) -> Result<bool> {
+        let failed = |e: rusqlite::Error| Error::Internal(e.into());
+        let open: bool = self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM pending_confirmations WHERE machine = ?1 \
+                       AND (status = 'executing' OR (status = 'pending' AND expires_unix >= ?2))) \
+                     OR EXISTS(SELECT 1 FROM executions WHERE machine = ?1 AND status IN {})",
+                    crate::broadcast_outcome::UNRESOLVED_EXEC_STATUSES_SQL,
+                ),
+                params![machine, now_unix],
+                |r| r.get(0),
+            )
+            .map_err(failed)?;
+        if open {
+            return Ok(true);
+        }
+        let left = self.operations_page(OperationQuery {
+            machine: Some(machine),
+            since: 0,
+            limit: u32::MAX,
+            incomplete_only: true,
+            ..Default::default()
+        })?;
+        // A lost connection may hide a send, unless it is shown that nothing was signed. It counts
+        // for a week, so that it never keeps a wallet connected for good.
+        let week_ago = now_unix - crate::reliability::SETTLE_AFTER_S;
+        Ok(left.iter().any(|row| {
+            !crate::reliability::is_settleable(&row.status)
+                || (row.status == crate::reliability::status::RPC_UNAVAILABLE
+                    && row.updated_unix >= week_ago
+                    && !crate::reliability::not_sent::is_over(self, row))
+        }))
     }
 
     pub fn count_pending_confirmations(&self, machine: &str, now_unix: i64) -> Result<u64> {
@@ -3123,6 +3483,7 @@ impl IndexerStore {
     }
 
     pub fn upsert_interface(&self, row: &InterfaceRow) -> Result<()> {
+        self.own_history(&row.machine)?;
         self.conn
             .execute(
                 "INSERT INTO interface_detection (machine, chain, module, mode_selector, cooldown_selector_available, detected_unix) \
@@ -3146,6 +3507,7 @@ impl IndexerStore {
     /// mapping is private — events are the only enumeration path). Addresses
     /// are lowercase 0x strings as stored in payloads.
     pub fn feed_registered_tokens(&self, machine: &str) -> Result<Vec<String>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -3326,6 +3688,7 @@ impl IndexerStore {
     }
 
     pub fn get_interface(&self, machine: &str) -> Result<Option<InterfaceRow>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare(
@@ -3353,6 +3716,7 @@ impl IndexerStore {
     }
 
     pub fn checkpoint(&self, machine: &str) -> Result<Option<u64>> {
+        self.own_history(machine)?;
         let mut stmt = self
             .conn
             .prepare("SELECT last_block FROM checkpoints WHERE machine = ?1")
@@ -3676,18 +4040,40 @@ fn keep_slot_marker(previous: Option<&str>, status: &str, detail: &str) -> Strin
     {
         return detail.to_string();
     }
-    let Some(probe) = previous
-        .and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
-        .and_then(|v| v.get("broadcast_probe").cloned())
+    let Some(previous) = previous.and_then(|p| serde_json::from_str::<serde_json::Value>(p).ok())
     else {
         return detail.to_string();
     };
-    match serde_json::from_str::<serde_json::Value>(detail) {
-        Ok(serde_json::Value::Object(mut map)) if !map.contains_key("broadcast_probe") => {
-            map.insert("broadcast_probe".into(), probe);
-            serde_json::Value::Object(map).to_string()
+    let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(detail) else {
+        return detail.to_string();
+    };
+    // A cancel that is out competes with the send until one of them is final, so its hashes stay
+    // as long as the slot does.
+    let mut kept = false;
+    if let Some(slot) = previous.get("broadcast_probe")
+        && !map.contains_key("broadcast_probe")
+    {
+        map.insert("broadcast_probe".into(), slot.clone());
+        kept = true;
+    }
+    // By hash: whoever read the row before the newest cancel doesn't take it off again.
+    if let Some(before) = previous.get("cancel_attempts").and_then(|v| v.as_array()) {
+        let new = map
+            .entry("cancel_attempts")
+            .or_insert_with(|| serde_json::json!([]));
+        if let Some(new) = new.as_array_mut() {
+            for (at, attempt) in before.iter().enumerate() {
+                if !new.iter().any(|a| a["tx_hash"] == attempt["tx_hash"]) {
+                    new.insert(at.min(new.len()), attempt.clone());
+                    kept = true;
+                }
+            }
         }
-        _ => detail.to_string(),
+    }
+    if kept {
+        serde_json::Value::Object(map).to_string()
+    } else {
+        detail.to_string()
     }
 }
 

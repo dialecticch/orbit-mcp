@@ -338,7 +338,7 @@ pub fn prevalidated_signature_is_valid(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The Safe an earlier release created for this operator is recognised at
     /// the address that release predicted.
     #[test]

@@ -66,6 +66,7 @@ async fn gate(dir: &Path, configured: Option<&RootProvider>) -> crate::Result<()
         &[SAFE],
         Default::default(),
         true,
+        false,
     )
     .await
     .map(|_| ())
@@ -788,6 +789,7 @@ async fn send(
         &[SAFE],
         Default::default(),
         record,
+        false,
     )
     .await
 }
@@ -1068,6 +1070,7 @@ async fn simulate_is_not_ready_while_another_safes_pause_stands() {
         Some(&balances()),
         &[SAFE, OWNER],
         Default::default(),
+        false,
         false,
     )
     .await;
@@ -1353,6 +1356,7 @@ async fn a_simulation_does_not_use_up_the_first_use_check() {
         Some(&balances()),
         &[SAFE],
         Default::default(),
+        false,
         false,
     )
     .await

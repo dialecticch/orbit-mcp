@@ -39,10 +39,15 @@ pub struct StubState {
     pub owners_from: Option<(u64, Vec<Address>)>,
     /// From this block on (and at `latest`), this address has contract code.
     pub code_from: Option<(Address, u64)>,
+    /// This address has no contract before this block: earlier reads find nothing there, and blocks
+    /// up to `final_block` are as old as that one.
+    pub made_at: Option<(Address, u64)>,
     /// These addresses have contract code at every block.
     pub code_also: Vec<Address>,
     /// Answer blocks and heads, but every `eth_call` and `eth_getCode` with HTTP 429.
     pub reads_busy: bool,
+    /// This address has no code yet: a call to it answers empty data, as a real node does.
+    pub no_code_at: Option<Address>,
     /// Count of getOwners calls answered.
     pub owner_reads: usize,
     /// Claim this address is a contract whose `isValidSignature` approves anything.
@@ -94,6 +99,13 @@ pub struct StubState {
     pub call_log: Vec<(Address, Vec<u8>)>,
     /// Transaction sends asked (raw or unsigned); every one is refused.
     pub sends: usize,
+    /// The wallets' transaction count in the newest and in the final block; `None` keeps it an RPC
+    /// error.
+    pub counts: Option<(u64, u64)>,
+    /// Refuse a send with this error text; `None` gives the usual error, which says nothing.
+    pub refuses_sends: Option<String>,
+    /// Transactions the endpoint knows by hash; `None` keeps the lookup an RPC error.
+    pub known: Option<Vec<B256>>,
     /// Answer `eth_gasPrice` with this (wei); `None` keeps it an RPC error.
     pub gas_price: Option<u128>,
 }
@@ -255,6 +267,15 @@ fn answer_call_at(
     at: Option<u64>,
 ) -> Option<Vec<u8>> {
     st.call_log.push((to, data.to_vec()));
+    if st.no_code_at == Some(to) {
+        return Some(Vec::new());
+    }
+    if let Some((who, from)) = st.made_at
+        && who == to
+        && at.is_some_and(|n| n < from)
+    {
+        return Some(Vec::new());
+    }
     if let Some((from, b)) = st.calls_from.get(&(to, data.to_vec()))
         && (at_latest || at.is_some_and(|n| n >= *from))
     {
@@ -424,7 +445,28 @@ pub async fn serve(stub: Stub) -> String {
                         if n > st.head {
                             return ok(serde_json::Value::Null);
                         }
+                        if st.made_at.is_some()
+                            && tag != "latest"
+                            && let Some((last, age)) = st.final_block
+                            && n <= last
+                        {
+                            return ok(block(n, st.hash, ago(age)));
+                        }
                         ok(block(n, st.hash, st.timestamp))
+                    }
+                    "eth_getTransactionByHash" if st.known.is_some() => {
+                        let hash = req["params"][0].as_str().and_then(|h| h.parse().ok());
+                        let known = st.known.iter().flatten().any(|k| Some(*k) == hash);
+                        ok(known.then(|| serde_json::json!({"hash": hash})).into())
+                    }
+                    "eth_getTransactionCount" if st.counts.is_some() => {
+                        let (newest, last) = st.counts.unwrap_or_default();
+                        let n = if req["params"][1] == "finalized" {
+                            last
+                        } else {
+                            newest
+                        };
+                        ok(serde_json::json!(format!("{n:#x}")))
                     }
                     "eth_getTransactionReceipt" => {
                         let h: B256 = req["params"][0]
@@ -457,6 +499,12 @@ pub async fn serve(stub: Stub) -> String {
                         let at = req["params"][1]
                             .as_str()
                             .and_then(|t| u64::from_str_radix(t.strip_prefix("0x")?, 16).ok());
+                        if let Some((who, from)) = st.made_at
+                            && who == a
+                            && at.is_none_or(|n| n >= from)
+                        {
+                            return ok(serde_json::json!("0x6080604052"));
+                        }
                         if let Some((who, from)) = st.code_from
                             && who == a
                             && at.is_none_or(|n| n >= from)
@@ -550,7 +598,12 @@ pub async fn serve(stub: Stub) -> String {
                     | "eth_sendTransaction"
                     | "eth_sendRawTransactionSync" => {
                         st.sends += 1;
-                        fail()
+                        match &st.refuses_sends {
+                            None => fail(),
+                            Some(why) => Json(serde_json::json!({"jsonrpc":"2.0","id":id.clone(),
+                                "error":{"code":-32000,"message":why}}))
+                            .into_response(),
+                        }
                     }
                     _ => fail(),
                 }

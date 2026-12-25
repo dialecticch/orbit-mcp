@@ -346,6 +346,7 @@ fn ledger(rows: Vec<Value>) -> DexMoveLedger {
         names: vec![(0, String::new()), (1, "xyz".into())],
         rows: Value::Array(rows),
         start_ms: dex_move_ledger_start_ms(SENT),
+        group: SendGroup::alone(SENT),
     }
 }
 
@@ -482,7 +483,7 @@ fn a_dex_move_not_in_the_ledger_stays_pending_in_its_window() {
 }
 
 /// The venue's value moved by the amount from profit and loss, but the ledger shows no transfer:
-/// still pending, then not reflected. Balances are never the judge.
+/// still pending. Balances are never the judge.
 #[test]
 fn a_pnl_swing_without_a_ledger_entry_is_never_a_move() {
     let sent = sent_move(true);
@@ -493,8 +494,10 @@ fn a_pnl_swing_without_a_ledger_entry_is_never_a_move() {
     ]);
     let pending = dex_move_outcome(&sent, Some(&swing), SENT, SENT + 100);
     assert_eq!(pending["execution"], "evm_confirmed_core_pending");
-    let stuck = dex_move_outcome(&sent, Some(&swing), SENT, SENT + 601);
-    assert_eq!(stuck["execution"], "core_not_reflected");
+    // A row near the send that isn't this move leaves it open: never "send again".
+    let open = dex_move_outcome(&sent, Some(&swing), SENT, SENT + 601);
+    assert_eq!(open["execution"], "evm_confirmed_core_pending");
+    assert_eq!(open["status_line"], NOT_CONFIRMED_YET_LINE);
 }
 
 /// An unreadable ledger or unreadable names are never a pass and never a verdict.
@@ -533,6 +536,7 @@ async fn execute_confirms_a_dex_move_from_the_ledger() {
         names: vec![(0, String::new()), (1, "xyz".into())],
         rows: Value::Array(rows),
         start_ms: start,
+        group: SendGroup::alone(now),
     };
     let mut reads = vec![
         read(vec![]),

@@ -8,8 +8,8 @@ import type {Navigate} from './ownerNavigationHost';
 import {SIDEBAR_ITEMS,scopedRoute,sidebarItemOf,sidebarRoute,type SidebarItem} from './sidebarModel';
 import {ShellContext,useAgentControl,type AgentControl} from './shellContext';
 import {chainName} from './ChainIcon';
-import {setOnchain,type OnchainLine} from '../api';
-import {onchainFailure} from './OnchainPause';
+import {getOnchain,setOnchain,type OnchainLine} from '../api';
+import {onchainFailure,PAUSE_UNCONFIRMED} from './OnchainPause';
 import {Icon,type IconName} from './ui/icons';
 import {NetworkIcon} from '../blocks/tokenIcons';
 import '../blocks/blocks.css';
@@ -32,14 +32,19 @@ export interface ShellNeed {title:string;onOpen:()=>void}
 /** The switcher's entries from the list_safes rows and their resolved scopes:
  * each is labelled by its network ("Base"); only when two Safes share a
  * network is the Safe's own name (else its Orbit name) appended
- * ("Base · trading"). */
+ * ("Base · trading"). Two that would still read the same get the Orbit name too
+ * ("Base · Savings (old-wallet)"). */
 export function shellSafes(rows:readonly {name:string;display_name?:string|null;ownership_not_confirmed?:boolean}[],scopes:readonly SafeScope[]):ShellSafe[] {
- return scopes.map(scope=>{
+ const named=scopes.map(scope=>{
   const row=rows.find(r=>r.name===scope.safe),own=row?.display_name?.trim();
   const unique=scopes.filter(s=>s.chain===scope.chain).length===1;
-  return {scope,label:unique?chainName(scope.chain):`${chainName(scope.chain)} · ${own||scope.safe}`,...(row?.ownership_not_confirmed?{notConfirmed:true}:{})};
+  return {scope,label:unique?chainName(scope.chain):`${chainName(scope.chain)} · ${own||scope.safe}`,...(row?.ownership_not_confirmed?{notConfirmed:true}:{})} as ShellSafe;
  });
+ const same=(a:string,b:string)=>a.replace(/\s+/g,' ').toLowerCase()===b.replace(/\s+/g,' ').toLowerCase();
+ return named.map(n=>named.some(o=>o!==n&&same(o.label,n.label))?{...n,label:`${n.label} (${n.scope.safe})`}:n);
 }
+/** Each wallet's name as the switcher has it, by its Orbit name. */
+export const walletLabels=(rows:Parameters<typeof shellSafes>[0],scopes:readonly SafeScope[]):ReadonlyMap<string,string>=>new Map(shellSafes(rows,scopes).map(x=>[x.scope.safe,x.label]));
 const ICONS:Record<SidebarItem,IconName>={home:'overview',activity:'activity',portfolio:'portfolio',packages:'packages',rules:'rules',billing:'billing',settings:'settings'};
 const sameSafe=(a?:SafeScope,b?:SafeScope)=>!!a&&!!b&&a.safe===b.safe&&a.chainId===b.chainId&&a.address.toLowerCase()===b.address.toLowerCase();
 
@@ -125,7 +130,12 @@ export const ONCHAIN_STOPS='While it’s paused on-chain, your agent can’t clo
 export function OnchainStep({onDone,run=()=>setOnchain('pause')}:{onDone:()=>void;run?:()=>Promise<{networks:OnchainLine[]}>}) {
  const [busy,setBusy]=useState(true),[lines,setLines]=useState<OnchainLine[]|null>(null),[failed,setFailed]=useState<string|null>(null);
  const sent=useRef(false);
- const go=()=>{setBusy(true);setFailed(null);Promise.resolve().then(run).then(r=>setLines(r.networks),e=>setFailed(onchainFailure(e))).finally(()=>setBusy(false));};
+ const press=useRef(0);
+ // No answer: the networks are read once more, and the button stays pressable all the while. A later press wins over that read.
+ const go=()=>{const n=++press.current;setBusy(true);setFailed(null);Promise.resolve().then(run).then(r=>setLines(r.networks),e=>{
+  const f=onchainFailure(e);setFailed(f);if(f!==PAUSE_UNCONFIRMED)return;
+  Promise.resolve().then(getOnchain).then(r=>{if(press.current!==n)return;setLines(r.networks);if(r.networks.length&&r.networks.every(l=>l.state==='paused'))setFailed(null);}).catch(()=>{/* the words and the button stay */});
+ }).finally(()=>setBusy(false));};
  useEffect(()=>{if(!sent.current){sent.current=true;go();}},[]); // eslint-disable-line react-hooks/exhaustive-deps
  return <>
   <h2 id="op-pause-title">Your agent is paused.</h2>

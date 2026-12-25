@@ -334,3 +334,52 @@ async fn a_step_cut_off_reads_as_its_fallback() {
     );
     assert_eq!(super::within(None, async { 7u8 }, 0).await, 7);
 }
+
+/// Beside a wallet that isn't set up, the others keep their total. It is marked as missing
+/// something unless nothing was found in that wallet.
+#[tokio::test]
+async fn a_left_out_wallet_marks_the_total_and_keeps_the_figure() {
+    use crate::portfolio::left_out::{Holds, Look};
+    let dir = tempfile::tempdir().unwrap();
+    let svc = service(dir.path(), "http://127.0.0.1:1").await;
+    save_reading(&svc);
+    let saved = || GetPortfolioArgs {
+        saved_only: true,
+        ..args("*", false)
+    };
+    let alone = json_of(&svc.get_portfolio_within(saved(), DEADLINE).await.unwrap());
+    let figure = alone["global"]["nav"]["amount"].clone();
+    assert_ne!(figure, "unverifiable", "{alone}");
+
+    let mut settings = svc.settings();
+    let mut old = settings.machines["demo"].clone();
+    old.safe = alloy::primitives::Address::repeat_byte(0x77);
+    old.module = alloy::primitives::Address::ZERO;
+    settings.machines.insert("old-wallet".into(), old.clone());
+    let svc = Service::new(settings).await.unwrap();
+    for (holds, gap) in [
+        (Holds::NothingFound, false),
+        (Holds::Something, true),
+        (Holds::Unknown, true),
+    ] {
+        {
+            let mut statuses = svc.inner.poll_status.lock().unwrap();
+            let status = statuses.entry("old-wallet".into()).or_default();
+            status.no_module = Some((old.chain.clone(), old.safe));
+            status.left_out_look = Some(Look {
+                chain: old.chain.clone(),
+                safe: old.safe,
+                at: 1,
+                holds,
+            });
+        }
+        let v = json_of(&svc.get_portfolio_within(saved(), DEADLINE).await.unwrap());
+        let global = &v["global"];
+        assert_eq!(global["nav"]["amount"], figure, "{v}");
+        assert_eq!(v["safes"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(global["left_out"][0]["safe"], "old-wallet", "{v}");
+        assert_eq!(global["partial"] == true, gap, "{v}");
+        let said = global["summary"].to_string().contains("old-wallet");
+        assert_eq!(said, gap, "{v}");
+    }
+}

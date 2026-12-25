@@ -347,8 +347,8 @@ async fn a_finished_base_safe_status_is_timed_per_sub_read() {
     // (the identity probe, shared with the root check, and the batch target).
     let rpc = counts.lock().unwrap().clone();
     let requests: usize = rpc.values().sum();
-    // Plus 2: one fee-history read wherever an agent wallet's gas is judged (the fee a send signs with,
-    // not the going price).
+    // One fee-history read wherever an agent wallet's gas is judged. Two take the fee a send signs with.
+    // The third is the setup step that asks for gas: it counts the tip, or it would ask for too little.
     assert!(requests <= 34, "{requests} requests: {rpc:?}");
     let budget: &[(&str, usize)] = &[
         ("eth_call:allowedInstrRoot", 2),
@@ -357,7 +357,7 @@ async fn a_finished_base_safe_status_is_timed_per_sub_read() {
         ("eth_call:getOwners", 3),
         ("eth_chainId", 3),
         ("eth_gasPrice", 3),
-        ("eth_feeHistory", 2),
+        ("eth_feeHistory", 3),
         ("eth_getBalance", 5),
         ("eth_getCode", 3),
     ];

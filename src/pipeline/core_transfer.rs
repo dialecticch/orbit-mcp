@@ -119,8 +119,9 @@ pub struct CoreSpot {
 
 /// How far before the recorded send time the ledger is searched for a dex move. The send time is
 /// taken after the HyperEVM receipt, and HyperCore may apply the action before that receipt is
-/// seen, so the search starts a little earlier.
-pub const DEX_MOVE_LEDGER_MARGIN_S: i64 = 120;
+/// seen, which Orbit waits up to two minutes for: the search starts as much earlier as the order
+/// check allows (`hl_monitor::RECORDED_AFTER_MS`).
+pub const DEX_MOVE_LEDGER_MARGIN_S: i64 = 150;
 
 /// The Safe's Hyperliquid ledger as read for a sent dex move: the exchange's names for the move's
 /// dexes (`perpDexs`; `""` is the default dex) and the `userNonFundingLedgerUpdates` rows from
@@ -130,6 +131,8 @@ pub struct DexMoveLedger {
     pub names: Vec<(u32, String)>,
     pub rows: Value,
     pub start_ms: u64,
+    /// The sends in Orbit's own records these rows could belong to ([`send_group`]).
+    pub group: SendGroup,
 }
 
 /// Where a dex move's ledger search starts: the send time less the margin, in milliseconds.
@@ -144,11 +147,11 @@ pub fn dex_move_ledger_start_ms(sent_unix: i64) -> u64 {
 pub async fn read_dex_move_ledger(
     safe: Address,
     sent: &Value,
-    sent_unix: i64,
+    group: SendGroup,
 ) -> Option<DexMoveLedger> {
     let dex = |k: &str| sent[k].as_u64().and_then(|d| u32::try_from(d).ok());
     let (source, destination) = (dex("source_dex")?, dex("destination_dex")?);
-    let start_ms = dex_move_ledger_start_ms(sent_unix);
+    let start_ms = dex_move_ledger_start_ms(group.earliest());
     let (names, rows) =
         crate::pipeline::core_perp::dex::ledger_since(safe, &[source, destination], start_ms)
             .await?;
@@ -156,6 +159,7 @@ pub async fn read_dex_move_ledger(
         names,
         rows,
         start_ms,
+        group,
     })
 }
 
@@ -325,6 +329,13 @@ fn declares_core_transfer(
     Ok(action.protocol == "hyperliquid" && CORE_TRANSFER_VERBS.contains(&action.action.as_str()))
 }
 
+/// A new order's refusal: the two connections give different positions.
+pub(crate) const CORE_POSITION_DIFFERS: &str = "core_position_differs";
+/// An order's refusal: the two connections give different market details.
+pub(crate) const CORE_MARKET_DIFFERS: &str = "core_market_differs";
+/// A new order's refusal: the position couldn't be read.
+pub(crate) const CORE_POSITION_UNREAD: &str = "core_position_unread";
+
 /// The agent's next step for each refusal reason, and whether the same call can pass later
 /// (`retry`). Only an unreadable Core, or a simulator that could not run, can change on its own.
 pub(crate) fn refusal_next(reason_code: &str) -> (&'static str, Option<bool>) {
@@ -343,6 +354,18 @@ pub(crate) fn refusal_next(reason_code: &str) -> (&'static str, Option<bool>) {
         ),
         "core_balance_unverified" | "core_valuation_unverified" => (
             "Nothing was sent; HyperCore could not be read just now. Wait a moment, then simulate the same call again.",
+            Some(true),
+        ),
+        CORE_POSITION_DIFFERS => (
+            "Nothing was sent; run recheck_network_pause in a moment. Once it says the pause lifted, simulate the order again. This refusal doesn't hold back a close; the limits still apply to it.",
+            Some(false),
+        ),
+        CORE_MARKET_DIFFERS => (
+            "Nothing was sent; run recheck_network_pause in a moment. Once it says the pause lifted, simulate the order again.",
+            Some(false),
+        ),
+        CORE_POSITION_UNREAD => (
+            "Nothing was sent; wait a moment, then simulate the same order again. This refusal doesn't hold back a close; the limits still apply to it.",
             Some(true),
         ),
         "spot_balance_insufficient" => (
@@ -1120,13 +1143,27 @@ pub const WITHDRAW_SENT_LINE: &str = "Your withdraw transaction is confirmed on 
 /// resting order can stay open indefinitely.
 pub const CORE_SETTLE_WINDOW_S: i64 = 600;
 
-/// The answer for a transfer HyperEVM accepted and HyperCore never reflected, once the window has
-/// passed; the same for the class-transfer and the withdraw path.
+fn window_over(sent_unix: i64, now_unix: i64) -> bool {
+    now_unix.saturating_sub(sent_unix) > CORE_SETTLE_WINDOW_S
+}
+
+/// Nothing proves the move either way: said so, and not to be sent again yet.
+fn not_confirmed() -> Value {
+    json!({
+        "execution": "evm_confirmed_core_pending",
+        "status_line": NOT_CONFIRMED_YET_LINE,
+        "activity_detail": "HyperEVM confirmed · Hyperliquid not confirmed yet",
+    })
+}
+
+/// The answer for a transfer HyperEVM accepted and HyperCore never made, once the window has
+/// passed. It tells the person to send again, so only Hyperliquid's own ledger, read in full, leads
+/// here: never a balance.
 fn core_never_reflected(sent_unix: i64, now_unix: i64) -> Option<Value> {
-    (now_unix.saturating_sub(sent_unix) > CORE_SETTLE_WINDOW_S).then(|| {
+    window_over(sent_unix, now_unix).then(|| {
         json!({
             "execution": "core_not_reflected",
-            "status_line": "HyperEVM accepted the transaction, but HyperCore has not moved the balance in ten minutes; HyperCore may have refused it. Your funds did not move. Check Core, fix the cause, then send again.",
+            "status_line": "HyperEVM accepted the transaction, but Hyperliquid's own record shows no such move more than ten minutes later; Hyperliquid may have refused it. Your funds did not move. Check Hyperliquid, fix the cause, then send again.",
             "activity_detail": "HyperEVM confirmed · HyperCore not reflected",
         })
     })
@@ -1222,6 +1259,39 @@ pub fn sent_block(plan: &TransferPlan) -> Value {
         "expected_usdc_after": plan.expected_usdc_after,
         "notes": plan.notes,
     })
+}
+
+/// Said before money goes to Hyperliquid, when the Safe has no HYPE there: getting it back needs
+/// some, and how to get it. Words only; no rule reads them.
+pub async fn way_back_note(
+    ctx: &super::PipelineCtx,
+    machine: &str,
+    safe: Address,
+) -> Option<String> {
+    let hype = crate::reads::hypercore::safe_core_spot(safe)
+        .await
+        .map(|(_, hype, _)| hype);
+    let top_up = ctx.lib(machine).ok().and_then(|lib| {
+        crate::perp_markets::spot_buy_action(lib, &ctx.settings.state_dir(), machine)
+    });
+    way_back_words(hype.as_deref(), top_up.as_deref())
+}
+
+/// [`way_back_note`]'s words. `hype` is the Safe's spot HYPE on Hyperliquid, `None` when it couldn't
+/// be read.
+fn way_back_words(hype: Option<&str>, top_up: Option<&str>) -> Option<String> {
+    const NEED: &str = "Getting money back out of Hyperliquid needs a little HYPE in the Safe's \
+                        Hyperliquid spot account";
+    match hype.and_then(crate::perp_markets::decimal_8) {
+        Some(0) => Some(format!(
+            "{NEED}, and it holds none. After this deposit: {}.",
+            crate::perp_markets::core_hype_step(top_up)
+        )),
+        Some(_) => None,
+        None => Some(format!(
+            "{NEED}. Orbit couldn't read just now whether it holds any."
+        )),
+    }
 }
 
 /// The line a deposit's success carries: the next withdraw's need.
@@ -1371,8 +1441,8 @@ pub fn core_outcome(
             );
             return json!({"execution": "core_executed", "status_line": line, "activity_detail": "HyperEVM confirmed · HyperCore executed"});
         }
-        if let Some(answer) = core_never_reflected(sent_unix, now_unix) {
-            return answer;
+        if window_over(sent_unix, now_unix) {
+            return not_confirmed();
         }
         return json!({"execution": "evm_confirmed_core_pending", "status_line": class_sent_line(sent["amount_usdc"].as_str(), to_perp), "activity_detail": "HyperEVM confirmed · HyperCore pending"});
     }
@@ -1393,8 +1463,8 @@ pub fn core_outcome(
         }
         return json!({"execution": "core_executed", "status_line": line, "activity_detail": "HyperEVM confirmed · HyperCore executed", "core_hype_remaining": spot.hype, "core_gas_used_hype": gas});
     }
-    if let Some(answer) = core_never_reflected(sent_unix, now_unix) {
-        return answer;
+    if window_over(sent_unix, now_unix) {
+        return not_confirmed();
     }
     json!({"execution": "evm_confirmed_core_pending", "status_line": WITHDRAW_SENT_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending"})
 }
@@ -1433,7 +1503,7 @@ pub fn dex_move_outcome(
     else {
         return unreadable();
     };
-    let found = rows.iter().any(|row| {
+    let same_move = |row: &Value| {
         let delta = &row["delta"];
         let same_account = matches!(
             (
@@ -1448,9 +1518,9 @@ pub fn dex_move_outcome(
             && delta["destinationDex"].as_str() == Some(destination_name)
             && delta["token"] == "USDC"
             && delta["amount"].as_str().and_then(units) == Some(amount)
-            && row["time"].as_u64().is_some_and(|t| t >= now.start_ms)
-    });
-    if found {
+    };
+    let verdict = proof(now, rows, same_move, sent_unix, now_unix);
+    if matches!(verdict, Proof::Done) {
         let hip3 = source.max(destination);
         let venue = name(hip3)
             .filter(|_| hip3 != 0)
@@ -1467,12 +1537,289 @@ pub fn dex_move_outcome(
         };
         return json!({"execution": "core_executed", "status_line": line, "activity_detail": "HyperEVM confirmed · HyperCore executed"});
     }
-    let covered = rows.len() < crate::reads::hypercore_transfers::MAX_ROWS
-        && now.start_ms <= dex_move_ledger_start_ms(sent_unix);
-    if covered && let Some(answer) = core_never_reflected(sent_unix, now_unix) {
+    if let Proof::NotMade(answer) = verdict {
         return answer;
     }
     json!({"execution": "evm_confirmed_core_pending", "status_line": NOT_CONFIRMED_YET_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending"})
+}
+
+/// Two sends further apart than this never share a ledger row ([`row_is_near`]) (s).
+pub const EQUAL_SEND_REACH_S: i64 = DEX_MOVE_LEDGER_MARGIN_S + CORE_SETTLE_WINDOW_S;
+
+/// How far around a send Orbit's records are read for its group (s), and at most how many.
+const GROUP_READ_S: i64 = 6 * 60 * 60;
+const GROUP_READ_ROWS: u32 = 5_000;
+
+/// A send and every equal send its ledger rows could be mixed up with: those within
+/// [`EQUAL_SEND_REACH_S`] of it, those within that of them, and so on. The rows are counted for the
+/// whole group, so each send of it gets the same answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendGroup {
+    /// When each was recorded; this send's own time included.
+    pub times: Vec<i64>,
+    /// The records were read, and far enough to know the whole group.
+    pub complete: bool,
+}
+
+impl SendGroup {
+    /// A send with no other near it.
+    pub fn alone(sent_unix: i64) -> Self {
+        Self {
+            times: vec![sent_unix],
+            complete: true,
+        }
+    }
+
+    fn unknown(sent_unix: i64) -> Self {
+        Self {
+            complete: false,
+            ..Self::alone(sent_unix)
+        }
+    }
+
+    fn earliest(&self) -> i64 {
+        self.times.iter().copied().min().unwrap_or(0)
+    }
+}
+
+/// Could this record be a send equal to `sent`: the same kind, direction, dexes and amount? One that
+/// can't be read, or whose outcome or content isn't known, could be.
+fn could_be_equal(row: &crate::indexer::store::ExecutionRow, sent: &Value) -> bool {
+    let amount = |v: &Value| v["amount_usdc"].as_str().and_then(units);
+    let Ok(v) = serde_json::from_str::<Value>(&row.result_json) else {
+        return true;
+    };
+    let other = &v["core_transfer"];
+    if other.is_object() {
+        return ["kind", "direction", "source_dex", "destination_dex"]
+            .iter()
+            .all(|k| other[*k] == sent[*k])
+            && (amount(other).is_none() || amount(other) == amount(sent));
+    }
+    if row.status == crate::broadcast_outcome::exec_status::REVERTED {
+        return false;
+    }
+    let orders = [&v["core_order"], &v["core_order_sent"]];
+    if orders.iter().any(|o| o["order"].is_object()) {
+        return false;
+    }
+    // An open outcome, or a HyperCore send that isn't an order and has no block of its own.
+    crate::broadcast_outcome::is_unresolved_exec_status(&row.status)
+        || orders.iter().any(|o| o.is_object())
+}
+
+/// The group of the send `key`. `rows`: every record of the Safe from `from_unix` on.
+pub fn send_group(
+    rows: &[crate::indexer::store::ExecutionRow],
+    key: &str,
+    sent: &Value,
+    sent_unix: i64,
+    from_unix: i64,
+    to_unix: i64,
+) -> SendGroup {
+    let mut others: Vec<i64> = rows
+        .iter()
+        .filter(|r| r.idempotency_key != key && could_be_equal(r, sent))
+        .map(|r| r.ts_unix)
+        .collect();
+    let reach = EQUAL_SEND_REACH_S;
+    let mut times = vec![sent_unix];
+    let mut next = 0;
+    while let Some(member) = times.get(next).copied() {
+        next += 1;
+        let (joins, rest) = others
+            .into_iter()
+            .partition(|t| t.abs_diff(member) <= reach.unsigned_abs());
+        others = rest;
+        times.extend::<Vec<i64>>(joins);
+    }
+    // A member this near the edge of what was read could have another beyond it.
+    let complete = times
+        .iter()
+        .all(|t| t.saturating_sub(reach) >= from_unix && t.saturating_add(reach) <= to_unix);
+    SendGroup { times, complete }
+}
+
+/// [`send_group`] from the store.
+pub fn send_group_in(
+    store: &crate::indexer::store::IndexerStore,
+    machine: &str,
+    key: &str,
+    sent: &Value,
+    sent_unix: i64,
+) -> SendGroup {
+    let from = sent_unix.saturating_sub(GROUP_READ_S);
+    let to = sent_unix.saturating_add(GROUP_READ_S);
+    match store.executions_page(
+        Some(machine),
+        from,
+        Some((to.saturating_add(1), "")),
+        GROUP_READ_ROWS,
+    ) {
+        Ok(rows) if rows.len() < GROUP_READ_ROWS as usize => {
+            send_group(&rows, key, sent, sent_unix, from, to)
+        }
+        // Not read, or cut off.
+        _ => SendGroup::unknown(sent_unix),
+    }
+}
+
+/// What the ledger proves about one send, the same for every kind of move. `same_move`: is a row
+/// this move, whatever its time?
+enum Proof {
+    /// This send has such a row, and its group has at least as many of them as sends.
+    Done,
+    /// The whole ledger was read, the window is over, and nothing in it could be this move.
+    NotMade(Value),
+    Open,
+}
+
+fn proof(
+    now: &DexMoveLedger,
+    rows: &[Value],
+    same_move: impl Fn(&Value) -> bool,
+    sent_unix: i64,
+    now_unix: i64,
+) -> Proof {
+    let group = &now.group;
+    if !group.complete {
+        return Proof::Open;
+    }
+    let near = |row: &Value| row_is_near(row, sent_unix);
+    let own = rows.iter().any(|r| same_move(r) && near(r));
+    let found = rows
+        .iter()
+        .filter(|r| same_move(r) && group.times.iter().any(|t| row_is_near(r, *t)))
+        .count();
+    if own && found >= group.times.len() {
+        return Proof::Done;
+    }
+    // A row near the send that Orbit doesn't recognise, one without a time, or the same move at
+    // another time could be this one; a second equal send leaves it open too.
+    let could_be_it = |r: &Value| near(r) || same_move(r) || r["time"].as_u64().is_none();
+    let covered = rows.len() < crate::reads::hypercore_transfers::MAX_ROWS
+        && now.start_ms <= dex_move_ledger_start_ms(group.earliest());
+    if covered
+        && group.times.len() == 1
+        && !rows.iter().any(could_be_it)
+        && let Some(answer) = core_never_reflected(sent_unix, now_unix)
+    {
+        return Proof::NotMade(answer);
+    }
+    Proof::Open
+}
+
+/// Was this ledger row written for a send made at `sent_unix`? From the margin before it to the end
+/// of the settle window: a later move of the same amount is another send's.
+fn row_is_near(row: &Value, sent_unix: i64) -> bool {
+    let start_ms = dex_move_ledger_start_ms(sent_unix);
+    let end_ms = u64::try_from(sent_unix.saturating_add(CORE_SETTLE_WINDOW_S))
+        .unwrap_or(0)
+        .saturating_mul(1000);
+    row["time"]
+        .as_u64()
+        .is_some_and(|t| t >= start_ms && t <= end_ms)
+}
+
+/// What a later read says about a withdraw or a move between spot and perps, from the Safe's own
+/// Hyperliquid ledger. Today's balance is never the judge: a deposit since then can hide a
+/// withdraw that worked, and a payment can look like one.
+/// - done only when the ledger shows it: this Safe, exactly the amount, near the send;
+/// - not reflected only when the settle window is over and the ledger, read in full from the send
+///   on, holds no row at all near the send and no such move later: a row Orbit doesn't recognise
+///   could be this one;
+/// - anything else: not confirmed, and not to be sent again yet.
+pub fn ledger_outcome(
+    sent: &Value,
+    now: Option<&DexMoveLedger>,
+    safe: Address,
+    sent_unix: i64,
+    now_unix: i64,
+) -> Value {
+    let pending = not_confirmed;
+    let class = sent["kind"] == "class_transfer";
+    let to_perp = sent["direction"] == "to_perp";
+    let amount = sent["amount_usdc"].as_str().and_then(units);
+    let (Some(now), Some(amount)) = (now, amount) else {
+        return pending();
+    };
+    let Some(rows) = now.rows.as_array() else {
+        return pending();
+    };
+    if !class && sent["kind"] != "withdraw_to_evm" {
+        return pending();
+    }
+    let address = |v: &Value| v.as_str().and_then(|a| a.parse::<Address>().ok());
+    let same_move = |row: &Value| {
+        let delta = &row["delta"];
+        let moved = |key: &str| delta[key].as_str().and_then(units) == Some(amount);
+        if class {
+            delta["type"] == "accountClassTransfer"
+                && delta["toPerp"].as_bool() == Some(to_perp)
+                && moved("usdc")
+        } else {
+            (delta["type"] == "send" || delta["type"] == "spotTransfer")
+                && address(&delta["user"]) == Some(safe)
+                && address(&delta["destination"]) == Some(USDC_SYSTEM)
+                && delta["token"] == "USDC"
+                && moved("amount")
+        }
+    };
+    let verdict = proof(now, rows, same_move, sent_unix, now_unix);
+    if matches!(verdict, Proof::Done) {
+        let amount = sent["amount_usdc"].as_str().unwrap_or("?");
+        let line = match (class, to_perp) {
+            (true, true) => format!("Moved {amount} USDC from spot to perp."),
+            (true, false) => format!("Moved {amount} USDC from perp to spot."),
+            _ => format!("Withdrawn: {amount} USDC left Hyperliquid for HyperEVM."),
+        };
+        return json!({"execution": "core_executed", "status_line": line, "activity_detail": "HyperEVM confirmed · HyperCore executed"});
+    }
+    if let Proof::NotMade(answer) = verdict {
+        return answer;
+    }
+    pending()
+}
+
+/// The ledger for a withdraw or a move between spot and perps; `None` when it could not be read.
+pub async fn read_ledger(safe: Address, group: SendGroup) -> Option<DexMoveLedger> {
+    let start_ms = dex_move_ledger_start_ms(group.earliest());
+    let (names, rows) = crate::pipeline::core_perp::dex::ledger_since(safe, &[], start_ms).await?;
+    Some(DexMoveLedger {
+        names,
+        rows,
+        start_ms,
+        group,
+    })
+}
+
+/// A HYPE purchase nothing is known about: its record holds no order Hyperliquid can be asked for.
+pub const SPOT_BUY_UNKNOWN_LINE: &str = "Orbit can't tell whether this HYPE purchase went through. Check the order history on Hyperliquid before you buy again.";
+
+/// What a HYPE purchase came to, from its own order's result
+/// ([`order_outcome`](crate::pipeline::core_perp::order_outcome)), never from today's balance.
+pub fn spot_buy_result(order: &Value) -> Value {
+    let size = order["sz"].as_str().unwrap_or("?");
+    let (execution, line) = match order["state"].as_str() {
+        Some("filled") => (
+            "core_executed",
+            format!("Bought {size} HYPE on Hyperliquid spot."),
+        ),
+        // An immediate-or-cancel order never rests: what didn't fill at once was cancelled.
+        Some("partially_filled") => (
+            "core_executed",
+            format!(
+                "Bought {size} HYPE on Hyperliquid spot, less than you asked for. The rest was cancelled."
+            ),
+        ),
+        Some("no_fill") => (
+            "core_not_filled",
+            "Not bought: Hyperliquid didn't fill this HYPE purchase. Nothing was spent.".into(),
+        ),
+        Some("pending" | "unreadable") => ("evm_confirmed_core_pending", SPOT_BUY_SENT_LINE.into()),
+        _ => ("evm_confirmed_core_pending", SPOT_BUY_UNKNOWN_LINE.into()),
+    };
+    json!({"execution": execution, "status_line": line, "activity_detail": line})
 }
 
 /// A sent spot buy is done only when Core spot HYPE rose above the balance read before it was sent.
@@ -1497,8 +1844,8 @@ fn spot_buy_outcome(
             "core_hype_bought": bought,
         });
     }
-    if let Some(answer) = core_never_reflected(sent_unix, now_unix) {
-        return answer;
+    if window_over(sent_unix, now_unix) {
+        return not_confirmed();
     }
     json!({"execution": "evm_confirmed_core_pending", "status_line": SPOT_BUY_SENT_LINE, "activity_detail": "HyperEVM confirmed · HyperCore pending"})
 }
@@ -1690,8 +2037,8 @@ mod tests {
             "evm_confirmed_core_pending"
         );
         assert_eq!(
-            core_outcome(&sent, Some(&spot("6.0", "0.0005")), 100, 900)["execution"],
-            "core_not_reflected"
+            core_outcome(&sent, Some(&spot("6.0", "0.0005")), 100, 900)["status_line"],
+            NOT_CONFIRMED_YET_LINE
         );
         let zero = TransferKind::ClassTransfer {
             amount_6dp: 0,
@@ -2039,15 +2386,11 @@ mod tests {
             core_outcome(&sent, Some(&spot("6.0", "0.0134")), 100, 200)["execution"],
             "evm_confirmed_core_pending"
         );
-        // Core unchanged after ten minutes: not reflected, never withdrawn.
+        // Core unchanged after ten minutes: a balance can't tell (a deposit since may hide the
+        // withdraw), so never withdrawn and never "send again".
         let late = core_outcome(&sent, Some(&spot("6.0", "0.0134")), 100, 800);
-        assert_eq!(late["execution"], "core_not_reflected");
-        assert!(
-            late["status_line"]
-                .as_str()
-                .unwrap()
-                .contains("Your funds did not move")
-        );
+        assert_eq!(late["execution"], "evm_confirmed_core_pending");
+        assert_eq!(late["status_line"], NOT_CONFIRMED_YET_LINE);
         // Core moved by the amount: withdrawn, with gas and what is left.
         let done = core_outcome(&sent, Some(&spot("5.0", "0.0034")), 100, 200);
         assert_eq!(done["execution"], "core_executed");
@@ -2063,6 +2406,17 @@ mod tests {
             "evm_confirmed_core_pending"
         );
         assert!(deposit_line(Some("0.0134")).contains("you hold 0.0134 HYPE"));
+        // Before the deposit: only when there is none, or it can't be read, and with the way to get it.
+        let none = way_back_words(Some("0.0"), Some("hyperliquid.buy_spot.HYPE")).unwrap();
+        assert!(none.contains("it holds none"), "{none}");
+        assert!(none.contains("run hyperliquid.buy_spot.HYPE"), "{none}");
+        let owner = way_back_words(Some("0"), None).unwrap();
+        assert!(owner.contains("Ask the owner to send HYPE"), "{owner}");
+        assert_eq!(way_back_words(Some("0.0134"), None), None);
+        for unread in [None, Some("?")] {
+            let s = way_back_words(unread, None).unwrap();
+            assert!(s.contains("couldn't read just now"), "{s}");
+        }
     }
 
     /// 0.50 HYPE at no more than 25 USDC (action 1, spot asset 10107, buy, IOC), as the reviewed leaf
@@ -2201,9 +2555,10 @@ mod tests {
         let line = block["status_line"].as_str().unwrap();
         assert!(line.contains("0.4965 HYPE"), "{line}");
         assert_eq!(block["core_hype_now"], "0.4965");
-        // Not reflected after the window: said as such.
+        // Unchanged after the window: a balance can't tell, so it isn't to be sent again yet.
         let late = core_outcome(&sent, Some(&spot("44.0", "0")), 100, 800);
-        assert_eq!(late["execution"], "core_not_reflected");
+        assert_eq!(late["execution"], "evm_confirmed_core_pending");
+        assert_eq!(late["status_line"], NOT_CONFIRMED_YET_LINE);
     }
 
     /// With a composed top-up the zero-HYPE refusal names it; without one it keeps the static

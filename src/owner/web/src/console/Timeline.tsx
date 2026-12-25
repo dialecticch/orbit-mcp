@@ -17,7 +17,7 @@ function Details({line,onClear}:{line:TimelineLine;onClear?:(ids:string[])=>Prom
    {link&&<p><a href={link} target="_blank" rel="noreferrer noopener" className="op-link">See the transaction</a></p>}
    {line.technical!=null&&<ReadableDetails value={line.technical}/>}
    {onClear&&line.clearIds.length>0&&<p className="op-tl-clear">
-    <span>This didn’t go through and can’t run again. Clear it so it no longer counts as unfinished; it stays in your history.</span>
+    <span>This didn’t go through. Clear it so it no longer counts as unfinished; it stays in your history.</span>
     <button type="button" className="op-link" disabled={busy} onClick={()=>{setBusy(true);setFailed(false);onClear(line.clearIds).catch(()=>setFailed(true)).finally(()=>setBusy(false));}}>{busy?'Clearing…':line.count>1?`Clear these ${line.count}`:'Clear'}</button>
     {failed&&<span role="alert" className="op-error-line">Nothing changed. Try again.</span>}
    </p>}

@@ -15,7 +15,7 @@ import {missingSentence,unpricedSentences,portfolioSummary,scopeDoc,signedMoney,
 import {holdingsView,lineTypes,networkChain} from './holdingsView';
 import {RANGES,useValueHistory,type RangeId,type ValuePoint} from './valueHistory';
 import {atText,readAt,staleWallets} from './readState';
-import {countsHyperliquid} from './HomePage';
+import {TotalGaps,countsHyperliquid} from './HomePage';
 import './ui/pages-overview.css';
 import './ui/overview.css';
 
@@ -52,23 +52,38 @@ export interface PortfolioViewProps {
  wallets?:{scope:SafeScope;name:string}[];
 }
 
+const FEE_DECIMALS=6;
+/** A fee balance as shown: at most six decimals, cut off and never rounded up, so it never says more than is there. */
+export function shortFeeAmount(amount:string):string {
+ const m=/^(\d+)\.(\d+)$/.exec(amount);
+ if(!m||m[2].length<=FEE_DECIMALS)return amount;
+ const cut=m[2].slice(0,FEE_DECIMALS);
+ if(/^0+$/.test(m[1]+cut)&&/[1-9]/.test(m[2]))return `<0.${'0'.repeat(FEE_DECIMALS-1)}1`;
+ const rest=cut.replace(/0+$/,'');return rest?`${m[1]}.${rest}`:m[1];
+}
+
 function Fees({doc}:{doc:GlobalPortfolioSnapshot}) {
  const rows=(doc.gas_wallets??[]).filter(g=>g.role);
  const chains=[...new Set(rows.map(g=>g.chain))];
  if(!chains.length)return null;
- const amount=(chain:string,role:'agent'|'protection')=>{const g=rows.find(x=>x.chain===chain&&x.role===role);return g?<><TokenIcon token={{symbol:g.native.symbol,chain}} size="sm"/>{`${g.native.amount} ${g.native.symbol}`}</>:<span aria-hidden="true">–</span>;};
+ const amount=(chain:string,role:'agent'|'protection')=>{const g=rows.find(x=>x.chain===chain&&x.role===role);return g?<><TokenIcon token={{symbol:g.native.symbol,chain}} size="sm"/>{`${shortFeeAmount(g.native.amount)} ${g.native.symbol}`}</>:<span aria-hidden="true">–</span>;};
+ const shortened=rows.filter(g=>shortFeeAmount(g.native.amount)!==g.native.amount);
  return <section className="v-card v-pf-fees" aria-labelledby="v-fh">
   <div className="v-pf-fees-head"><h2 id="v-fh">Wallets for network fees</h2><p>Small amounts that pay network fees. They aren’t part of your total.</p></div>
   <table><thead><tr><th scope="col">Network</th><th scope="col" className="r">Agent’s wallet</th><th scope="col" className="r">Protection wallet</th></tr></thead>
    <tbody>{chains.map(c=><tr key={c}><td><span className="v-pf-onnet"><NetworkIcon chain={c} name={chainName(c)}/>{chainName(c)}</span></td><td className="r"><span className="v-pf-onnet">{amount(c,'agent')}</span></td><td className="r"><span className="v-pf-onnet">{amount(c,'protection')}</span></td></tr>)}</tbody>
   </table>
+  {shortened.length>0&&<details className="v-pf-fees-exact"><summary>Exact amounts</summary><dl>{shortened.map(g=><div key={`${g.chain}:${g.role}`}><dt>{`${chainName(g.chain)}, ${g.role==='agent'?'agent’s wallet':'protection wallet'}`}</dt><dd>{`${g.native.amount} ${g.native.symbol}`}</dd></div>)}</dl></details>}
  </section>;
 }
 
 export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,onRefresh,range='week',onRange,points,since,sinceNote,wallets=[]}:PortfolioViewProps) {
  const [who,setWho]=useState<string|null>(null);
  const head=<PageHead title="Portfolio" sub={sub}/>;
- const nothing=(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length;
+ const nothing=(s.total===null||s.total<=0n)&&!s.groups.length&&!s.unreadable&&!s.missing.length&&!s.unpricedNames.length&&!s.leftOut.length&&!s.transfers.length;
+ if(s.noTotal)return <div className="v-pf v-portfolio" data-page="portfolio">{head}<div className="v-pf-stack">
+  <section className="v-card v-pf-worth"><h2 className="v-ov-label">Total value</h2><div className="v-ov-big" data-total><span aria-label="Not available">–</span></div><p className="v-ov-since">{s.leftOut.join(' ')}</p></section>
+ </div></div>;
  if(nothing)return <div className="v-pf v-portfolio" data-page="portfolio">{head}<div className="v-pf-stack">
   <section className="v-card v-pf-worth"><h2 className="v-ov-label">Total value</h2><div className="v-ov-big" data-total>$0.00</div><p className="v-ov-since">Nothing here yet. When you add money to your wallet, it shows here.</p></section>
   {wallets.length>0&&<section className="v-card" aria-labelledby="v-eh"><div className="v-pf-empty-head"><h2 id="v-eh">Your wallets</h2></div><div className="v-ov-wallets">
@@ -76,7 +91,7 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
   </div></section>}
  </div></div>;
  const view=holdingsView(s,doc);
- const approx=s.approximate||s.missing.length>0||stale.length>0;
+ const approx=s.approximate||s.missing.length>0||stale.length>0||s.leftOut.length>0||s.transfers.length>0;
  const sentences=[
   ...stale.map(x=>`Couldn’t read ${x.network} just now. Its last known value is counted, from ${x.at}.`),
   ...s.missing.map(missingSentence),
@@ -84,8 +99,8 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
  const note=old?<Warn onRetry={onRefresh}>{`Couldn’t read your balances just now. This is the last known value, from ${old}.`}</Warn>
   :sentences.length?<Warn onRetry={stale.length||s.missing.length?onRefresh:undefined}>{sentences.join(' ')}</Warn>
   :s.approximate?<p className="v-ov-since">Some holdings couldn’t be priced, so this is what could be.</p>
-  :since!=null?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>
-  :sinceNote?<p className="v-ov-since" data-since-note>{sinceNote}</p>:null;
+  :since!=null&&!s.transfers.length?<p className="v-ov-since" data-since><b>{signedMoney(since)}</b> since yesterday<span className="v-sr">. Deposits, withdrawals and moves between networks count too, so this isn’t profit.</span></p>
+  :sinceNote&&!s.transfers.length?<p className="v-ov-since" data-since-note>{sinceNote}</p>:null;
  const line=points&&points.length>=2?points:null;
  // No history yet: the total stands alone. Once the owner picks another range, an empty one says so.
  const chart=!!line||range!=='week';
@@ -96,7 +111,7 @@ export function PortfolioSummaryView({summary:s,sub,doc,asOf,old,stale=[],busy,o
    <div className="v-pf-worth-top"><div>
     <h2 id="v-tv" className="v-ov-label">Total value</h2>
     <div className={old?'v-ov-big old':'v-ov-big'} data-total>{s.total===null?<span aria-label="Not available">–</span>:<>{approx&&<><Glyph c="≈"/>{' '}</>}{money(s.total,'USD')}</>}</div>
-    {note}
+    {note}<TotalGaps summary={s}/>
     {s.owe!==null&&s.owe>0n&&s.own!==null&&<p className="v-ov-since">You own {money(s.own,'USD')} and owe <span className="v-neg">{money(s.owe,'USD')}</span>.</p>}
    </div>
    {chart&&<div className="v-pf-seg" role="radiogroup" aria-label="Time shown">{RANGES.map(r=><button key={r.id} type="button" role="radio" aria-checked={r.id===range} tabIndex={r.id===range?0:-1} data-range={r.id} onClick={()=>onRange?.(r.id)}

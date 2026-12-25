@@ -10,6 +10,7 @@
 //! Reliability invariant (never cry wolf): a failed READ is `unverified`,
 //! never `missing` — an RPC flake must not report "not configured".
 
+mod absent_module;
 pub mod cache;
 pub mod conformance;
 // Reads the signed mandate (write build only, like `policy`).
@@ -973,6 +974,90 @@ mod send_fee_tests {
         assert!(!super::gas_reserve(super::GasRole::Operator, balance, fee).can_act());
     }
 
+    fn answers(price: u64, base: u64, tips: &[u64]) -> Asserter {
+        let a = Asserter::new();
+        a.push_success(&alloy::primitives::U256::from(price));
+        let hex = |v: &u64| format!("{v:#x}");
+        a.push_success(&serde_json::json!({
+            "oldestBlock": "0x1",
+            "baseFeePerGas": vec![hex(&base); tips.len() + 1],
+            "gasUsedRatio": vec![0.5; tips.len()],
+            "reward": tips.iter().map(|t| vec![hex(t)]).collect::<Vec<_>>(),
+        }));
+        a
+    }
+
+    async fn going(a: Asserter) -> u128 {
+        let p = ProviderBuilder::new().connect_mocked_client(a);
+        super::going_fee_per_gas(&p).await.unwrap()
+    }
+
+    /// The tip is counted where `eth_gasPrice` leaves it out, once, on one base fee.
+    #[tokio::test]
+    async fn the_going_fee_is_base_fee_and_tip() {
+        let base = 109_000_000;
+        assert_eq!(
+            going(answers(base, base, &[2_000_000_000; 3])).await,
+            2_109_000_000
+        );
+        // Nobody pays a tip: exactly today's price.
+        assert_eq!(going(answers(base, base, &[0; 3])).await, 109_000_000);
+        // A price that already counts more is never lowered.
+        assert_eq!(going(answers(300, 100, &[50; 3])).await, 300);
+        // A tip above the one in the price raises it by exactly the difference.
+        assert_eq!(going(answers(130, 100, &[50; 3])).await, 150);
+    }
+
+    /// Only HyperEVM has a figure, and protection is told the amount without advice to wait.
+    #[test]
+    fn unusually_high_fees_are_named_only_where_measured() {
+        let limit = super::HYPEREVM_UNUSUAL_FEE_PER_GAS;
+        let networks: Vec<&str> = makinax::ext::chains::KNOWN.iter().map(|c| c.key).collect();
+        let hyperevm = crate::kit_chain::network_by_key("hyperevm").unwrap();
+        assert_eq!(hyperevm.chain_id, 999);
+        let hyperevm = hyperevm.key;
+        assert!(
+            networks.contains(&hyperevm)
+                && networks.contains(&"base")
+                && networks.contains(&"mainnet")
+        );
+        assert!(super::fees_unusually_high(hyperevm, limit + 1));
+        // Exactly the limit isn't above it.
+        assert!(!super::fees_unusually_high(hyperevm, limit));
+        for other in networks {
+            if other != hyperevm {
+                assert!(!super::fees_unusually_high(other, limit + 1), "{other}");
+                assert!(!super::fees_unusually_high(other, limit * 50), "{other}");
+            }
+        }
+        assert!(super::high_fees_protection_note(hyperevm, limit).is_none());
+        let note = super::high_fees_protection_note(hyperevm, limit + 1).unwrap();
+        assert!(!note.contains("recommends waiting"), "{note}");
+    }
+
+    /// The tip can't be read: `eth_gasPrice` alone is judged, like the amount.
+    #[tokio::test]
+    async fn without_a_tip_the_gas_price_is_judged() {
+        let limit = super::HYPEREVM_UNUSUAL_FEE_PER_GAS as u64;
+        for (price, high) in [(limit, false), (limit + 1, true)] {
+            let a = Asserter::new();
+            a.push_success(&alloy::primitives::U256::from(price));
+            a.push_failure_msg("eth_feeHistory not supported");
+            assert_eq!(super::fees_unusually_high("hyperevm", going(a).await), high);
+        }
+        // With a tip, base fee and tip are judged together.
+        let price = going(answers(limit - 50, limit - 50, &[51; 3])).await;
+        assert!(super::fees_unusually_high("hyperevm", price));
+    }
+
+    #[tokio::test]
+    async fn without_a_fee_history_the_going_fee_is_the_gas_price() {
+        let a = Asserter::new();
+        a.push_success(&alloy::primitives::U256::from(7u64));
+        a.push_failure_msg("eth_feeHistory not supported");
+        assert_eq!(going(a).await, 7);
+    }
+
     #[tokio::test]
     async fn no_fee_history_falls_back_to_the_going_price() {
         let a = Asserter::new();
@@ -1074,6 +1159,80 @@ pub async fn send_fee_per_gas<P: alloy::providers::Provider>(
     Ok(match provider.estimate_eip1559_fees().await {
         Ok(fees) => price.max(fees.max_fee_per_gas),
         Err(_) => price,
+    })
+}
+
+/// What one unit of gas costs a send from Orbit's own wallets right now: the
+/// base fee plus the tip alloy's filler adds, never below `eth_gasPrice`. Every
+/// amount of gas Orbit asks for is priced at this, because on some networks
+/// `eth_gasPrice` leaves the tip out. When the fee history can't be read, it is
+/// `eth_gasPrice` alone.
+pub async fn going_fee_per_gas<P: alloy::providers::Provider>(
+    provider: &P,
+) -> std::result::Result<u128, alloy::transports::TransportError> {
+    Ok(gas_prices(provider).await?.1)
+}
+
+/// `eth_gasPrice` and [`going_fee_per_gas`], from one read of each. Amounts are worked out at the
+/// second. Whether protection can start or still act is judged at the first, as the watchdog does:
+/// a jump in tips never keeps it off.
+pub async fn gas_prices<P: alloy::providers::Provider>(
+    provider: &P,
+) -> std::result::Result<(u128, u128), alloy::transports::TransportError> {
+    let price = provider.get_gas_price().await?;
+    let going = match provider.estimate_eip1559_fees_with(going_fee()).await {
+        Ok(fees) => price.max(fees.max_fee_per_gas),
+        Err(_) => price,
+    };
+    Ok((price, going))
+}
+
+/// The one network with a figure for unusually high fees: HyperEVM.
+const UNUSUAL_FEE_CHAIN_ID: u64 = 999;
+
+/// The price per gas (base fee and tip) above which Orbit calls HyperEVM's fees unusually high and
+/// recommends waiting. Orbit's own figure, not a rule of Hyperliquid's: 166 samples from 16 to 23
+/// December 2026 had a middle value of 0.113 gwei, and 6 of them were above 1 gwei.
+pub const HYPEREVM_UNUSUAL_FEE_PER_GAS: u128 = 1_000_000_000;
+
+/// Whether `price`, the one the amount is worked out from ([`going_fee_per_gas`]), is unusually
+/// high on `chain`. The only place that decides it, and a recommendation only: it never holds back
+/// a send. `false` doesn't mean that fees are normal: the tip may not have been readable, and no
+/// other network has a figure.
+pub fn fees_unusually_high(chain: &str, price: u128) -> bool {
+    price > HYPEREVM_UNUSUAL_FEE_PER_GAS
+        && crate::kit_chain::network_by_key(chain)
+            .is_some_and(|c| c.chain_id == UNUSUAL_FEE_CHAIN_ID)
+}
+
+/// Said beside a protection wallet's top-up while fees are unusually high. It doesn't recommend
+/// waiting: protection needs that gas whatever it costs.
+pub fn high_fees_protection_note(chain: &str, price: u128) -> Option<String> {
+    fees_unusually_high(chain, price).then(|| {
+        format!(
+            "Network fees on {} are unusually high right now, so this amount is larger than usual. Protection needs it all the same.",
+            crate::kit_chain::display_name(chain)
+        )
+    })
+}
+
+/// alloy's own tip on one base fee, where its filler signs with two. Its floor
+/// of 1 wei, used when nobody pays a tip, is not a tip.
+fn going_fee() -> alloy::providers::utils::Eip1559Estimator {
+    use alloy::providers::utils::{
+        EIP1559_MIN_PRIORITY_FEE, Eip1559Estimation, Eip1559Estimator, eip1559_default_estimator,
+    };
+    Eip1559Estimator::new(|base_fee, rewards| {
+        let tip = eip1559_default_estimator(base_fee, rewards).max_priority_fee_per_gas;
+        let tip = if tip <= EIP1559_MIN_PRIORITY_FEE {
+            0
+        } else {
+            tip
+        };
+        Eip1559Estimation {
+            max_fee_per_gas: base_fee.saturating_add(tip),
+            max_priority_fee_per_gas: tip,
+        }
     })
 }
 

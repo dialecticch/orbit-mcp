@@ -70,6 +70,18 @@ fn routine(kind: Option<&str>) -> bool {
     )
 }
 
+/// An action sent in place of an earlier transfer says which of the two went through
+/// (`reliability::instead_of`).
+fn earlier_transfer(row: &Value) -> Option<(&'static str, String)> {
+    let told = row.get("earlier_transfer").filter(|t| t.is_object())?;
+    let category = match s(told, "category")? {
+        "done" => "done",
+        "failed" => "failed",
+        _ => "progress",
+    };
+    Some((category, s(told, "line")?.to_string()))
+}
+
 /// An executed (or attempted) action from `list_executions`.
 pub fn from_execution(x: &Value) -> Entry {
     let a = x.get("activity").cloned().unwrap_or_default();
@@ -85,6 +97,7 @@ pub fn from_execution(x: &Value) -> Entry {
         }
         _ => ("progress", "In progress".to_string()),
     };
+    let (category, line) = earlier_transfer(x).unwrap_or((category, line));
     Entry {
         id: format!("execution:{}", s(x, "idempotency_key").unwrap_or_default()),
         time: x.get("ts_unix").and_then(Value::as_i64).unwrap_or_default(),
@@ -112,6 +125,35 @@ pub const PORTAL_PAUSE_KIND: &str = "portal_pause";
 /// The operation kind of a pairing the agent or its expiry ended (`tools/portal_lifecycle.rs`):
 /// `reason` is the pairing owner's address, `reason_code` `agent` or `expired`.
 pub const PORTAL_END_KIND: &str = "portal_end";
+
+/// The operation kind of a connected wallet taken out of Orbit on this device
+/// (`tools/disconnect_wallet.rs`): `reason` is its address, `reason_code` its network.
+pub const WALLET_DISCONNECTED_KIND: &str = "wallet_disconnected";
+
+fn wallet_disconnected_entry(o: &Value) -> Entry {
+    let id = s(o, "id").unwrap_or_default();
+    let which = match s(o, "reason").filter(|a| a.len() >= 4) {
+        Some(a) => format!("the wallet ending {}", &a[a.len() - 4..]),
+        None => "it".to_string(),
+    };
+    Entry {
+        id: format!("operation:{id}"),
+        time: o
+            .get("updated_unix")
+            .and_then(Value::as_i64)
+            .unwrap_or_default(),
+        category: "info",
+        kind: "other",
+        title: "A wallet was taken out of Orbit".to_string(),
+        line: format!(
+            "Your agent took {which} out of Orbit on this device. Nothing changed on the network."
+        ),
+        network: s(o, "reason_code").map(str::to_string),
+        review_id: None,
+        dismiss_id: None,
+        technical: json!({ "status": s(o, "status"), "safe": s(o, "machine") }),
+    }
+}
 
 /// A paired browser ended by the agent or by its expiry: it can no longer show or pause Orbit.
 fn portal_end_entry(o: &Value) -> Entry {
@@ -184,10 +226,17 @@ pub fn from_operation(o: &Value) -> Option<Entry> {
     if s(o, "kind") == Some(PORTAL_END_KIND) {
         return Some(portal_end_entry(o));
     }
+    if s(o, "kind") == Some(WALLET_DISCONNECTED_KIND) {
+        return Some(wallet_disconnected_entry(o));
+    }
     let a = o.get("activity").cloned().unwrap_or_default();
     let kind = s(&a, "kind").or(s(o, "kind"));
     let status = s(o, "status").unwrap_or_default();
     let code = s(o, "reason_code");
+    // Kept to be watched after its action went out again: shown once the network has it too.
+    if o["first_version_only"] == true && !matches!(status, st::EXECUTED | st::REVERTED) {
+        return None;
+    }
     let (category, line) = match status {
         st::DEV_COMPLETED => return None, // a practice run, not the owner's history
         st::EXECUTED | st::EXECUTED_ATTESTED => (
@@ -213,6 +262,7 @@ pub fn from_operation(o: &Value) -> Option<Entry> {
         }
         _ => ("failed", "Didn’t go through".to_string()),
     };
+    let (category, line) = earlier_transfer(o).unwrap_or((category, line));
     let id = s(o, "id").unwrap_or_default();
     // A row the owner cleared stays in view, said so.
     let line = if status == st::SETTLED
@@ -299,6 +349,41 @@ pub fn from_event(e: &Value) -> Option<Entry> {
         "LossHoldsReset" => (
             "info",
             "You lifted the loss check holds".into(),
+            "Info".into(),
+        ),
+        "ProtectionStartedAfterPayment" => (
+            "info",
+            "Protection was started after its payment arrived".into(),
+            "Info".into(),
+        ),
+        "ProtectionStartedPaymentOpen" => (
+            "info",
+            "Protection was started; the earlier payment is still open".into(),
+            "Info".into(),
+        ),
+        "ProtectionPaymentClosing" => (
+            "info",
+            "Orbit is closing a protection payment that is no longer needed, for the network fee".into(),
+            "Info".into(),
+        ),
+        "ProtectionPaymentArrived" => (
+            "info",
+            "The earlier protection payment went through after all, so it wasn't closed".into(),
+            "Info".into(),
+        ),
+        "ProtectionPaymentClosed" => (
+            "info",
+            "A protection payment that was no longer needed was closed; only the network fee was paid".into(),
+            "Info".into(),
+        ),
+        "operation_corrected" => (
+            "info",
+            match s(&payload, "status") {
+                Some(st::REVERTED) => crate::activity::CORRECTED_REVERTED,
+                Some(st::PENDING) => crate::activity::CORRECTED_PENDING,
+                _ => crate::activity::CORRECTED_EXECUTED,
+            }
+            .into(),
             "Info".into(),
         ),
         "BreakerTripped" => (

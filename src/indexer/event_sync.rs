@@ -475,7 +475,10 @@ pub async fn resolve_scan_start_with_endpoints(
     }
     // Guard bound in its own scope so it never lives across the await below —
     // the poller future must stay Send (same discipline as `sync_machine`).
-    let cached = { cached_deploy_block(&store.lock().unwrap(), machine) };
+    let (cached, history) = {
+        let g = store.lock().unwrap();
+        (cached_deploy_block(&g, machine), g.history_owner(machine)?)
+    };
     if let Some(block) = cached {
         return Ok(ScanStart {
             block,
@@ -486,7 +489,11 @@ pub async fn resolve_scan_start_with_endpoints(
         .await
         .map_err(deploy_discovery_failure)?;
     {
-        record_checked_deploy_block(&store.lock().unwrap(), machine, block)?;
+        let g = store.lock().unwrap();
+        // The search takes a while: the name may stand for another wallet by now.
+        if g.history_owner(machine)? == history {
+            record_checked_deploy_block(&g, machine, block)?;
+        }
     }
     Ok(ScanStart {
         block,
@@ -588,6 +595,7 @@ async fn start_at_or_after_deploy(
         let mark = format!("{p}->{a}");
         let g = store.lock().unwrap();
         if g.get_flag(&deploy_lowered_key(machine))?.as_deref() != Some(mark.as_str()) {
+            g.still_history_of(machine, cfg)?;
             g.set_checkpoint(machine, a - 1)?;
             g.set_flag(&deploy_lowered_key(machine), &mark)?;
             drop(g);
@@ -619,15 +627,16 @@ async fn start_at_or_after_deploy(
             .await;
             match found {
                 Ok(Ok(block)) => {
-                    record_checked_deploy_block(&store.lock().unwrap(), machine, block)?;
+                    let g = store.lock().unwrap();
+                    g.still_history_of(machine, cfg)?;
+                    record_checked_deploy_block(&g, machine, block)?;
                     block
                 }
                 Ok(Err(e)) => {
                     tracing::warn!(machine, error = %crate::redact::url(&e.to_string()), "could not check where this Safe's history starts; reading on from where it is");
-                    store
-                        .lock()
-                        .unwrap()
-                        .set_flag(&deploy_unchecked_key(machine), &now.to_string())?;
+                    let g = store.lock().unwrap();
+                    g.still_history_of(machine, cfg)?;
+                    g.set_flag(&deploy_unchecked_key(machine), &now.to_string())?;
                     return Ok(start);
                 }
                 Err(_) => {
@@ -635,10 +644,9 @@ async fn start_at_or_after_deploy(
                         machine,
                         "could not check where this Safe's history starts in time; reading on from where it is"
                     );
-                    store
-                        .lock()
-                        .unwrap()
-                        .set_flag(&deploy_unchecked_key(machine), &now.to_string())?;
+                    let g = store.lock().unwrap();
+                    g.still_history_of(machine, cfg)?;
+                    g.set_flag(&deploy_unchecked_key(machine), &now.to_string())?;
                     return Ok(start);
                 }
             }
@@ -649,6 +657,7 @@ async fn start_at_or_after_deploy(
     }
     {
         let g = store.lock().unwrap();
+        g.still_history_of(machine, cfg)?;
         g.set_checkpoint(machine, floor - 1)?;
         g.set_flag(&deploy_raised_key(machine), &format!("{start}->{floor}"))?;
         // A range refused below the deploy block is not needed any more.
@@ -790,6 +799,14 @@ pub(crate) fn is_transient_connection_error(error: &str) -> bool {
         || has(&["failed", "to", "lookup", "address"])
 }
 
+/// Whether a failed read's text says the connection failed (busy, dropped, no answer in time, or
+/// an answer cut off halfway). Never an answer the network gave.
+pub(crate) fn is_failed_connection(why: &str) -> bool {
+    is_transient_connection_error(why)
+        || why.contains("error decoding response body")
+        || why.contains("request or response body error")
+}
+
 /// The block range a getLogs refusal states as its limit, e.g. HyperEVM's
 /// public endpoint: "query exceeds max block range 1000". Also "max block
 /// range is 1000", "max block range of 1,000" and "block range limit (1000)".
@@ -830,7 +847,7 @@ fn chunk_run_key(chain: &str) -> String {
 
 /// `runtime_flags` key for the first block a machine's last sync asked for,
 /// so "caught up to block N" is said only when that sync moved.
-fn sync_start_key(machine: &str) -> String {
+pub(crate) fn sync_start_key(machine: &str) -> String {
     format!("log_sync_start:{machine}")
 }
 
@@ -889,7 +906,11 @@ pub async fn sync_machine_with_endpoints(
 
     // Take the checkpoint in its own scope: the temporary MutexGuard must not
     // live across the find_deploy_block await below (poller future is Send).
-    let cp = { store.lock().unwrap().checkpoint(machine)? };
+    let cp = {
+        let g = store.lock().unwrap();
+        g.still_history_of(machine, cfg)?;
+        g.checkpoint(machine)?
+    };
     let start = match cp {
         Some(cp) => cp + 1,
         None => {
@@ -907,10 +928,9 @@ pub async fn sync_machine_with_endpoints(
             .await?
             .block;
             // Checkpoint = deploy-1 so a restart resumes from deploy.
-            store
-                .lock()
-                .unwrap()
-                .set_checkpoint(machine, deploy.saturating_sub(1))?;
+            let guard = store.lock().unwrap();
+            guard.still_history_of(machine, cfg)?;
+            guard.set_checkpoint(machine, deploy.saturating_sub(1))?;
             deploy
         }
     };
@@ -925,6 +945,7 @@ pub async fn sync_machine_with_endpoints(
     let configured = chunk.max(1);
     let (mut chunk, mut answered, mut run) = {
         let guard = store.lock().unwrap();
+        guard.still_history_of(machine, cfg)?;
         guard.set_flag(&sync_head_key(machine), &head.to_string())?;
         guard.set_flag(&sync_start_key(machine), &start.to_string())?;
         let remembered = remembered_chunk(&guard, &cfg.chain);
@@ -985,6 +1006,7 @@ pub async fn sync_machine_with_endpoints(
                     // writer's: a reset, or a new run that may be reading another module.
                     let left = from.saturating_sub(1);
                     let written = guard.atomically(|guard| {
+                        guard.still_history_of(machine, cfg)?;
                         let at = guard.checkpoint(machine)?;
                         if at != Some(left) {
                             return Ok(Err(at));
@@ -1118,7 +1140,11 @@ pub async fn sync_machine_with_endpoints(
                         read_up_to_unix,
                         endpoints: endpoints.len().max(1),
                     };
-                    sync_stuck::record(&store.lock().unwrap(), machine, rec.clone())?;
+                    {
+                        let g = store.lock().unwrap();
+                        g.still_history_of(machine, cfg)?;
+                        sync_stuck::record(&g, machine, rec.clone())?;
+                    }
                     tracing::warn!(
                         machine,
                         from,
@@ -1895,6 +1921,15 @@ pub fn reconcile_dropped_budget(
             // `lost` releases the budget charge, so it needs the chain's word
             // for it: ageing may settle a question that was ASKED and came
             // back empty, never one that could not be asked.
+            // A second send at the first one's number: missing, it means the first one most likely
+            // went through, so its amount stays counted and no new key is advised.
+            ReceiptProbe::Absent
+                if guard
+                    .get_operation(&ex.idempotency_key)?
+                    .is_some_and(|op| crate::reliability::first_send::is_resent(&op)) =>
+            {
+                continue;
+            }
             ReceiptProbe::Absent if age > lost_after_s => ("lost", "released", true),
             ReceiptProbe::Absent => continue,
             ReceiptProbe::Unreadable => continue,

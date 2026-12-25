@@ -1,4 +1,6 @@
 import {describe,it,expect,vi} from 'vitest';
+import {consoleCall} from '../api';
+import {OrbitSilent,PATIENT_CUT_MS,PATIENT_WAIT_MS,READ_LIMIT_MS,noAnswer} from '../transport';
 import {createSetupTransports,setupScope,setupIdentity} from './productionSetupTransport';
 import type {SetupContext,GuardianFundingPlan} from './setupIntegration';
 const source={safe:'base',chain:'base',chainId:8453,address:'0x'+'1'.repeat(40)};
@@ -35,6 +37,32 @@ describe('production scoped setup transport',()=>{
   const request=vi.fn().mockResolvedValue(new Response(JSON.stringify({error:'Adding Ethereum needs the explicit source Safe: pass source_safe',data:{code:'source_safe_required',owner_words:'Pick the wallet you\'re adding this network to, then continue. Nothing was changed.'}}),{status:400}));
   const {transport}=createSetupTransports('test',request);
   await expect(transport.readLastRun(context)).rejects.toThrow('Pick the wallet you\'re adding this network to, then continue. Nothing was changed.');
+ });
+ it('gives up on a silent read of the saved setup after the usual limit',async()=>{
+  vi.useFakeTimers();
+  try{
+   const request=vi.fn((_path:string,_init?:RequestInit)=>new Promise<Response>(()=>{})),{transport}=createSetupTransports('test',request as never);
+   let ended:unknown;void transport.recoverBatch(context).catch(e=>{ended=e;});
+   await vi.advanceTimersByTimeAsync(READ_LIMIT_MS-1);expect(ended).toBeUndefined();
+   await vi.advanceTimersByTimeAsync(1);expect(noAnswer(ended)).toBe(true);expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  }finally{vi.useRealTimers();}
+ });
+ it('stops waiting for a protection plan here and in Settings, and cuts the request only much later',async()=>{
+  vi.useFakeTimers();
+  try{
+   const cuts=(m:ReturnType<typeof silent>)=>m.mock.calls.map(c=>c[1]?.signal?.aborted);
+   const silent=()=>vi.fn((_path:string,init?:RequestInit)=>new Promise<Response>((_ok,no)=>init?.signal?.addEventListener('abort',()=>no(init.signal!.reason))));
+   const request=silent(),page=silent();vi.stubGlobal('fetch',page);
+   let setup:unknown,settings:unknown,fresh:unknown;
+   void createSetupTransports('test',request as never).protection.plan(context).catch(e=>{setup=e;});
+   void consoleCall('get_protection_plan',{safe:'other'}).catch(e=>{settings=e;});
+   void consoleCall('get_funding_plan',{refresh:true}).catch(e=>{fresh=e;});
+   await vi.advanceTimersByTimeAsync(30_000);expect(setup).toBeInstanceOf(OrbitSilent);expect(settings).toBeUndefined();
+   await vi.advanceTimersByTimeAsync(PATIENT_WAIT_MS-30_000);expect(settings).toBeInstanceOf(OrbitSilent);
+   expect([...cuts(request),cuts(page)[0]]).toEqual([false,false]);
+   await vi.advanceTimersByTimeAsync(PATIENT_CUT_MS);expect([...cuts(request),cuts(page)[0]]).toEqual([true,true]);
+   expect(page.mock.calls[1][1]?.signal).toBeUndefined();expect(fresh).toBeUndefined();
+  }finally{vi.unstubAllGlobals();vi.useRealTimers();}
  });
  it('sends nested guarded scope and authenticates no-store reads; rejects foreign responses',async()=>{
   const request=vi.fn().mockResolvedValue(answer({chain:'mainnet',exists:false,setup_scope:scope}));

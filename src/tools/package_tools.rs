@@ -210,7 +210,7 @@ impl Service {
         crate::packages::manifest_tokens::tokens(m, |chain_id, address| {
             let store = store.as_ref()?;
             let mut names = keys.get(&chain_id).cloned().unwrap_or_default();
-            names.extend(crate::kit_chain::by_id(chain_id).map(|c| c.key.to_string()));
+            names.extend(crate::kit_chain::network_by_id(chain_id).map(|c| c.key.to_string()));
             names
                 .iter()
                 .find_map(|chain| store.get_token_meta(chain, address).ok().flatten()?.0)
@@ -266,7 +266,7 @@ impl Service {
                 .keys()
                 .find(|name| crate::chain::chain_id_for(name) == Some(chain_id))
                 .cloned();
-            let reference = crate::kit_chain::by_id(chain_id).map(|c| c.key.to_string());
+            let reference = crate::kit_chain::network_by_id(chain_id).map(|c| c.key.to_string());
             // Cached under the network's own key when Orbit knows it (the
             // key `package_tokens` asks first), else the configured name.
             let Some(cache_key) = reference.clone().or_else(|| configured.clone()) else {

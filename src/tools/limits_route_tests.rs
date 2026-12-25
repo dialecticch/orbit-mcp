@@ -198,6 +198,7 @@ async fn s2_qwen_limits_owed_and_unanswered_read_the_same_everywhere() {
         prereq["module_wait"]["chosen_seconds"].is_null(),
         "{prereq}"
     );
+    assert_eq!(prereq["module_wait"]["can_save"], true);
     assert_eq!(
         prereq["module_wait"]["question"],
         crate::setup::cooldowns::QUESTION

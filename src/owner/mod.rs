@@ -24,6 +24,8 @@ pub mod hyperliquid_signer;
 pub mod module_last_good;
 pub mod module_settings;
 #[cfg(feature = "write")]
+pub mod needs_not_carried_out;
+#[cfg(feature = "write")]
 pub mod needs_sources;
 #[cfg(feature = "write")]
 pub mod needs_you;
@@ -63,7 +65,7 @@ pub mod stop_for_good;
 #[cfg(feature = "write")]
 pub mod stop_for_good_route;
 pub mod subscription_checkout;
-mod version_check;
+pub(crate) mod version_check;
 
 use std::sync::Arc;
 
@@ -658,7 +660,7 @@ fn stored_feed_tokens(
     chain_id: u64,
     feeds: &std::collections::BTreeMap<alloy::primitives::Address, module_settings::FeedRoute>,
 ) -> Vec<crate::packages::manifest_tokens::PackageToken> {
-    let reference = crate::kit_chain::by_id(chain_id).map(|c| c.key.to_string());
+    let reference = crate::kit_chain::network_by_id(chain_id).map(|c| c.key.to_string());
     feeds
         .iter()
         .filter(|(_, route)| route.registered)
@@ -1858,7 +1860,7 @@ async fn verify_limits_signature(
                 return Err(G1ActivationRefusal::Forbidden(serde_json::json!({
                     "approved": false,
                     "error": "owner_signature_invalid",
-                    "explanation": e.to_string(),
+                    "explanation": owner_pin_gate::with_way_out(&ctx, &authorizing, e.to_string()),
                     "note": "a G1 document is signed over its OWN domain — a signature made for a per-chain mandate over the same bytes will not verify here",
                 })));
             }
@@ -1969,7 +1971,15 @@ pub(crate) async fn verify_setup_approval_signature(
         .await
         .map_err(|e| match e {
             Error::Rpc(_) => refused(crate::onboard::setup_approval::NETWORK_UNREADABLE, false),
-            _ => refused(crate::onboard::setup_approval::SIGNATURE_INVALID, true),
+            // Which Safe is checked first depends on the names, so this refusal names the way out too.
+            _ => {
+                let r = crate::onboard::setup_approval::SIGNATURE_INVALID;
+                G1ActivationRefusal::Forbidden(serde_json::json!({
+                    "approved": false,
+                    "error": r.code,
+                    "explanation": owner_pin_gate::with_way_out(ctx, first, r.message.into()),
+                }))
+            }
         })?;
         let others: Vec<String> = configured[1..].to_vec();
         if let Err(refusal) = require_signer_owns_every_governed_safe(
@@ -2469,7 +2479,16 @@ async fn require_signer_owns_every_governed_safe_within(
     }
     // A readable Safe that proves the signer is not an owner is the
     // signature's fault (403, charged) and outranks an unreadable one.
-    signer_owns_every_safe(signer, &owner_sets, purpose).map_err(OwnerCheckRefusal::NotOwner)?;
+    signer_owns_every_safe(signer, &owner_sets, purpose).map_err(|words| {
+        OwnerCheckRefusal::NotOwner(
+            owner_sets
+                .iter()
+                .filter(|(_, owners)| !owners.contains(&signer))
+                .fold(words, |words, (name, _)| {
+                    owner_pin_gate::with_way_out(ctx, name, words)
+                }),
+        )
+    })?;
     if let Some((name, refusal)) = untrusted {
         return Err(OwnerCheckRefusal::NotConfirmed(refusal.fields(name)));
     }
@@ -4487,9 +4506,26 @@ async fn console_call(
     let input = body
         .map(|Json(v)| v)
         .unwrap_or_else(|| serde_json::json!({}));
-    console_response(
-        crate::heap_future::on_heap(|| console::console_dispatch(service, resolved, input)).await,
-    )
+    // Handing a network's gas back to Orbit is the owner page's alone: the tool behind this action
+    // doesn't know the field, and a paired browser's calls don't come through here.
+    #[cfg(feature = "write")]
+    if resolved == console::ConsoleAction::GetFundingPlan && input.get("hand_back").is_some() {
+        return match own_page_body(&headers, input) {
+            Ok(args) => plan_answer(
+                crate::heap_future::on_heap(|| service.hand_back_gas_transfer(args)).await,
+            ),
+            Err(refused) => refused,
+        };
+    }
+    let outcome = if owner_origin_matches(&headers) {
+        crate::heap_future::on_heap(|| {
+            console::console_dispatch_from_page(service, resolved, input)
+        })
+        .await
+    } else {
+        crate::heap_future::on_heap(|| console::console_dispatch(service, resolved, input)).await
+    };
+    console_response(outcome)
 }
 
 /// The console route's answer for one outcome: a refusal keeps its message and data, with the
@@ -5268,6 +5304,65 @@ async fn onboarding_approve_funding_plan(
     }
 }
 
+/// The owner page ends Orbit's own gas transfer to a network, so the person can send it
+/// themselves. Under the console's path, but a route of its own: no agent tool stands behind it,
+/// and a paired browser, which reaches console actions only, never does.
+pub const END_PLAN_GAS_TRANSFER: &str = "/api/console/end_plan_gas_transfer";
+
+/// Owner origin, a readable body and a running service, for the two calls about who sends a
+/// network's gas. The token is checked before.
+#[cfg(feature = "write")]
+fn own_page_body<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    body: serde_json::Value,
+) -> std::result::Result<T, axum::response::Response> {
+    if !owner_origin_matches(headers) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error":"This page couldn't confirm it's yours. Reload it and try again."})),
+        )
+            .into_response());
+    }
+    serde_json::from_value(body).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"This request couldn't be read. Reload the page and try again."})),
+        )
+            .into_response()
+    })
+}
+
+#[cfg(feature = "write")]
+fn plan_answer(
+    answer: std::result::Result<serde_json::Value, crate::tools::funding_plan_tools::PlanRefused>,
+) -> axum::response::Response {
+    console_response(match answer {
+        Ok(v) => console::ConsoleOutcome::Ok(v),
+        Err(e) => console::unwrap_result(Err(e.to_mcp())),
+    })
+}
+
+#[cfg(feature = "write")]
+async fn end_plan_gas_transfer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> axum::response::Response {
+    require_auth!(state, headers);
+    let args = match own_page_body(&headers, body.map(|Json(v)| v).unwrap_or_default()) {
+        Ok(args) => args,
+        Err(refused) => return refused,
+    };
+    let Some(service) = state.service.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":"Orbit isn't ready yet. Try again in a moment."})),
+        )
+            .into_response();
+    };
+    plan_answer(crate::heap_future::on_heap(|| service.end_plan_gas_transfer(args)).await)
+}
+
 /// The owner page's one signature for the spending plan and the limits. Owner token and same
 /// origin, like every setup approval route; the wallet signature over the combined text is what
 /// authorizes, verified again inside activation.
@@ -5444,7 +5539,7 @@ async fn setup_module_cooldown(
         )
             .into_response();
     };
-    if crate::kit_chain::by_id(choice.chain_id).is_none() {
+    if !crate::setup::cooldowns::can_save(choice.chain_id) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error":"Unknown network"})),
@@ -5453,12 +5548,10 @@ async fn setup_module_cooldown(
     }
     let seconds = match module_cooldown_seconds(&choice) {
         Ok(seconds) => seconds,
+        // Both or neither is a mistake of the caller, not a sentence for the person.
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e})),
-            )
-                .into_response();
+            let for_the_person = choice.seconds.is_some() != choice.care_level.is_some();
+            return cooldown_refusal(&e, for_the_person);
         }
     };
     let source = if choice.care_level.is_some() {
@@ -5479,12 +5572,20 @@ async fn setup_module_cooldown(
             }
             Json(saved).into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
+        // Not written: the page says what the person can do next.
+        Err(e) => cooldown_refusal(&e, false),
     }
+}
+
+/// A refused wait. The page shows `data.owner_words`, never `error`; without them it uses its own
+/// sentence.
+#[cfg(feature = "write")]
+fn cooldown_refusal(why: &str, for_the_person: bool) -> axum::response::Response {
+    let mut body = serde_json::json!({"error": why});
+    if for_the_person {
+        body["data"] = serde_json::json!({"owner_words": why});
+    }
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
 /// The page sends either the seconds or the care level, never both; the care level sets the wait
@@ -5492,7 +5593,7 @@ async fn setup_module_cooldown(
 #[cfg(feature = "write")]
 fn module_cooldown_seconds(choice: &ModuleCooldownChoice) -> std::result::Result<u64, String> {
     match (choice.seconds, choice.care_level.as_deref()) {
-        (Some(seconds), None) => Ok(seconds),
+        (Some(seconds), None) => crate::setup::cooldowns::validate(seconds).map(|()| seconds),
         (None, Some(level)) => crate::setup::cooldowns::wait_for_care_level_name(level)
             .ok_or_else(|| "Choose a care level: cautious, balanced or active.".to_string()),
         _ => Err("Send either the wait or the care level.".to_string()),
@@ -5622,7 +5723,9 @@ async fn onboarding_finalize(
         }
         Err(e) => (
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":crate::redact::scrub(&e.message)})),
+            // The code tells the page whether trying again can help.
+            Json(serde_json::json!({"error":crate::redact::scrub(&e.message),
+                "code":e.data.as_ref().map(|d| d["code"].clone())})),
         )
             .into_response(),
     }
@@ -5899,6 +6002,9 @@ pub const ROUTES: &[(&str, &str, Exposure)] = &[
     // too: the body is decoded by rmcp's own `parse_json_object`, so an input-shape refusal is
     // word-identical on both surfaces.
     ("POST", console::CONSOLE_ROUTE, Exposure::TokenGated),
+    // Owner token and same origin; it only ever stops a send.
+    #[cfg(feature = "write")]
+    ("POST", END_PLAN_GAS_TRANSFER, Exposure::TokenGated),
     // GET describes arguments only; it never calls the action.
     ("GET", console::CONSOLE_ROUTE, Exposure::TokenGated),
     // The owner's own update step. Installing a chosen version or going back is refused to the
@@ -6055,6 +6161,13 @@ fn mount(r: Router<AppState>, method: &str, path: &str) -> Router<AppState> {
         ("POST", "/api/console/{action}") => r.route(
             path,
             post(console_call).layer(axum::middleware::from_fn(console_no_store)),
+        ),
+        #[cfg(feature = "write")]
+        ("POST", END_PLAN_GAS_TRANSFER) => r.route(
+            path,
+            post(end_plan_gas_transfer)
+                .layer(axum::extract::DefaultBodyLimit::max(1024))
+                .layer(axum::middleware::from_fn(console_no_store)),
         ),
         ("GET", "/api/console/{action}") => r.route(
             path,
@@ -8342,6 +8455,48 @@ above_daily = "200"
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
     }
 
+    /// The way out is named only for a wallet this Orbit never set up, and only while that step can
+    /// work: not once limits existed.
+    #[tokio::test]
+    async fn the_way_out_is_named_only_for_a_wallet_never_set_up_here_before_any_limits() {
+        use crate::onboard::owner_pin;
+        let (mut ctx, _, global) = ctx_with(South::OtherOwner).await;
+        let state = ctx.settings.state_dir();
+        let other = [Address::repeat_byte(0x77)];
+        // As for a connected wallet: its owners come from the reference connections.
+        std::fs::remove_file(owner_pin::path(&state, 8453, SOUTH)).unwrap();
+        let pin = owner_pin::OwnerPin::new(8453, SOUTH, &other, 1, owner_pin::PinSource::Reference)
+            .unwrap();
+        owner_pin::save_first(&state, "base", &pin).unwrap();
+        let safes = ["north".to_string(), "south".to_string()];
+        let refused = async |ctx: &PipelineCtx| {
+            let r = require_signer_owns_every_governed_safe(
+                ctx,
+                &safes,
+                signer().address(),
+                OwnerCheckFor::Activation,
+            )
+            .await;
+            let (forbidden, v) = r.unwrap_err().body("approved");
+            assert!(forbidden);
+            assert_eq!(v["error"], "signer_not_owner_of_every_safe", "{v}");
+            assert_eq!(v["retryable"], false, "{v}");
+            v["explanation"].as_str().unwrap().to_owned()
+        };
+        let way_out = owner_pin::way_out("south");
+        assert!(!refused(&ctx).await.contains("out of Orbit"), "set up here");
+        ctx.settings.machines.get_mut("south").unwrap().rootfile = None;
+        let words = refused(&ctx).await;
+        assert!(words.ends_with(&way_out), "{words}");
+        assert_eq!(words.matches("out of Orbit").count(), 1, "{words}");
+        let marker = crate::policy::ever_governed::marker_beside(&global);
+        std::fs::write(marker, "first_recorded_unix = 1\n").unwrap();
+        assert!(
+            !refused(&ctx).await.contains("out of Orbit"),
+            "limits existed"
+        );
+    }
+
     /// A wallet that owns one governed Safe but not the other is refused end to end, and no global
     /// mandate is written.
     #[tokio::test]
@@ -8625,6 +8780,10 @@ above_daily = "200"
         assert_eq!(rows[1]["error"], "proposal_not_pending");
     }
 }
+
+#[cfg(all(test, feature = "write"))]
+#[path = "setup_connection_tests.rs"]
+mod setup_connection_tests;
 
 #[cfg(all(test, feature = "write"))]
 #[path = "existing_safe_read_tests.rs"]
@@ -8977,7 +9136,7 @@ mod feed_symbols_tests {
     fn stored_names_are_used_and_unknown_tokens_stay_empty() {
         let store =
             crate::indexer::store::IndexerStore::open(std::path::Path::new(":memory:")).unwrap();
-        let reference = crate::kit_chain::by_id(8453)
+        let reference = crate::kit_chain::network_by_id(8453)
             .expect("a supported network")
             .key;
         let named = Address::repeat_byte(0xab);

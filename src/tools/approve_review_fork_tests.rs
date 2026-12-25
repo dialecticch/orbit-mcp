@@ -126,6 +126,10 @@ struct Fork {
 }
 
 async fn fork_setup() -> Fork {
+    fork_setup_with("mode = \"explicit_approval\"").await
+}
+
+async fn fork_setup_with(review: &str) -> Fork {
     let fork_rpc = std::env::var("ORBIT_E2E_RPC_MAINNET")
         .unwrap_or_else(|_| "https://ethereum-rpc.publicnode.com".to_string());
     let anvil = Anvil::new()
@@ -233,7 +237,8 @@ above_daily = "1000"
 
 [scope]
 allow_debt_positions = false
-"#,
+"#
+        .replace("mode = \"explicit_approval\"", review),
     )
     .unwrap();
     // A live target needs a keystore signer: Orbit's operator key, encrypted.

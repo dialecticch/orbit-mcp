@@ -170,6 +170,14 @@ describe('Overview Needs you and the bell',()=>{
   await act(async()=>view!.root.findAllByType('button').find(b=>text(b)==='Review changes')!.props.onClick());
   expect(onPage).toHaveBeenCalledWith({kind:'open',to:'changes',safe:'base-safe'});
  });
+ it('an action that was not carried out opens Activity, where it can be cleared, from the card and the bell',async()=>{
+  const item={id:'not-carried-out:op1',kind:'notice',title:'A close was not carried out',detail:'The earlier transfer went through instead, so this action was not carried out.',since:T,network:'base',open:'activity',open_safe:null,technical:{operation:'op1'}} as unknown as NeedItem,onPage=vi.fn();
+  await act(async()=>{view=create(<NeedsYouCard server={[item]} page={[]} onPage={onPage} onChanged={vi.fn()}/>);});
+  expect(JSON.stringify(view!.toJSON())).toContain('so this action was not carried out.');
+  await act(async()=>view!.root.findAllByType('button').find(b=>text(b)==='Open Activity')!.props.onClick());
+  bellNeeds([item],[],onPage,vi.fn())[0].onOpen();
+  expect(onPage.mock.calls).toEqual([[{kind:'open',to:'activity',safe:null}],[{kind:'open',to:'activity',safe:null}]]);
+ });
  it('the bell lists every item and each opens what fixes it',()=>{
   const onPage=vi.fn(),onOverview=vi.fn();
   const review={id:'review:x',kind:'review',title:'Swap',since:T,review:{id:'x',mode:'explicit_approval',expires_unix:T+60}} as NeedItem;

@@ -65,6 +65,8 @@ struct PagePlan {
     until_in: i64,
     wrong_tag: bool,
     wrong_session: bool,
+    /// The page starts over instead of sending its login, this many attempts on; 0: it doesn't.
+    leaves: u32,
     pv: &'static str,
 }
 
@@ -75,6 +77,7 @@ impl PagePlan {
             until_in: 7 * 86_400,
             wrong_tag: false,
             wrong_session: false,
+            leaves: 0,
             pv: "[1]",
         }
     }
@@ -173,7 +176,12 @@ impl Fake {
                 let Some(a) = a.as_ref() else { return };
                 page_keys(&self.l, a, body)
             };
-            if let Some((keys, th)) = derived {
+            let leaves = self.plan(attempt).leaves;
+            if derived.is_some() && leaves > 0 {
+                if attempt + leaves <= MAX_ATTEMPTS {
+                    self.hello(attempt + leaves);
+                }
+            } else if let Some((keys, th)) = derived {
                 let now = self.clock.load(Ordering::SeqCst);
                 let login = page_login(&keys, &th, self.plan(attempt), now, &sid, seq + 1);
                 self.page_keys.lock().unwrap().insert(seq + 1, keys);
@@ -415,6 +423,107 @@ async fn a_bad_signature_then_a_good_one_pairs_on_the_second_attempt() {
     );
     assert_eq!(r.fake.page_result(2).unwrap()["code"], "bad_signature");
     assert_eq!(r.fake.page_result(4).unwrap()["t"], "paired");
+}
+
+fn leaving(owner: &PrivateKeySigner) -> PagePlan {
+    PagePlan {
+        leaves: 1,
+        ..PagePlan::good(owner)
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_starts_over_pairs_on_its_next_attempt() {
+    let owner = PrivateKeySigner::random();
+    let r = run(
+        vec![leaving(&owner), PagePlan::good(&owner)],
+        vec![owner.address()],
+    )
+    .await;
+    assert!(
+        matches!(r.outcome, Outcome::Paired { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(r.fake.page_result(4).unwrap()["t"], "paired");
+    // Nothing was said about the login that never came.
+    assert!(!r.fake.o2p.lock().unwrap().contains_key(&2));
+    assert_eq!(r.stored.len(), 1);
+}
+
+#[tokio::test]
+async fn attempts_the_page_left_count_towards_the_three() {
+    let owner = PrivateKeySigner::random();
+    let r = run(vec![leaving(&owner)], vec![owner.address()]).await;
+    assert_eq!(r.outcome, Outcome::NotPaired { last: None });
+    let o2p = r.fake.o2p.lock().unwrap();
+    assert_eq!(o2p.keys().copied().collect::<Vec<_>>(), [1, 3, 5]);
+    assert!(r.stored.is_empty());
+    assert!(r.fake.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn attempts_the_page_skips_are_used_up() {
+    let owner = PrivateKeySigner::random();
+    let to_the_third = PagePlan {
+        leaves: 2,
+        ..PagePlan::good(&owner)
+    };
+    let good = PagePlan::good(&owner);
+    let r = run(
+        vec![to_the_third.clone(), good.clone(), good.clone()],
+        vec![owner.address()],
+    )
+    .await;
+    assert!(
+        matches!(r.outcome, Outcome::Paired { .. }),
+        "{:?}",
+        r.outcome
+    );
+    assert_eq!(r.fake.page_result(6).unwrap()["t"], "paired");
+    let answered = |r: &Run| {
+        r.fake
+            .o2p
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(answered(&r), [1, 5, 6]);
+
+    // Refused on the third: the link is over.
+    let stranger = PagePlan::good(&PrivateKeySigner::random());
+    let r = run(vec![to_the_third, good, stranger], vec![owner.address()]).await;
+    assert_eq!(
+        r.outcome,
+        Outcome::NotPaired {
+            last: Some(Refusal::NotOwner)
+        }
+    );
+    assert_eq!(answered(&r), [1, 5, 6]);
+    assert!(r.stored.is_empty());
+    assert!(r.fake.closed.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_wrong_tag_after_starting_over_still_ends_the_link() {
+    let owner = PrivateKeySigner::random();
+    let mut bad = PagePlan::good(&owner);
+    bad.wrong_tag = true;
+    let r = run(
+        vec![leaving(&owner), bad, PagePlan::good(&owner)],
+        vec![owner.address()],
+    )
+    .await;
+    assert_eq!(
+        r.outcome,
+        Outcome::NotPaired {
+            last: Some(Refusal::BadTag)
+        }
+    );
+    assert!(!r.fake.o2p.lock().unwrap().contains_key(&5));
+    assert!(r.stored.is_empty());
 }
 
 #[tokio::test]

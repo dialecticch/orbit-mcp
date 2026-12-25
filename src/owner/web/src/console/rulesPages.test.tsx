@@ -63,7 +63,6 @@ describe('Rules model',()=>{
  });
 });
 
-
 const snapshot=(scope:SafeScope,swap:string,wait='30'):ControlSnapshot=>({machine:scope.safe,chain:scope.chain,chain_id:scope.chainId,safe:scope.address,module:MOD,block:1,inventory_complete:true,inventory_note:'',
  state:{root:'0x',mode:2,accounting_currency:'0x'+'0'.repeat(40),feeds:{a:{},b:{}} as never,feed_thresholds_seconds:{},swappers:{s:{}} as never,module_code_hash:'0x',owners:[],threshold:'1',
   controls:{values:{swap_loss_bps:swap,position_increase_loss_bps:'50',position_decrease_loss_bps:'100',swap_cooldown_seconds:'30',instruction_cooldown_seconds:wait,bridge_cooldown_seconds:'0'},bridge_loss_bps:{},bridge_recipients:[{destination_chain_id:'1',recipient:eth.address,allowed:true}]}}});

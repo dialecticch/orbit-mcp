@@ -10,7 +10,7 @@ let view:ReactTestRenderer;
 beforeEach(()=>vi.useFakeTimers());
 afterEach(()=>{act(()=>view?.unmount());vi.useRealTimers();vi.mocked(consoleCall).mockReset();});
 const identity={safe:'base-safe',expected_safe:'0x'+'1'.repeat(40),expected_chain_id:8453};
-const ready={scope:{chain:'base'},revision:'r1',available:true,route:'operator_native',lastEnable:'none',plain:{amount:'0.000751 ETH',estimatedFee:'0.00001 ETH'}};
+const ready={scope:{chain:'base',safe:'base-safe',chainId:8453,address:'0x'+'1'.repeat(40)},revision:'r1',available:true,route:'operator_native',lastEnable:'none',plain:{amount:'0.000751 ETH',estimatedFee:'0.00001 ETH'}};
 const open=(transfer_state?:unknown,more:object={})=>({...ready,available:false,lastEnable:'pending',transactionHash:'0x'+'a'.repeat(64),...(transfer_state===undefined?{}:{transfer_state}),...more});
 const text=()=>JSON.stringify(view.toJSON());
 const buttons=(label:string)=>view.root.findAllByType('button').filter(b=>[b.props.children].flat().join('')===label);
@@ -24,7 +24,7 @@ const press=async(label='Check again')=>{await act(async()=>{buttons(label)[0].p
 describe('what Settings says about an open payment',()=>{
  it('the network doesn’t know it',async()=>{await mount(open('not_on_network'));
   for(const said of [NOT_ON_YET_TITLE,NOT_SENT_LINE,NOT_SENT_HINT])expect(text()).toContain(said);
-  for(const never of ['on their way','higher network fee','Approve the top-up',SEE_TRANSFER])expect(text()).not.toContain(never);});
+  for(const never of ['on their way','higher network fee','Approve and send',SEE_TRANSFER])expect(text()).not.toContain(never);});
  it('the network has it',async()=>{await mount(open('on_network'));
   for(const said of [PENDING_TRANSFER_LINE,RESEND_HINT,SEE_TRANSFER])expect(text()).toContain(said);
   expect(text()).not.toContain(NOT_ON_YET_TITLE);});

@@ -2130,7 +2130,8 @@ async fn orders_orbit_did_not_place_are_never_swept() {
 
 /// Nothing this flow persisted can stand in for a check. It reads no ledger row, no flag of its
 /// own and no cached position or book. The one record it reads back is the placement record,
-/// and only to narrow what the close cleanup may cancel.
+/// and only to narrow what the close cleanup may cancel, and to keep an entry about an open order
+/// open (`nothing_older_open`).
 #[test]
 fn the_flow_never_reads_back_what_it_recorded() {
     let source = include_str!("protective_orders.rs");
@@ -2157,9 +2158,13 @@ fn the_flow_never_reads_back_what_it_recorded() {
         1,
         "one write, no reads"
     );
-    // registry_read: its definition, its use inside registry_add, and the
-    // close cleanup. Nowhere else.
-    assert_eq!(production.matches("registry_read(").count(), 3);
+    // registry_read, each place by name. Add one only with its reason here:
+    // 1. its definition;
+    // 2. registry_add, which adds to what is there;
+    // 3. the close cleanup, to narrow what it may cancel;
+    // 4. settle_checked_leftovers, to keep an entry open while an order from its time may be. The
+    //    open orders themselves are read from the venue, and an empty record settles nothing.
+    assert_eq!(production.matches("registry_read(").count(), 4);
 }
 
 // ── used previews, lock map ───────────────────────────────────────────────────

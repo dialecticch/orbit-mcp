@@ -54,6 +54,8 @@ pub struct PinnedReadError {
     /// timeout, a rate limit): the provider's nodes could not serve the read just now. Never set
     /// for a difference from the reference or a missing reference.
     pub node_side: bool,
+    /// Both connections answered at the same block, and differently.
+    pub differs: bool,
 }
 
 impl std::fmt::Display for PinnedReadError {
@@ -285,6 +287,10 @@ pub fn follows_the_market(to: Address) -> bool {
     [MARK_PRICE, ORACLE_PRICE, SPOT_PRICE, MARGIN_SUMMARY].contains(&to)
 }
 
+/// L1Read `position2`: one account's position in one market.
+pub const POSITION: Address =
+    alloy::primitives::address!("0000000000000000000000000000000000000813");
+
 /// A usable answer to one of the [`follows_the_market`] reads: a price above zero, or a whole
 /// account summary.
 pub fn market_answer_is_valid(to: Address, bytes: &[u8]) -> bool {
@@ -456,18 +462,34 @@ pub async fn pinned_price(
         pause: SECOND_PASS_PAUSE,
         budget: SECOND_PASS_BUDGET,
     };
-    let (ours, theirs) = pinned_pair_timed(ep, to, input, block, Some(pass)).await?;
+    let (ours, theirs) = pinned_pair_timed(ep, to, input, block, Some(pass), false).await?;
     let read = |bytes: &Bytes| {
         price_in(bytes).ok_or_else(|| PinnedReadError {
             to,
             block,
             attempts: vec!["the price is zero or unreadable".into()],
             node_side: false,
+            differs: false,
         })
     };
     let ours = read(&ours)?;
     let theirs = theirs.as_ref().map_or(Ok(ours), read)?;
     Ok((ours.min(theirs), ours.max(theirs)))
+}
+
+/// The answers to one [`POSITION`] read, for a close only: the configured connection's and, where
+/// the reference's differs, that one too. A fill between the two reads can make honest connections
+/// differ, and a close must not wait on that. Every other caller compares the read exactly.
+pub async fn position_for_a_close(
+    ep: &PinnedEndpoints<'_>,
+    input: Bytes,
+    block: u64,
+) -> Result<(Bytes, Option<Bytes>), PinnedReadError> {
+    let pass = SecondPass {
+        pause: SECOND_PASS_PAUSE,
+        budget: SECOND_PASS_BUDGET,
+    };
+    pinned_pair_timed(ep, POSITION, input, block, Some(pass), true).await
 }
 
 /// One read at `block` on the primary, then every configured endpoint, with no reference
@@ -527,8 +549,9 @@ async fn pinned_call_timed(
         block,
         attempts: vec![why.into()],
         node_side: false,
+        differs: false,
     };
-    match pinned_pair_timed(ep, to, input, block, second_pass).await? {
+    match pinned_pair_timed(ep, to, input, block, second_pass, false).await? {
         (ours, None) => Ok(ours),
         // Every account summary read goes through here, so each one gets the stricter figures.
         (ours, Some(theirs)) if to == MARGIN_SUMMARY => {
@@ -540,20 +563,22 @@ async fn pinned_call_timed(
     }
 }
 
-/// The configured connection's answer and, for a [`follows_the_market`] read the reference answered
-/// differently, the reference's.
+/// The configured connection's answer and, for a [`follows_the_market`] read (or with `keep_both`)
+/// the reference answered differently, the reference's.
 async fn pinned_pair_timed(
     ep: &PinnedEndpoints<'_>,
     to: Address,
     input: Bytes,
     block: u64,
     second_pass: Option<SecondPass>,
+    keep_both: bool,
 ) -> Result<(Bytes, Option<Bytes>), PinnedReadError> {
     let refuse = |why: &str| PinnedReadError {
         to,
         block,
         attempts: vec![why.to_string()],
         node_side: false,
+        differs: false,
     };
     // A confirming task without its reference refuses whatever the read says, so it refuses before
     // reading (no second pass).
@@ -586,8 +611,8 @@ async fn pinned_pair_timed(
             Ok((bytes, None))
         }
         // Neither agreed nor contradicted: both answers go on to the caller.
-        Ok(Ok(bytes)) if !bytes.is_empty() && follows_the_market(to) => {
-            tracing::info!(%to, block, ours = %got, reference = %bytes, "two answers to a read that follows the market; the stricter one counts");
+        Ok(Ok(bytes)) if !bytes.is_empty() && (keep_both || follows_the_market(to)) => {
+            tracing::info!(%to, block, ours = %got, reference = %bytes, "two answers to one read; the stricter one counts");
             Ok((got, Some(bytes)))
         }
         // `0x` is a node that does not serve this read (as above): no answer.
@@ -599,7 +624,10 @@ async fn pinned_pair_timed(
                 ),
                 core_fact(to, &input_key),
             );
-            Err(refuse("differs from Orbit's reference connection"))
+            Err(PinnedReadError {
+                differs: true,
+                ..refuse("differs from Orbit's reference connection")
+            })
         }
         _ => {
             tracing::debug!(%to, block, "the reference did not answer a pinned read; unconfirmed");
@@ -632,6 +660,7 @@ async fn pinned_call_unconfirmed(
             to,
             block,
             node_side: false,
+            differs: false,
             attempts: words(first).collect(),
         });
     };
@@ -653,6 +682,7 @@ async fn pinned_call_unconfirmed(
         block,
         attempts: words(first).chain(words(second)).collect(),
         node_side,
+        differs: false,
     })
 }
 
@@ -733,8 +763,8 @@ async fn one_pass(
 /// is:
 /// - `ok`: it served the pinned read for a past block;
 /// - `not_served`: it answered as a node that can't run the read at that
-///   block (out of gas, an empty answer): the fault where orders are refused
-///   while reads at `latest` work;
+///   block (out of gas, an empty answer): the fault where a pinned read moves on to
+///   the next connection, and orders are refused when none can;
 /// - `not_tested_yet`: it answered, but the block was its own newest, so a
 ///   past block was not tested;
 /// - `failed`: anything else (no answer, an error, behind the block).
@@ -750,10 +780,15 @@ pub struct EndpointProbe {
     pub note: Option<&'static str>,
 }
 
-/// The user-facing words for an endpoint that can't serve the order path's pinned read.
-pub const NOT_SERVED_NOTE: &str = "This connection didn't read Hyperliquid account data for a \
-     past block, which is how orders are checked. While that lasts, orders through it are \
-     refused. Use a connection that can.";
+/// The words for an endpoint that can't serve the order path's pinned read, by what the others
+/// answered: a pinned read asks each connection in turn, so one that works is enough.
+pub const OTHER_WORKS_NOTE: &str = "This connection can't answer right now. Orbit uses your other \
+     connection instead, so orders still go through it. If this lasts, replace this connection.";
+pub const OTHER_UNTESTED_NOTE: &str = "This connection can't answer right now, and your other \
+     connection isn't fully tested yet. Check again in a moment.";
+pub const NONE_WORKS: &str = "None of your connections can answer right now, so Orbit can't place \
+     orders until one can. That includes most orders that close a position. If this lasts, replace a \
+     connection.";
 const NOT_TESTED_NOTE: &str = "This connection answered at its own newest block, so reading a \
      past block wasn't tested yet. Check again in a moment.";
 const FAILED_NOTE: &str = "This connection didn't answer the check just now.";
@@ -787,12 +822,16 @@ pub async fn probe_endpoints(
         .map_err(|e| crate::redact::no_urls(&e))?
         .block;
     let (to, input) = order_read(account);
-    let rows = futures::future::join_all(
+    let mut rows = futures::future::join_all(
         urls.iter()
             .enumerate()
             .map(|(i, url)| probe_one(i + 1, url, to, &input, block)),
     )
     .await;
+    let note = not_served_note(&rows);
+    for row in rows.iter_mut().filter(|r| r.status == "not_served") {
+        row.note = Some(note);
+    }
     Ok((block, rows))
 }
 
@@ -852,7 +891,8 @@ async fn probe_one(
                             || w.contains("empty answer"))
                 });
             if served_nothing {
-                row("not_served", Some(words), Some(NOT_SERVED_NOTE))
+                // The note depends on the other rows: `probe_endpoints` adds it.
+                row("not_served", Some(words), None)
             } else {
                 row("failed", Some(words), Some(FAILED_NOTE))
             }
@@ -889,31 +929,38 @@ pub fn probe_body(block: u64, rows: Vec<EndpointProbe>) -> serde_json::Value {
         .filter(|r| r.status == "not_served")
         .map(|r| r.endpoint)
         .collect();
+    let note = (!not_served.is_empty()).then(|| not_served_sentence(&not_served, &rows));
     let mut body = json!({"block": block, "endpoints": rows});
-    if !not_served.is_empty() {
+    if let Some(note) = note {
         body["not_served"] = json!(not_served);
-        body["note"] = json!(not_served_sentence(&not_served));
+        body["note"] = json!(note);
     }
     body
 }
 
-/// The plain sentence for the connections (1-based places) that can't serve
-/// the order path's pinned read.
-pub fn not_served_sentence(places: &[usize]) -> String {
-    let which = match places {
-        [one] => format!("Connection {one} doesn't"),
-        many => format!(
-            "Connections {} don't",
-            many.iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    };
-    format!(
-        "{which} read Hyperliquid account data for past blocks, which is how orders are \
-         checked, so orders through it are refused. Use a connection that can."
-    )
+/// The note for an endpoint that isn't served, from every row of the same check.
+fn not_served_note(rows: &[EndpointProbe]) -> &'static str {
+    let any = |status| rows.iter().any(|r| r.status == status);
+    if any("ok") {
+        OTHER_WORKS_NOTE
+    } else if any("not_tested_yet") {
+        OTHER_UNTESTED_NOTE
+    } else {
+        NONE_WORKS
+    }
+}
+
+/// The same for the whole list, naming the connections (1-based places) that aren't served.
+fn not_served_sentence(places: &[usize], rows: &[EndpointProbe]) -> String {
+    let note = not_served_note(rows);
+    let list = places
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let many = if places.len() == 1 { "" } else { "s" };
+    note.replace("This connection", &format!("Connection{many} {list}"))
+        .replace("this connection", &format!("connection{many} {list}"))
 }
 
 #[cfg(test)]
@@ -1199,7 +1246,7 @@ pub(crate) mod tests {
         );
         assert_eq!(rows[0].status, "not_served", "{rows:?}");
         assert!(!rows[0].ok);
-        assert_eq!(rows[0].note, Some(NOT_SERVED_NOTE));
+        assert_eq!(rows[0].note, Some(OTHER_WORKS_NOTE));
         assert!(
             rows[0].error.as_deref().unwrap().contains("out of gas"),
             "{rows:?}"
@@ -1255,6 +1302,57 @@ pub(crate) mod tests {
         s1.abort();
     }
 
+    /// What is said about a connection that isn't served follows from the others, and is what a
+    /// pinned read over the same list then does.
+    #[tokio::test]
+    async fn the_note_says_what_an_order_does_with_the_other_connections() {
+        for (second, note, served) in [
+            (Some((100, false)), OTHER_WORKS_NOTE, true),
+            (Some((98, false)), OTHER_UNTESTED_NOTE, true),
+            (Some((100, true)), NONE_WORKS, false),
+            (None, NONE_WORKS, false),
+        ] {
+            let (reference, _, r) = hl_rpc(98, false).await;
+            crate::onboard::reference_rpc::set_test_references(vec![reference]);
+            let (latest_only, _, s1) = hl_rpc(100, true).await;
+            let mut urls = vec![latest_only];
+            let mut servers = vec![r, s1];
+            if let Some((head, only_latest)) = second {
+                let (url, _, server) = hl_rpc(head, only_latest).await;
+                urls.push(url);
+                servers.push(server);
+            }
+            let primary = crate::chain::provider_from_endpoints(&urls[..1], "test").unwrap();
+            let safe = Address::repeat_byte(0x5a);
+            let (block, rows) = probe_endpoints(&primary, "hyperevm", &urls, Some(safe))
+                .await
+                .unwrap();
+            assert_eq!(rows[0].status, "not_served", "{rows:?}");
+            assert_eq!(rows[0].note, Some(note), "{rows:?}");
+            let ep = PinnedEndpoints {
+                primary: &primary,
+                urls: &urls,
+                cooldown_dir: None,
+            };
+            let (to, input) = order_read(Some(safe));
+            let read = pinned_call_single_pass(&ep, to, input, block).await;
+            assert_eq!(read.is_ok(), served, "{read:?}");
+            let body = probe_body(block, rows);
+            let said = body["note"].as_str().unwrap();
+            assert_eq!(
+                said.contains("orders still go through"),
+                note == OTHER_WORKS_NOTE
+            );
+            assert_eq!(
+                said.contains("can't place orders until one can"),
+                !served,
+                "{said}"
+            );
+            crate::onboard::reference_rpc::set_test_references(vec![]);
+            servers.iter().for_each(|s| s.abort());
+        }
+    }
+
     #[tokio::test]
     async fn a_list_check_names_the_connection_that_cant_serve_orders() {
         let (reference, _, r) = hl_rpc(98, false).await;
@@ -1270,9 +1368,10 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(body["not_served"], json!([2]), "{body}");
         let note = body["note"].as_str().unwrap();
-        assert!(
-            note.starts_with("Connection 2 doesn't read Hyperliquid account data"),
-            "{note}"
+        assert_eq!(
+            note,
+            "Connection 2 can't answer right now. Orbit uses your other connection instead, so \
+             orders still go through it. If this lasts, replace connection 2."
         );
         assert!(
             !body.to_string().contains("127.0.0.1"),

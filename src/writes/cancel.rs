@@ -1,10 +1,12 @@
-//! Cancels a send whose outcome Orbit cannot establish. Offered only where reconcile has concluded a human is needed and the row carries the saved slot (operator + nonce); run only with the user's approval quoted from the chat.
-//! It sends an empty transfer from the operator to itself at that slot, paid in operator gas; no owner signature is involved.
+//! Cancels a send that is stuck: one whose outcome Orbit cannot establish (`manual_check_required`, no hash known), or one with a known hash that no block has taken. The row carries the saved slot (operator + nonce).
+//! It runs only on the user's answer to a question that names this very send ([`question`]), and sends an empty transfer from the operator to itself at that slot, paid in operator gas; no owner signature is involved.
 //!
 //! Fee: the higher of the network's current estimate and any fee recorded for the original send or an earlier cancel, plus 12.5%, above the 10% replacement step most nodes require. If that still does not outbid the waiting send, the user is told it is still waiting.
 //!
 //! Every cancel hash is kept on the row (`cancel_attempts`, oldest first) and each is checked for a receipt before a new cancel is signed, after a send error and while waiting: any of them mining proves the slot is ours.
 //! Once both send locks are held the row is read again, and the chain's `latest`/`pending` counts decide whether the slot is still open. An outcome is written only over the row it was decided on.
+//!
+//! A mined cancel closes nothing by itself: `cancel_follow` closes the row and releases its amount once the cancel is final on two connections, also after a restart.
 use alloy::{
     eips::Encodable2718,
     network::TransactionBuilder,
@@ -16,11 +18,14 @@ use alloy::{
 use crate::{
     indexer::store::OperationRow,
     pipeline::PipelineCtx,
-    reliability::{BroadcastProbe, parse_broadcast_probe, settle_reservation, status as st},
+    reliability::{BroadcastProbe, first_send, parse_broadcast_probe, status as st},
     safety::audit_log::AuditOutcome,
+    writes::{
+        cancel_follow::{self, Seen, is_open},
+        sent_words,
+    },
 };
 
-const CANCELLED_REASON: &str = "Cancelled with your approval: Orbit sent an empty transfer to its own wallet in the original's place, so the original can no longer go through.";
 const SLOT_USED: &str = "Another transaction already went out in the original's place. Check whether the original action happened before trying it again, so it does not happen twice.";
 const STILL_WAITING: &str = "The earlier send is still waiting with a higher fee, so it can't be replaced right now. It may still go through; check again in a few minutes.";
 const NO_FUNDS: &str = "Orbit's wallet doesn't have enough to pay the network fee for the cancel, so it was not sent. Add a little gas to Orbit's wallet and try again.";
@@ -33,14 +38,75 @@ const NOT_OFFERED: &str = "This operation is not one Orbit can cancel: Orbit is 
 const RECEIPT_POLLS: u32 = 24;
 const RECEIPT_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Offered only where reconcile has finished (`manual_check_required`), no
-/// hash was ever learned, the row carries its saved slot, and it was a live
-/// send.
+const ORIGINAL_WENT_THROUGH: &str = "The network took the original before a cancel could be sent. Nothing was sent. Orbit is recording its result; read it again shortly.";
+/// The same once the cancel had been handed to the network.
+const CANCEL_TOO_LATE: &str = "The network took the original first, so the cancel did nothing. Orbit is recording the original's result; read it again shortly.";
+const TRANSFER_MINED: &str = "This transfer has already left the wallet, or its place is used, so it can't be cancelled. Nothing was sent. Orbit keeps following it.";
+const TRANSFER_UNCHECKED: &str = "Orbit couldn't check on two connections that this transfer hasn't left the wallet. Nothing was sent; try again shortly.";
+const NOT_NAMED: &str = "The question put to the user has to contain Orbit's `cancel_question` for this send, word for word. Nothing was sent. Read it from list_incomplete_operations, ask the user, then pass the question as asked and their answer.";
+const OTHER_SEND: &str = "This operation has another transaction now than the one the user was asked about. Nothing was sent. Read it again from list_incomplete_operations and ask again.";
+
+/// A live send that may still be waiting: either nobody knows its hash and reconcile has finished
+/// (`manual_check_required`), or its hash is known and Orbit saw its number unused in every block
+/// (`cancel_follow`). Payments to the protection wallet have no such row and never qualify.
 pub(crate) fn eligible(op: &OperationRow) -> Option<BroadcastProbe> {
-    if op.status != st::MANUAL_CHECK_REQUIRED || op.tx_hash.is_some() {
+    let stuck = if op.tx_hash.is_none() {
+        op.status == st::MANUAL_CHECK_REQUIRED
+    } else {
+        is_open(&op.status) && cancel_follow::is_unmined(&op.detail_json)
+    };
+    if !stuck || !matches!(op.kind.as_str(), "execute" | "swap" | "bridge") {
         return None;
     }
     parse_broadcast_probe(&op.detail_json).filter(|p| p.target != "dev")
+}
+
+/// Orbit's sentence that names this one send. The question the user answers contains it word for
+/// word, so a bare "yes" can only mean this send.
+pub(crate) fn question(op: &OperationRow, probe: &BroadcastProbe) -> String {
+    let detail = detail_of(op);
+    let what = sent_words::describe(&detail);
+    let stays = if detail["broadcast_probe"][sent_words::REDUCES] == true {
+        " If the cancel works, this action won't happen, and whatever it was meant to close, repay or protect stays as it is."
+    } else {
+        ""
+    };
+    format!(
+        "Cancel this waiting action on {} (operation {}): {what}? This costs a small network fee. The action can still go through first.{stays}",
+        probe.chain, op.id
+    )
+}
+
+/// The hash the user's answer is tied to: the send as last signed, where one is known.
+pub(crate) fn send_hash(op: &OperationRow) -> Option<B256> {
+    op.tx_hash
+        .as_deref()
+        .and_then(|h| h.parse().ok())
+        .or_else(|| first_send::all_hashes(op).last().copied())
+}
+
+/// What the user was asked and what they said.
+pub struct Approval<'a> {
+    pub question: &'a str,
+    pub answer: &'a str,
+    pub tx_hash: Option<&'a str>,
+}
+
+impl Approval<'_> {
+    /// Whether it is about this send, as the row stands now.
+    fn covers(&self, op: &OperationRow, probe: &BroadcastProbe) -> Result<(), String> {
+        if !self.question.contains(&question(op, probe)) {
+            return Err(NOT_NAMED.into());
+        }
+        let asked = match self.tx_hash.map(str::trim) {
+            Some(hash) => Some(hash.parse::<B256>().map_err(|_| OTHER_SEND)?),
+            None => None,
+        };
+        if asked != send_hash(op) {
+            return Err(OTHER_SEND.into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -94,7 +160,11 @@ fn bump(fee: u128) -> u128 {
 
 /// max(network fee, every fee recorded on the row) + 12.5%. A recorded legacy
 /// `gas_price` is both that send's cap and its tip. The tip never exceeds the cap.
-fn replacement_fees(network: Fees, detail: &serde_json::Value) -> Fees {
+fn replacement_fees(
+    network: Fees,
+    detail: &serde_json::Value,
+    shown: &[serde_json::Value],
+) -> Fees {
     let (mut max_fee, mut priority) = (network.max_fee, network.priority);
     let mut recorded: Vec<&serde_json::Value> = ["/gas", "/gas/protection_budget"]
         .iter()
@@ -103,6 +173,7 @@ fn replacement_fees(network: Fees, detail: &serde_json::Value) -> Fees {
     if let Some(list) = detail.get("cancel_attempts").and_then(|v| v.as_array()) {
         recorded.extend(list);
     }
+    recorded.extend(shown);
     for obj in recorded {
         if let Some(price) = obj.get("gas_price").and_then(fee_value) {
             max_fee = max_fee.max(price);
@@ -127,7 +198,8 @@ fn detail_of(row: &OperationRow) -> serde_json::Value {
 }
 
 /// Every cancel hash saved on the row, oldest first.
-fn saved_cancels(detail: &serde_json::Value) -> Vec<B256> {
+pub(super) fn saved_cancels(detail_json: &str) -> Vec<B256> {
+    let detail: serde_json::Value = serde_json::from_str(detail_json).unwrap_or_default();
     detail
         .get("cancel_attempts")
         .and_then(|v| v.as_array())
@@ -153,7 +225,7 @@ async fn mined_cancel<P: Provider>(
     op_id: &str,
 ) -> Result<Option<B256>, ()> {
     let row = read_row(ctx, op_id).map_err(|_| ())?;
-    for hash in saved_cancels(&detail_of(&row)) {
+    for hash in saved_cancels(&row.detail_json) {
         match provider.get_transaction_receipt(hash).await {
             Ok(Some(_)) => return Ok(Some(hash)),
             Ok(None) => {}
@@ -163,64 +235,63 @@ async fn mined_cancel<P: Provider>(
     Ok(None)
 }
 
-/// Write an outcome, but only over the row it was decided on: the row must
-/// still be an open, hash-less `manual_check_required`, and anything other
-/// than `cancelled` (which a receipt proves whoever sent it) must belong to
-/// the newest saved cancel (`ours`). A closed or attested row is never
-/// touched and its hold never settled. The attempt is always appended, so
-/// the history keeps every call. Returns whether the row was written.
+/// Whether the send itself is mined, by any hash Orbit knows for it. Noted on a row still open, for
+/// the ordinary pass to record its result.
+async fn original_mined(provider: &impl Provider, ctx: &PipelineCtx, op_id: &str) -> bool {
+    let Ok(row) = read_row(ctx, op_id) else {
+        return false;
+    };
+    let Ok(Some(landed)) = first_send::mined_among(provider, &first_send::all_hashes(&row)).await
+    else {
+        return false;
+    };
+    if is_open(&row.status) {
+        let now = chrono::Utc::now().timestamp();
+        let _ = cancel_follow::note(&ctx.indexer, &row, &Seen::Original(landed), now);
+    }
+    true
+}
+
+/// Notes how the newest cancel stands (`ours`), only over the row as it is now and only while it is
+/// open. The status stays: closing the row is `cancel_follow`'s. The attempt is always appended,
+/// so the history keeps every call. Returns whether the row was written.
 fn record_outcome(
     ctx: &PipelineCtx,
     op_id: &str,
     ours: Option<B256>,
-    status: &str,
     reason: &str,
     outcome: &str,
 ) -> bool {
     let now = chrono::Utc::now().timestamp();
     let g = ctx.indexer.lock().unwrap();
-    let written = match g.get_operation(op_id) {
-        Ok(Some(mut row)) => {
-            let mut detail = detail_of(&row);
-            let saved = saved_cancels(&detail);
-            let open = row.status == st::MANUAL_CHECK_REQUIRED && row.tx_hash.is_none();
-            let current = ours.is_none_or(|h| saved.last() == Some(&h));
-            if open && (status == st::CANCELLED || current) {
-                if let Some(list) = detail
-                    .get_mut("cancel_attempts")
-                    .and_then(|v| v.as_array_mut())
-                {
-                    let tag = ours.map(|h| format!("{h:?}"));
-                    for entry in list.iter_mut() {
-                        if tag.is_some()
-                            && entry.get("tx_hash").and_then(|v| v.as_str()) == tag.as_deref()
-                        {
-                            entry["outcome"] = outcome.into();
-                        }
-                    }
-                }
-                row.detail_json = detail.to_string();
-                row.status = status.into();
-                row.reason = Some(reason.into());
-                if status == st::CANCELLED {
-                    row.remediation = None;
-                }
-                row.updated_unix = now;
-                let ok = g.record_operation(&row).is_ok();
-                if ok && status == st::CANCELLED {
-                    settle_reservation(&g, &row.machine, &row.id, st::CANCELLED);
-                }
-                ok
-            } else {
-                false
+    let Ok(Some(old)) = g.get_operation(op_id) else {
+        return false;
+    };
+    let current = ours.is_none_or(|h| saved_cancels(&old.detail_json).last() == Some(&h));
+    let written = is_open(&old.status) && current && {
+        let mut new = old.clone();
+        let mut detail = detail_of(&old);
+        let tag = ours.map(|h| format!("{h:?}"));
+        for entry in detail
+            .get_mut("cancel_attempts")
+            .and_then(|v| v.as_array_mut())
+            .into_iter()
+            .flatten()
+        {
+            if tag.is_some() && entry.get("tx_hash").and_then(|v| v.as_str()) == tag.as_deref() {
+                entry["outcome"] = outcome.into();
             }
         }
-        _ => false,
+        new.detail_json = detail.to_string();
+        new.reason = Some(reason.into());
+        new.updated_unix = now;
+        g.replace_operation_if_unchanged(&old, &new)
+            .unwrap_or(false)
     };
     let _ = g.record_attempt(
         op_id,
         now,
-        status,
+        &old.status,
         Some("cancel_unresolved_send"),
         Some(reason),
     );
@@ -231,37 +302,116 @@ fn reply(op_id: &str, outcome: &str, message: &str) -> serde_json::Value {
     serde_json::json!({"operation_id": op_id, "outcome": outcome, "message": message})
 }
 
-/// Close the row as cancelled on `hash`'s receipt and report it. If the row
-/// moved meanwhile, say what it is now instead.
-fn close_cancelled(ctx: &PipelineCtx, op: &OperationRow, hash: B256) -> serde_json::Value {
-    if record_outcome(
-        ctx,
-        &op.id,
-        Some(hash),
-        st::CANCELLED,
-        CANCELLED_REASON,
-        "cancelled",
-    ) {
-        ctx.audit.record(
-            "cancel_unresolved_send",
-            &op.machine,
-            "mainnet",
-            AuditOutcome::Executed,
-            &serde_json::json!({"operation_id": op.id}).to_string(),
-            None,
-            Some(&format!("{hash:?}")),
-            None,
-            None,
+/// A cancel is mined: closes the row if that is final, else says that it isn't yet. If the row
+/// moved meanwhile, says what it is now.
+async fn mined_reply(
+    ctx: &PipelineCtx,
+    provider: &impl Provider,
+    op_id: &str,
+    probe: &BroadcastProbe,
+    hash: B256,
+) -> Result<serde_json::Value, String> {
+    let row = read_row(ctx, op_id)?;
+    if is_open(&row.status) {
+        let sending = crate::reliability::instead_of::names(
+            ctx.settings
+                .rpc_urls
+                .get(&probe.chain)
+                .and_then(|e| e.primary())
+                .map(str::to_owned)
+                .as_slice(),
         );
+        let cancels = saved_cancels(&row.detail_json);
+        let seen = cancel_follow::look(provider, &row, probe, &cancels, &sending).await;
+        let now = chrono::Utc::now().timestamp();
+        let written = cancel_follow::note(&ctx.indexer, &row, &seen, now)
+            .map_err(|_| "The cancel went through, but Orbit couldn't save that yet. It checks again by itself.")?;
+        if written && matches!(seen, Seen::Final) {
+            ctx.audit.record(
+                "cancel_unresolved_send",
+                &row.machine,
+                "mainnet",
+                AuditOutcome::Executed,
+                &serde_json::json!({"operation_id": row.id}).to_string(),
+                None,
+                Some(&format!("{hash:?}")),
+                None,
+                None,
+            );
+        }
     }
-    match read_row(ctx, &op.id) {
-        Ok(row) if row.status == st::CANCELLED => reply(&op.id, "cancelled", CANCELLED_REASON),
-        _ => reply(
-            &op.id,
+    let row = read_row(ctx, op_id)?;
+    Ok(if row.status == st::CANCELLED {
+        reply(op_id, "cancelled", cancel_follow::CANCELLED)
+    } else if is_open(&row.status)
+        && let Some(why) = row
+            .reason
+            .as_deref()
+            .filter(|why| cancel_follow::is_not_final(why))
+    {
+        reply(op_id, "not_final", why)
+    } else if is_open(&row.status) {
+        reply(op_id, "unresolved", WAITING)
+    } else {
+        reply(
+            op_id,
             "resolved_elsewhere",
             "This operation was resolved another way while the cancel ran; its record was left as it is.",
-        ),
+        )
+    })
+}
+
+/// A transfer between networks is cancelled only where both the sending connection and Orbit's
+/// reference connection show no receipt for any version of it and its number unused.
+async fn source_not_mined(
+    provider: &impl Provider,
+    op: &OperationRow,
+    probe: &BroadcastProbe,
+) -> Result<(), String> {
+    use crate::onboard::reference_rpc;
+    let own = first_send::all_hashes(op);
+    match first_send::mined_among(provider, &own).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return Err(TRANSFER_MINED.into()),
+        Err(()) => return Err(TRANSFER_UNCHECKED.into()),
     }
+    let reference = reference_rpc::reference_provider(&probe.chain)
+        .await
+        .ok_or(TRANSFER_UNCHECKED)?;
+    for hash in own {
+        match reference_rpc::receipt(&reference, hash).await {
+            Some(None) => {}
+            Some(Some(_)) => return Err(TRANSFER_MINED.into()),
+            None => return Err(TRANSFER_UNCHECKED.into()),
+        }
+    }
+    match reference_rpc::next_nonce(&reference, probe.from).await {
+        Some(count) if count <= probe.nonce => Ok(()),
+        Some(_) => Err(TRANSFER_MINED.into()),
+        None => Err(TRANSFER_UNCHECKED.into()),
+    }
+}
+
+/// The fees of the waiting send as the network shows it: a row rewritten since may have lost them.
+/// `None`: this connection doesn't show it.
+async fn fees_on_the_network(
+    provider: &impl Provider,
+    op: &OperationRow,
+) -> Vec<serde_json::Value> {
+    let mut seen = Vec::new();
+    for hash in first_send::all_hashes(op) {
+        if let Ok(Some(tx)) = provider
+            .raw_request::<_, Option<serde_json::Value>>("eth_getTransactionByHash".into(), (hash,))
+            .await
+        {
+            seen.push(serde_json::json!({
+                "gas_price": tx["gasPrice"],
+                "max_fee_per_gas": tx["maxFeePerGas"],
+                "max_priority_fee_per_gas": tx["maxPriorityFeePerGas"],
+            }));
+        }
+    }
+    seen
 }
 
 /// Operator sends that save their signed bytes in a journal instead of a
@@ -384,9 +534,9 @@ fn slot_held_by_another(
 pub async fn cancel(
     ctx: &PipelineCtx,
     op_id: &str,
-    user_message_quote: &str,
+    approval: Approval<'_>,
 ) -> Result<serde_json::Value, String> {
-    let quote = user_message_quote.trim();
+    let quote = approval.answer.trim();
     if quote.is_empty() {
         return Err(
             "The user's approval, quoted from the chat, is required. Nothing was sent.".into(),
@@ -394,6 +544,7 @@ pub async fn cancel(
     }
     let op = read_row(ctx, op_id)?;
     let probe = eligible(&op).ok_or(NOT_OFFERED)?;
+    approval.covers(&op, &probe)?;
     let cfg = ctx
         .settings
         .machines
@@ -444,7 +595,7 @@ pub async fn cancel(
         .await
         .map_err(|_| UNREADABLE)?
     {
-        return Ok(close_cancelled(ctx, &op, hash));
+        return mined_reply(ctx, &signing, op_id, &probe, hash).await;
     }
     let network = signing
         .estimate_eip1559_fees()
@@ -456,6 +607,7 @@ pub async fn cancel(
             priority: network.max_priority_fee_per_gas,
         },
         &detail_of(&op),
+        &fees_on_the_network(&signing, &op).await,
     );
     let mut tx = TransactionRequest::default()
         .with_from(probe.from)
@@ -487,11 +639,12 @@ pub async fn cancel(
     if !same_slot {
         return Err(RESOLVED_MEANWHILE.into());
     }
+    approval.covers(&op, &probe)?;
     if let Some(hash) = mined_cancel(&signing, ctx, op_id)
         .await
         .map_err(|_| UNREADABLE)?
     {
-        return Ok(close_cancelled(ctx, &op, hash));
+        return mined_reply(ctx, &signing, op_id, &probe, hash).await;
     }
     // The chain's view of the slot.
     let latest = signing
@@ -507,18 +660,18 @@ pub async fn cancel(
             .await
             .map_err(|_| UNREADABLE)?
         {
-            return Ok(close_cancelled(ctx, &op, hash));
+            return mined_reply(ctx, &signing, op_id, &probe, hash).await;
+        }
+        // The send itself, where its hash is known: then there is nothing left to check by hand.
+        if original_mined(&signing, ctx, op_id).await {
+            return Ok(reply(op_id, "original_went_through", ORIGINAL_WENT_THROUGH));
         }
         // Mined already, and none of our cancels: nothing to replace.
-        record_outcome(
-            ctx,
-            op_id,
-            None,
-            st::MANUAL_CHECK_REQUIRED,
-            SLOT_USED,
-            "slot_used",
-        );
+        record_outcome(ctx, op_id, None, SLOT_USED, "slot_used");
         return Ok(reply(op_id, "slot_used", SLOT_USED));
+    }
+    if op.kind == "bridge" {
+        source_not_mined(&signing, &op, &probe).await?;
     }
     // Checked whatever this endpoint's mempool shows; mempools are per node, so a send waiting elsewhere is invisible to a pending count.
     if slot_held_by_another(ctx, &op, &probe)? {
@@ -539,10 +692,7 @@ pub async fn cancel(
     // The signed hash is appended before the send, so a lost response or a restart still lets the next call find it. Only over the row just checked.
     {
         let g = ctx.indexer.lock().unwrap();
-        let mut row = match g.get_operation(op_id) {
-            Ok(Some(row)) if eligible(&row).is_some() && row.detail_json == op.detail_json => row,
-            _ => return Err(RESOLVED_MEANWHILE.into()),
-        };
+        let mut row = op.clone();
         let mut detail = detail_of(&row);
         let entry = serde_json::json!({
             "tx_hash": format!("{hash:?}"),
@@ -550,6 +700,7 @@ pub async fn cancel(
             "at_unix": now,
             "max_fee_per_gas": fees.max_fee.to_string(),
             "max_priority_fee_per_gas": fees.priority.to_string(),
+            "question": approval.question,
             "user_message_quote": quote,
             "outcome": "sending",
         });
@@ -561,8 +712,13 @@ pub async fn cancel(
             None => detail["cancel_attempts"] = serde_json::json!([entry]),
         }
         row.detail_json = detail.to_string();
-        g.record_operation(&row)
-            .map_err(|_| "The cancel could not be saved first. Nothing was sent.")?;
+        // Only over the very row that was checked: anything else since then stops it here.
+        if !g
+            .replace_operation_if_unchanged(&op, &row)
+            .map_err(|_| "The cancel could not be saved first. Nothing was sent.")?
+        {
+            return Err(RESOLVED_MEANWHILE.into());
+        }
     }
     ctx.audit.record(
         "cancel_unresolved_send",
@@ -590,14 +746,7 @@ pub async fn cancel(
     .unwrap_or_else(|e| Err(e.to_string()));
 
     let fail = |outcome: &str, message: &str| {
-        record_outcome(
-            ctx,
-            op_id,
-            Some(hash),
-            st::MANUAL_CHECK_REQUIRED,
-            message,
-            outcome,
-        );
+        record_outcome(ctx, op_id, Some(hash), message, outcome);
         Ok(reply(op_id, outcome, message))
     };
     if let Err(e) = sent {
@@ -608,7 +757,10 @@ pub async fn cancel(
             // have gone out after all.
             reply @ (Reply::SlotUsed | Reply::Unknown) => {
                 return match mined_cancel(&signing, ctx, op_id).await {
-                    Ok(Some(mined)) => Ok(close_cancelled(ctx, &op, mined)),
+                    Ok(Some(mined)) => mined_reply(ctx, &signing, op_id, &probe, mined).await,
+                    Ok(None) if original_mined(&signing, ctx, op_id).await => {
+                        fail("original_went_through", CANCEL_TOO_LATE)
+                    }
                     Ok(None) if matches!(reply, Reply::SlotUsed) => fail("slot_used", SLOT_USED),
                     _ => fail("unconfirmed", UNCONFIRMED),
                 };
@@ -618,20 +770,16 @@ pub async fn cancel(
     }
     for poll in 0..RECEIPT_POLLS {
         if let Ok(Some(mined)) = mined_cancel(&signing, ctx, op_id).await {
-            return Ok(close_cancelled(ctx, &op, mined));
+            return mined_reply(ctx, &signing, op_id, &probe, mined).await;
+        }
+        if original_mined(&signing, ctx, op_id).await {
+            return fail("original_went_through", CANCEL_TOO_LATE);
         }
         if poll + 1 < RECEIPT_POLLS {
             tokio::time::sleep(RECEIPT_POLL).await;
         }
     }
-    record_outcome(
-        ctx,
-        op_id,
-        Some(hash),
-        st::MANUAL_CHECK_REQUIRED,
-        WAITING,
-        "sent",
-    );
+    record_outcome(ctx, op_id, Some(hash), WAITING, "sent");
     Ok(reply(op_id, "unresolved", WAITING))
 }
 
@@ -643,7 +791,13 @@ mod tests {
     #[test]
     fn cancel_replies_are_in_plain_words() {
         for words in [
-            CANCELLED_REASON,
+            cancel_follow::CANCELLED,
+            ORIGINAL_WENT_THROUGH,
+            CANCEL_TOO_LATE,
+            TRANSFER_MINED,
+            TRANSFER_UNCHECKED,
+            NOT_NAMED,
+            OTHER_SEND,
             SLOT_USED,
             STILL_WAITING,
             NO_FUNDS,
@@ -704,7 +858,7 @@ mod tests {
                 true
             ))
             .is_none(),
-            "a known hash is not a slot question"
+            "a known hash counts as stuck only once Orbit saw its number unused in every block"
         );
         assert!(
             eligible(&op(st::MANUAL_CHECK_REQUIRED, None, "dev", true)).is_none(),
@@ -749,7 +903,7 @@ mod tests {
             priority: 10,
         };
         assert_eq!(
-            replacement_fees(network, &serde_json::json!({})),
+            replacement_fees(network, &serde_json::json!({}), &[]),
             Fees {
                 max_fee: 113,
                 priority: 12
@@ -757,7 +911,7 @@ mod tests {
         );
         let legacy = serde_json::json!({"gas": {"protection_budget": {"gas_price": 200}}});
         assert_eq!(
-            replacement_fees(network, &legacy),
+            replacement_fees(network, &legacy, &[]),
             Fees {
                 max_fee: 225,
                 priority: 225
@@ -772,7 +926,7 @@ mod tests {
             ]
         });
         assert_eq!(
-            replacement_fees(network, &mixed),
+            replacement_fees(network, &mixed, &[]),
             Fees {
                 max_fee: 169,
                 priority: 45
@@ -782,7 +936,7 @@ mod tests {
             max_fee: 8,
             priority: 50,
         };
-        let f = replacement_fees(tip_heavy, &serde_json::json!({}));
+        let f = replacement_fees(tip_heavy, &serde_json::json!({}), &[]);
         assert!(f.priority <= f.max_fee, "{f:?}");
     }
 
@@ -795,14 +949,33 @@ mod tests {
             .unwrap()
             .record_operation(&op(st::SEND_UNCONFIRMED, None, "mainnet", true))
             .unwrap();
-        let no_quote = cancel(&ctx, "op", "  ").await.unwrap_err();
+        let no_quote = cancel_it(&ctx, "  ").await.unwrap_err();
         assert!(no_quote.contains("approval"), "{no_quote}");
-        let not_offered = cancel(&ctx, "op", "yes, cancel it").await.unwrap_err();
+        let not_offered = cancel_it(&ctx, "yes, cancel it").await.unwrap_err();
         assert!(
             not_offered.contains("not one Orbit can cancel"),
             "{not_offered}"
         );
         assert!(not_offered.contains("Nothing was sent"));
+    }
+
+    fn with_id(mut row: OperationRow, id: &str) -> OperationRow {
+        row.id = id.into();
+        row
+    }
+
+    /// The cancel as an agent calls it after asking the user Orbit's question for the row.
+    async fn cancel_it(ctx: &PipelineCtx, answer: &str) -> Result<serde_json::Value, String> {
+        let row = read_row(ctx, "op").unwrap();
+        let probe = parse_broadcast_probe(&row.detail_json).unwrap();
+        let question = format!("Shall I do this? {}", question(&row, &probe));
+        let hash = send_hash(&row).map(|h| format!("{h:?}"));
+        let approval = Approval {
+            question: &question,
+            answer,
+            tx_hash: hash.as_deref(),
+        };
+        cancel(ctx, "op", approval).await
     }
 
     fn reserve(ctx: &PipelineCtx, id: &str) {
@@ -863,24 +1036,19 @@ mod tests {
         let row = with_cancels(op(st::MANUAL_CHECK_REQUIRED, None, "mainnet", true), &[a]);
         ctx.indexer.lock().unwrap().record_operation(&row).unwrap();
         reserve(&ctx, "op");
-        assert!(record_outcome(
-            &ctx,
-            "op",
-            Some(a),
-            st::CANCELLED,
-            CANCELLED_REASON,
-            "cancelled"
-        ));
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            cancel_follow::note(
+                &ctx.indexer,
+                &read_row(&ctx, "op").unwrap(),
+                &Seen::Final,
+                now
+            )
+            .unwrap()
+        );
         assert_eq!(status_of(&ctx, "op"), st::CANCELLED);
         assert!(spends(&ctx, "op").is_empty(), "released");
-        assert!(!record_outcome(
-            &ctx,
-            "op",
-            Some(a),
-            st::MANUAL_CHECK_REQUIRED,
-            "late",
-            "sent"
-        ));
+        assert!(!record_outcome(&ctx, "op", Some(a), "late", "sent"));
         assert_eq!(status_of(&ctx, "op"), st::CANCELLED, "never reopened");
 
         let mut attested = with_cancels(op(st::EXECUTED_ATTESTED, None, "mainnet", true), &[a]);
@@ -896,14 +1064,19 @@ mod tests {
             .unwrap()
             .commit_policy_reservation("demo", "att")
             .unwrap();
-        assert!(!record_outcome(
-            &ctx,
-            "att",
-            Some(a),
-            st::CANCELLED,
-            CANCELLED_REASON,
-            "cancelled"
-        ));
+        // Seen while the row was still open; the attestation came in between.
+        assert!(
+            !cancel_follow::note(
+                &ctx.indexer,
+                &with_id(
+                    with_cancels(op(st::MANUAL_CHECK_REQUIRED, None, "mainnet", true), &[a]),
+                    "att"
+                ),
+                &Seen::Final,
+                now
+            )
+            .unwrap()
+        );
         assert_eq!(status_of(&ctx, "att"), st::EXECUTED_ATTESTED);
         assert_eq!(
             spends(&ctx, "att"),
@@ -921,14 +1094,7 @@ mod tests {
             .unwrap()
             .record_operation(&newer)
             .unwrap();
-        assert!(!record_outcome(
-            &ctx,
-            "newer",
-            Some(a),
-            st::MANUAL_CHECK_REQUIRED,
-            "old call",
-            "sent"
-        ));
+        assert!(!record_outcome(&ctx, "newer", Some(a), "old call", "sent"));
         assert_eq!(
             ctx.indexer.lock().unwrap().attempts("newer").unwrap().len(),
             1,
@@ -937,6 +1103,8 @@ mod tests {
     }
 
     // ── Live path, against a local JSON-RPC stub ──────────────────────────
+
+    type Ledger = Arc<Mutex<crate::indexer::IndexerStore>>;
 
     /// Base's chain id, a 100-wei base fee with a 10-wei tip, a 21000 gas
     /// estimate, and the operator's `latest`/`pending` counts. Knobs choose
@@ -952,7 +1120,16 @@ mod tests {
         /// This earlier hash mines when the operator's count is read.
         mine_on_count: Option<B256>,
         receipt_error: bool,
-        attest_on_estimate: Option<Arc<Mutex<crate::indexer::IndexerStore>>>,
+        /// What mines through `mine_on_send` failed.
+        mined_failed: bool,
+        /// The newest final block is older than every receipt here (block 16).
+        not_final: bool,
+        /// The first call of this method finds the row changed like this.
+        change_on: Option<(&'static str, Ledger, fn(&mut OperationRow))>,
+        /// Methods this stand-in doesn't know get an error: a whole pass also asks for other things.
+        whole_pass: bool,
+        /// The row is a transfer between networks. The ledger never changes a row's kind later.
+        bridge: bool,
         operator: alloy::primitives::Address,
         sends: Vec<Bytes>,
         receipts: std::collections::BTreeMap<B256, serde_json::Value>,
@@ -974,20 +1151,25 @@ mod tests {
             axum::Json(serde_json::json!({"jsonrpc":"2.0","id":request["id"],
                 "error":{"code":-32000,"message":message}}))
         };
-        let result = match request["method"].as_str().unwrap() {
+        let method = request["method"].as_str().unwrap();
+        if let Some((_, store, change)) = state.change_on.take_if(|(on, ..)| *on == method) {
+            let g = store.lock().unwrap();
+            let mut row = g.get_operation("op").unwrap().unwrap();
+            change(&mut row);
+            g.record_operation(&row).unwrap();
+        }
+        let result = match method {
             "eth_chainId" => serde_json::json!("0x2105"),
+            "eth_blockNumber" => serde_json::json!("0x10"),
             "eth_feeHistory" => serde_json::json!({"oldestBlock": "0x1",
                 "baseFeePerGas": ["0x64", "0x64"], "gasUsedRatio": [0.5], "reward": [["0xa"]]}),
-            "eth_getBlockByNumber" => serde_json::Value::Null,
-            "eth_estimateGas" => {
-                if let Some(store) = state.attest_on_estimate.take() {
-                    let g = store.lock().unwrap();
-                    let mut row = g.get_operation("op").unwrap().unwrap();
-                    row.status = st::EXECUTED_ATTESTED.into();
-                    g.record_operation(&row).unwrap();
-                }
-                serde_json::json!("0x5208")
-            }
+            "eth_getBlockByNumber" => serde_json::json!({
+                "number": if state.not_final { "0xf" } else { "0x10" },
+                "timestamp": format!("0x{:x}", chrono::Utc::now().timestamp())}),
+            // Everything here was signed at the saved slot, with a fee of 1000, far above the network's.
+            "eth_getTransactionByHash" => serde_json::json!({"nonce": "0x7",
+                "maxFeePerGas": "0x3e8", "maxPriorityFeePerGas": "0x14"}),
+            "eth_estimateGas" => serde_json::json!("0x5208"),
             "eth_getTransactionCount" => {
                 if let Some(earlier) = state.mine_on_count.take() {
                     let operator = state.operator;
@@ -1020,13 +1202,18 @@ mod tests {
                     state.receipts.insert(hash, receipt(hash, operator));
                 }
                 if let Some(earlier) = state.mine_on_send.take() {
-                    state.receipts.insert(earlier, receipt(earlier, operator));
+                    let mut mined = receipt(earlier, operator);
+                    if state.mined_failed {
+                        mined["status"] = "0x0".into();
+                    }
+                    state.receipts.insert(earlier, mined);
                 }
                 if let Some(message) = state.send_error {
                     return error(message);
                 }
                 serde_json::json!(hash)
             }
+            _ if state.whole_pass => return error("not offered here"),
             other => panic!("unexpected RPC method {other}"),
         };
         axum::Json(serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
@@ -1059,6 +1246,9 @@ mod tests {
         // Journals the cancel reads live here, never in ~/.orbit.
         ctx.settings.state_dir = Some(tempfile::tempdir().unwrap().keep());
         let mut row = op(st::MANUAL_CHECK_REQUIRED, None, "mainnet", true);
+        if stub.lock().unwrap().bridge {
+            row.kind = "bridge".into();
+        }
         row.detail_json = serde_json::json!({
             "broadcast_probe": {"from": format!("{operator:?}"), "chain": "base", "nonce": 7, "target": "mainnet"},
             "gas": recorded_gas,
@@ -1091,7 +1281,7 @@ mod tests {
             .get_operation("op")
             .unwrap()
             .unwrap();
-        saved_cancels(&serde_json::from_str(&row.detail_json).unwrap())
+        saved_cancels(&row.detail_json)
     }
 
     #[tokio::test]
@@ -1117,7 +1307,7 @@ mod tests {
             .unwrap()
             .record_operation(&rehearsal)
             .unwrap();
-        let out = cancel(&ctx, "op", "yes, cancel it").await.unwrap();
+        let out = cancel_it(&ctx, "yes, cancel it").await.unwrap();
         assert_eq!(out["outcome"], "cancelled", "{out}");
         let sends = stub.lock().unwrap().sends.clone();
         assert_eq!(sends.len(), 1);
@@ -1172,7 +1362,7 @@ mod tests {
                 &[],
             )
             .await;
-            let out = cancel(&ctx, "op", "yes, cancel it").await.unwrap();
+            let out = cancel_it(&ctx, "yes, cancel it").await.unwrap();
             assert_eq!(out["outcome"], outcome, "{out}");
             let message = out["message"].as_str().unwrap();
             assert!(
@@ -1201,7 +1391,7 @@ mod tests {
             &[],
         )
         .await;
-        let out = cancel(&ctx, "op", "yes").await.unwrap();
+        let out = cancel_it(&ctx, "yes").await.unwrap();
         assert_eq!(out["outcome"], "cancelled", "{out}");
     }
 
@@ -1217,7 +1407,7 @@ mod tests {
             &[],
         )
         .await;
-        let out = cancel(&ctx, "op", "yes").await.unwrap();
+        let out = cancel_it(&ctx, "yes").await.unwrap();
         assert_eq!(out["outcome"], "unconfirmed", "{out}");
         let sent = keccak256(&stub.lock().unwrap().sends[0]);
         assert_eq!(saved_hashes(&ctx), [sent]);
@@ -1234,7 +1424,7 @@ mod tests {
             .unwrap()
             .receipts
             .insert(earlier, receipt(earlier, operator));
-        let out = cancel(&ctx, "op", "yes").await.unwrap();
+        let out = cancel_it(&ctx, "yes").await.unwrap();
         assert_eq!(out["outcome"], "cancelled", "{out}");
         assert!(stub.lock().unwrap().sends.is_empty());
         assert_eq!(status_of(&ctx, "op"), st::CANCELLED);
@@ -1254,7 +1444,7 @@ mod tests {
             &[earlier],
         )
         .await;
-        let out = cancel(&ctx, "op", "yes").await.unwrap();
+        let out = cancel_it(&ctx, "yes").await.unwrap();
         assert_eq!(out["outcome"], "cancelled", "{out}");
         let sent = keccak256(&stub.lock().unwrap().sends[0]);
         assert_eq!(saved_hashes(&ctx), [earlier, sent], "kept, not overwritten");
@@ -1273,7 +1463,7 @@ mod tests {
             &[B256::repeat_byte(0xa)],
         )
         .await;
-        let err = cancel(&ctx, "op", "yes").await.unwrap_err();
+        let err = cancel_it(&ctx, "yes").await.unwrap_err();
         assert!(err.contains("Nothing was sent"), "{err}");
         assert!(stub.lock().unwrap().sends.is_empty());
     }
@@ -1291,7 +1481,7 @@ mod tests {
             &[],
         )
         .await;
-        let out = cancel(&ctx, "op", "yes").await.unwrap();
+        let out = cancel_it(&ctx, "yes").await.unwrap();
         assert_eq!(out["outcome"], "slot_used", "{out}");
         assert!(stub.lock().unwrap().sends.is_empty());
         assert_eq!(status_of(&ctx, "op"), st::MANUAL_CHECK_REQUIRED);
@@ -1311,7 +1501,7 @@ mod tests {
             .unwrap()
             .record_operation(&other)
             .unwrap();
-        let err = cancel(&ctx, "op", "yes").await.unwrap_err();
+        let err = cancel_it(&ctx, "yes").await.unwrap_err();
         assert!(err.contains("Nothing was sent"), "{err}");
         assert!(stub.lock().unwrap().sends.is_empty());
     }
@@ -1340,7 +1530,7 @@ mod tests {
             .unwrap()
             .record_operation(&other)
             .unwrap();
-        let err = cancel(&ctx, "op", "yes").await.unwrap_err();
+        let err = cancel_it(&ctx, "yes").await.unwrap_err();
         assert!(err.contains("Nothing was sent"), "{err}");
         assert!(stub.lock().unwrap().sends.is_empty());
     }
@@ -1349,8 +1539,10 @@ mod tests {
     #[tokio::test]
     async fn a_row_resolved_while_the_cancel_is_prepared_is_left_alone() {
         let (ctx, stub, _) = live_fixture(in_mempool(), serde_json::json!({}), &[]).await;
-        stub.lock().unwrap().attest_on_estimate = Some(ctx.indexer.clone());
-        let err = cancel(&ctx, "op", "yes").await.unwrap_err();
+        stub.lock().unwrap().change_on = Some(("eth_estimateGas", ctx.indexer.clone(), |row| {
+            row.status = st::EXECUTED_ATTESTED.into()
+        }));
+        let err = cancel_it(&ctx, "yes").await.unwrap_err();
         assert!(err.contains("Nothing was sent"), "{err}");
         assert!(stub.lock().unwrap().sends.is_empty());
         assert_eq!(status_of(&ctx, "op"), st::EXECUTED_ATTESTED);
@@ -1365,7 +1557,7 @@ mod tests {
             .unwrap()
             .set_flag("execution_paused", "true")
             .unwrap();
-        let err = cancel(&ctx, "op", "yes").await.unwrap_err();
+        let err = cancel_it(&ctx, "yes").await.unwrap_err();
         assert!(
             err.contains("paused") && err.contains("Nothing was sent"),
             "{err}"
@@ -1388,7 +1580,7 @@ mod tests {
             &[earlier],
         )
         .await;
-        let out = cancel(&ctx, "op", "yes").await.unwrap();
+        let out = cancel_it(&ctx, "yes").await.unwrap();
         assert_eq!(out["outcome"], "cancelled", "{out}");
         assert!(stub.lock().unwrap().sends.is_empty());
         assert_eq!(status_of(&ctx, "op"), st::CANCELLED);
@@ -1433,7 +1625,7 @@ mod tests {
                 updated_unix: 1,
             })
             .unwrap();
-        let err = cancel(&ctx, "op", "yes").await.unwrap_err();
+        let err = cancel_it(&ctx, "yes").await.unwrap_err();
         assert!(err.contains("Nothing was sent"), "{err}");
         assert!(stub.lock().unwrap().sends.is_empty());
         assert_eq!(status_of(&ctx, "op"), st::MANUAL_CHECK_REQUIRED);
@@ -1471,7 +1663,7 @@ mod tests {
                 updated_unix: 1,
             })
             .unwrap();
-        let err = cancel(&ctx, "op", "yes").await.unwrap_err();
+        let err = cancel_it(&ctx, "yes").await.unwrap_err();
         assert!(err.contains("Nothing was sent"), "{err}");
         assert!(stub.lock().unwrap().sends.is_empty());
     }
@@ -1483,6 +1675,7 @@ mod tests {
         let signer = alloy::signers::local::PrivateKeySigner::random();
         ctx.operator = Some(signer.address());
         ctx.wallet = Some(signer.clone().into());
+        stub.lock().unwrap().operator = signer.address();
         let mut row = ctx
             .indexer
             .lock()
@@ -1508,7 +1701,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let err = cancel(&ctx, "op", "yes").await.unwrap_err();
+        let err = cancel_it(&ctx, "yes").await.unwrap_err();
         assert!(err.contains("Nothing was sent"), "{err}");
         assert!(stub.lock().unwrap().sends.is_empty());
 
@@ -1521,7 +1714,9 @@ mod tests {
         )
         .unwrap();
         stub.lock().unwrap().mine_sent = true;
-        let out = cancel(&ctx, "op", "yes").await.unwrap();
+        let out = cancel_it(&ctx, "yes").await.unwrap();
         assert_eq!(out["outcome"], "cancelled", "{out}");
     }
+
+    // ── A send with a known hash, and what becomes of a cancel ────────────
 }

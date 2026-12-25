@@ -1,9 +1,11 @@
+import {ownerWords} from './OwnConnection';
 import {signerHint} from '../ownerSign';
 import { useAccount, useSignMessage } from "wagmi";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import {QuietChecking,LateLine} from './QuietChecking';
-import { carriedLimitsId, setupLimitsId } from "./MandateLimits";
+import { MandateLimits, carriedLimitsId, setupLimitsId } from "./MandateLimits";
 import { TOKEN, approve, getPending, getProposal, refusalData, type ApproveResult, type Proposal } from "../api";
+import {STEP_UNCONFIRMED,lostAnswer,noAnswer} from "../transport";
 import { chainName } from "../console/ChainIcon";
 import { mandateReviewError } from "../components/MandateView";
 import { signAndApproveMandate, mandateActive } from "../components/SignCeremony";
@@ -14,12 +16,12 @@ import { tokenLabel, type AllowlistStatus } from "./Erc20Allowlist";
 import { AddressInline } from "./Address";
 import {gasEvery} from './gasEvery';
 import type { Stage } from "./types";
-import { SWAP_FEE_LINE, swapFeeSaid } from "./Signing";
-import {WalletApproveSetup} from './WalletApproveSetup';
+import { LIMITS_PURPOSE, SWAP_FEE_LINE, swapFeeSaid } from "./Signing";
+import {EARLIER_RAN,WalletApproveSetup,type SetupsCompared} from './WalletApproveSetup';
 import {useEffect,useRef,useState} from 'react';
 import { Trouble } from "./Trouble";
 import { PreparationCauseTrouble, UPDATE_WAITING } from "./PreparePackages";
-import { PREPARATION_COPY, PREPARATION_NETWORK, simulationNote, PAID_WAIT_RETRY_MS, PAID_WAIT_WORDS, paidTierName, UNCHECKED_LATER, type SimulationUnverified } from "./envelope";
+import { PREPARATION_COPY, PREPARATION_NETWORK, simulationNote, PAID_WAIT_RETRY_MS, PAID_WAIT_WORDS, paidTierName, BRIDGE_LANES_UNVERIFIED, type SimulationUnverified } from "./envelope";
 import { ProtectionDisclosureLine, acknowledgeProtection, type ProtectionDisclosure } from "./protectionAck";
 import {consoleCall,getReviewedBatchStatus,recordOwnerExport,savedAnswer,type ProposalAnswer,type ReviewedBatchIdentity,type ReviewedBatchStatus,type ReviewedSimulation} from '../api';
 import {ScopedOperation} from '../console/scopedOperation';
@@ -77,12 +79,39 @@ export const INSTALL_RETRY_MS=3000,INSTALL_TRIES=40;
  *  then only by the owner's press. */
 export const INSTALL_AGAIN_MS=[5_000,15_000,45_000,90_000];
 export const INSTALL_AGAIN="Your packages aren’t installed yet. Orbit is trying again.";
-/** module_creation_unverified with retry:true (a passing connection fault): tried again by itself this often, at most this many times. */
-export const UNCHECKED_RETRY_MS=5000,UNCHECKED_TRIES=4;
+/** A check before the approval that couldn't be made, with retry:true (a passing connection fault): prepared again by itself
+ *  after each of these waits, then only by the owner's press. Preparing signs and sends nothing. Without that hint it waits
+ *  for the press. A simulation that didn't start and a read the connection cut are counted apart, so one never uses up the other's tries. */
+export const UNCHECKED_AGAIN_MS=[5_000,15_000,45_000,90_000];
+type Unchecked={retry:boolean;kind:'simulation'|'read'};
+const uncheckedFrom=(error:unknown):Unchecked|null=>{
+ const data=refusalData(error) as {code?:string;retry?:boolean;simulation?:unknown;reason?:string}|null;
+ if(data?.code!=='module_creation_unverified'&&data?.code!==BRIDGE_LANES_UNVERIFIED)return null;
+ return {retry:data.retry===true,kind:data.simulation!=null||data.reason==='simulation_behind_network'?'simulation':'read'};
+};
+/** A run that stopped and gave no reason of its own. */
+export const RUN_STOPPED="Setup stopped before finishing. Check the current status before continuing.";
+/** Over a card that says something couldn't be read: nothing is being prepared then. */
+export const UNCHECKED_TITLE="Your setup couldn’t be checked.";
+export const UNCHECKED_AGAIN="Orbit couldn’t check your setup just now and is trying again. Nothing is lost.";
+export const UNCHECKED_OVER="Orbit couldn’t check your setup just now. Nothing is lost.";
+/** Whether a setup is already saved couldn't be read: read again with the same waits and limit. Nothing new is prepared
+ *  before that is known. */
+export const SAVED_AGAIN="This page couldn’t check for a saved setup just now and is trying again. Nothing is lost.";
+/** Orbit answered, but not with the setup on record: refused, damaged, or it has none. */
+export const SAVED_REFUSED="Orbit couldn’t open your saved setup. It wasn’t prepared again.";
+export const SAVED_OVER="This page couldn’t check for a saved setup just now. Nothing is lost.";
+/** What the preparing list says it is waiting for once it has stood for a minute. */
+export const WAITS_PACKAGES="Orbit is still waiting for your packages to be installed. This page goes on by itself.";
+export const WAITS_APPROVAL="Orbit is still preparing your approval; it checks your setup before it asks you. This page goes on by itself.";
 /** Preparation that lost its connection (Orbit marked it retry): run again by itself this often, at most this many times. */
 export const PREP_RETRY_MS=5000,PREP_TRIES=4;
 /** A limits signature Orbit couldn't check just now (retryable): the same signature is sent again this often, at most this many times. */
 export const LIMITS_RESEND_MS=5000,LIMITS_RESEND_TRIES=4;
+/** Heading when another approval than the one on screen is the one that ran. */
+export const EARLIER_RAN_TITLE='An earlier setup is active.';
+/** The same place when none is known to be active: that approval failed, or Orbit can't tell which one ran. */
+export const NONE_KNOWN_ACTIVE_TITLE='Check your setup.';
 /** The review can't go on as it is: the wallet moved past it (rejected in the Safe app, or another
  *  transaction took its place), or settings changed after it was sent. One "Prepare again" is offered. */
 export function canPrepareAgain(status:Pick<ReviewedBatchStatus,'execution_status'|'superseded'>|null,keptWords:string|null):boolean{
@@ -105,6 +134,15 @@ export function setAsideFailedWords(e:unknown,turnedDown:boolean):string{
 /** The reviewed batch's outcome can't be told yet (right after a rejection the blocks are not settled).
  *  That is "not yet", never a failed step: the page waits and reads again by itself. */
 export const OUTCOME_CHECKING='Orbit is checking what happened to your setup. This page updates by itself.';
+/** Two setups could be the one that ran and Orbit has turned on neither: its words, and whether asking again can help
+ *  (`which_setup_ran_unconfirmed`) or not (`which_setup_ran_unknown`). */
+export function whichSetupRan(e:unknown):{words:string;again:boolean}|null{
+ const code=setupCode(e);
+ if(code!=='which_setup_ran_unconfirmed'&&code!=='which_setup_ran_unknown')return null;
+ return {words:ownerWords(e)??(e as Error).message,again:code==='which_setup_ran_unconfirmed'};
+}
+/** A typed refusal's code; the finalize route sends it beside `error`. */
+const setupCode=(e:unknown)=>refusalData(e)?.code??(e as {body?:{code?:unknown}|null}|null)?.body?.code;
 export function outcomeNotYet(e:unknown):boolean{return refusalData(e)?.code==='review_outcome_unknown';}
 /** The proposal key counts as approved only when its stage says done (or the rail has no such stage).
  *  A skipped stage at first setup means "not asked yet": the Safe-app route asks for it there, once. */
@@ -132,28 +170,54 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const [recovered,setRecovered]=useState<{key:string;ready:boolean}|null>(null);
  const recoveryReady=recovered?.key===key&&recovered.ready;
  const [outcomeWait,setOutcomeWait]=useState(false);
+ // Which read of the saved setup got no answer: the one on arrival, or the one before preparing. Null once it is known.
+ const [savedUnread,setSavedUnread]=useState<'arrival'|'preparing'|null>(null);
+ // The count starts over only once the outcome is known (a saved setup, or any answer to the prepare request) or by the
+ // owner's press: "nothing saved" alone doesn't, or a prepare request whose answers keep getting lost would repeat for ever.
+ const savedTries=useRef(0);
+ // Orbit answered the read of the setup on record, but not with that setup. Stays while it is read again.
+ const [savedRefused,setSavedRefused]=useState(false);
+ useEffect(()=>{savedTries.current=0;setSavedRefused(false);},[key]);
  const [artifact,setArtifact]=useState<SetupArtifact|null>(null),[status,setStatus]=useState<ReviewedBatchStatus|null>(null),[error,setError]=useState<string|null>(null),[busy,setBusy]=useState(false),[retry,setRetry]=useState(0),[ownerExport,setOwnerExport]=useState(false),[downloaded,setDownloaded]=useState(false),[attempt,setAttempt]=useState<ProposalAttempt|null>(null),[attemptReady,setAttemptReady]=useState(false);
  useEffect(()=>()=>operation.invalidate(),[operation]);
  useEffect(()=>{
-  if(!scope)return;let alive=true;setRecovered({key,ready:false});setArtifact(null);setStatus(null);setError(null);setAttemptReady(false);setDownloaded(false);setOwnerExport(false);setBusy(false);
+  if(!scope)return;let alive=true;setRecovered({key,ready:false});setSavedUnread(null);setArtifact(null);setStatus(null);setError(null);setAttemptReady(false);setDownloaded(false);setOwnerExport(false);setBusy(false);
   try{setAttempt(readProposalAttempt(sessionStorage,proposalKey(scope.chain,scope.address)));setAttemptReady(true);}catch{setAttempt({outcome:'unknown'});setError('Saved proposal status could not be read. Do not submit another transaction.');}
+  let asked:ReviewedBatchIdentity|null=null;
   (async()=>{
    const cached=identity?freshArtifacts.get(artifactKey(identity)):undefined;
    if(!cached&&!transport&&!identity)throw new Error('Saved review recovery is unavailable. Reconnect before preparing a batch.');
-   const restored=cached??(transport?await transport.recoverBatch(context,identity??undefined):null);
-   if(!alive)return;
-   if(restored){const checked=validateSetupArtifact(restored,scope,identity??undefined);rememberArtifact(checked);setArtifact(checked);if(!identity)onIdentity(checked.identity);}
+   let restored:SetupArtifact|null;
+   try{restored=cached??(transport?await transport.recoverBatch(context,identity??undefined):null);}
+   catch(e){if(!noAnswer(e)){if(alive)setSavedRefused(true);throw e;}if(alive){autoPrepared.current=null;setUnchecked(null);setSavedRefused(false);setSavedUnread('arrival');}return;}
+   if(!alive)return;if(restored)savedTries.current=0;setSavedRefused(true);
+   if(restored){const checked=validateSetupArtifact(restored,scope,identity??undefined);rememberArtifact(checked);setArtifact(checked);setSavedRefused(false);if(!identity)onIdentity(checked.identity);}
    setRecovered({key,ready:!!cached||!!transport});
-   const currentId=identity??restored?.identity;
-   if(currentId){let result:ReviewedBatchStatus;try{result=await getReviewedBatchStatus(currentId);}catch(e){if(alive&&outcomeNotYet(e)){setOutcomeWait(true);return;}throw e;}if(!alive)return;setOutcomeWait(false);if(!reviewStatusMatches(result,currentId))throw new Error('The transaction status belongs to another review.');setStatus(result);}
-  })().catch(e=>{if(alive)setError((e as Error).message);});
+   const currentId=identity??restored?.identity;asked=currentId??null;
+   if(currentId){let result:ReviewedBatchStatus;try{result=await getReviewedBatchStatus(currentId);}catch(e){if(alive&&outcomeNotYet(e)){setOutcomeWait(true);return;}throw e;}if(!alive)return;setOutcomeWait(false);if(!reviewStatusMatches(result,currentId))throw new Error('The transaction status belongs to another review.');setStatus(result);setWhichRan(null);}
+  })().catch(e=>{if(!alive)return;const which=whichSetupRan(e),id=identity??asked;if(which&&id)setWhichRan({hash:id.safe_tx_hash,...which});else setError((e as Error).message);});
   return()=>{alive=false;};
  },[key,identity?.safe_tx_hash,retry,transport]);
  const currentId=identity??artifact?.identity??null;
+ const savedMissing=!!currentId&&!artifact&&savedRefused&&!savedUnread;
  const performed=!!scope&&!!currentId&&exactExecution(status,currentId,scope);
  const executed=!!status&&!!currentId&&reviewStatusMatches(status,currentId)&&status.execution_status==='confirmed';
  // The batch can never run (rejected in the Safe app): nothing is offered for it but Prepare again.
- const dead=!!currentId&&canPrepareAgain(status,null);
+ const spent=!!currentId&&canPrepareAgain(status,null);
+ const [whichRan,setWhichRan]=useState<{hash:string;words:string;again:boolean}|null>(null);
+ const undecided=!!currentId&&whichRan?.hash===currentId.safe_tx_hash?whichRan:null;
+ // The owner changed the setup, and the approval signed before the change is the one that ran. The review on screen can't
+ // run any more and was never active: Orbit's words say so, and nothing here offers to approve it again.
+ const [earlierRan,setEarlierRan]=useState<{hash:string;words:string;compared:SetupsCompared|null}|null>(null);
+ // After a reload Orbit's status for the review on screen says the same, until setup is finished.
+ const savedEarlier=currentId&&status&&reviewStatusMatches(status,currentId)?status.earlier_setup??null:null;
+ const toldEarlier=!!currentId&&earlierRan?.hash===currentId.safe_tx_hash?earlierRan:null;
+ const otherRan=toldEarlier?.words??(savedEarlier?EARLIER_RAN:null);
+ const dead=spent||!!otherRan;
+ // The setup that ran, by Orbit's own comparison; only ever one of this wallet.
+ const compared=toldEarlier?.compared??savedEarlier;
+ const comparedLine=compared?.owner_words;
+ const activeReview=scope&&compared?.active_review&&reviewedMatchesScope(compared.active_review,scope)&&compared.active_review.safe_tx_hash.toLowerCase()!==currentId!.safe_tx_hash.toLowerCase()?compared.active_review:null;
  const pending=!!attempt;
  // Setup stops here until the owner chooses the wait between actions.
  const [waitNeeded,setWaitNeeded]=useState(false);
@@ -163,14 +227,16 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const [installWait,setInstallWait]=useState(0);
  // Orbit's generate answered paid_access_pending: the words of that wait (retried by itself), else null.
  const [paidRefused,setPaidRefused]=useState<string|null>(null);
- // Generate answered module_creation_unverified (with its retry), else null.
- const [unchecked,setUnchecked]=useState<{retry:boolean}|null>(null);
+ // Generate answered that a check couldn't be made (module or bridge lanes), else null.
+ const [unchecked,setUnchecked]=useState<Unchecked|null>(null);
+ // One of the two "couldn't check" cards is on screen, with its own Check again.
+ const couldNotCheck=(!!unchecked||!!savedUnread)&&!currentId&&!live.stopped;
  // The run's own stop card says the same thing and has its own Try again; this card's earlier answer never
  // comes back under the next try.
  useEffect(()=>{if(live.stopped)setUnchecked(null);},[live.stopped]);
- // Orbit says trying again can help: the page does so by itself a few times; after that the card's Try again stays.
- const uncheckedTries=useRef(0);
- useEffect(()=>{if(!unchecked?.retry||currentId||live.stopped||uncheckedTries.current>=UNCHECKED_TRIES)return;const t=setTimeout(()=>{uncheckedTries.current++;void prepare();},UNCHECKED_RETRY_MS);return()=>clearTimeout(t);},[unchecked,currentId,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
+ // Orbit says trying again can help: the page does so by itself a few times; its Check again is there from the start and stays.
+ const uncheckedTries=useRef({simulation:0,read:0});
+ useEffect(()=>{if(!unchecked?.retry||currentId||live.stopped||uncheckedTries.current[unchecked.kind]>=UNCHECKED_AGAIN_MS.length)return;const kind=unchecked.kind,t=setTimeout(()=>{uncheckedTries.current[kind]++;void prepare();},UNCHECKED_AGAIN_MS[uncheckedTries.current[kind]]);return()=>clearTimeout(t);},[unchecked,currentId,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
  // Preparation lost its connection: run again by itself a few times (nothing is sent; preparing only reads and
  // puts the setup together here). After that, the plain sentence and Try again.
  const [prepTries,setPrepTries]=useState(0);
@@ -185,7 +251,8 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // packages not installed, or Orbit's read that shows them installing. Two guards started it twice, 20 ms apart.
  const autoRunFor=useRef<string|null>(null);
  // That run can fail as a whole (say the connection dropped), and then nothing installs any more. Orbit's own answer that
- // the packages are missing, with no run live, starts it again: the same run, which only installs and prepares.
+ // the packages are missing, with no run going in this tab, starts it again: the same run, which only installs and prepares.
+ // (Orbit can still answer that in the first seconds of a run someone else started.)
  const liveNow=useRef(live);liveNow.current=live;
  const [notInstalled,setNotInstalled]=useState(false),[runFailed,setRunFailed]=useState(false),[againTries,setAgainTries]=useState(0);
  useEffect(()=>{setNotInstalled(false);setRunFailed(false);setAgainTries(0);},[key]);
@@ -204,6 +271,8 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // Orbit has no default wait, so an unchosen one is asked before anything is prepared,
  // not only when generating refuses. Saved here, it counts as chosen until Orbit's next read says so.
  const [waitSaved,setWaitSaved]=useState(false);
+ // The owner has picked a wait and not saved it yet: Orbit filling one in meanwhile doesn't take the question away.
+ const [waitPicked,setWaitPicked]=useState(false);
  // The engine's last answer: owner_summary is shown as given, and the file
  // is offered only when export_allowed says nothing can be pending.
  const [sessionResult,setResult]=useState<ProposalAnswer|null>(null);
@@ -215,14 +284,19 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const resultSentence=result?.owner_summary;
  // Settings this approval carries but can't show block approving too.
  const missingRequirements=!!artifact&&(hasDroppedRequirements(artifact)||settingsBlocked(artifact.body.settings_review));
- const run=async(action:(valid:()=>boolean)=>Promise<void>)=>{const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);try{await action(()=>operation.valid(ticket));}catch(e){if(operation.valid(ticket))setError((e as Error).message);}finally{if(operation.finish(ticket))setBusy(false);}};
+ // Orbit's own sentence for the refusal behind `error`; it never speaks for another error.
+ const [errorWords,setErrorWords]=useState<{of:string;words:string|null}|null>(null);
+ const run=async(action:(valid:()=>boolean)=>Promise<void>)=>{const ticket=operation.begin();if(!ticket)return;setBusy(true);setError(null);setErrorWords(null);try{await action(()=>operation.valid(ticket));}catch(e){const which=whichSetupRan(e);if(operation.valid(ticket)&&which&&currentId)setWhichRan({hash:currentId.safe_tx_hash,...which});
+   // Orbit was asked to finish the setup that didn't run: its status now tells of the one that did.
+   else if(operation.valid(ticket)&&setupCode(e)==='earlier_setup_ran')setRetry(v=>v+1);
+   else if(operation.valid(ticket)){const of=lostAnswer(e)?STEP_UNCONFIRMED:(e as Error).message;setError(of);setErrorWords({of,words:ownerWords(e)});}}finally{if(operation.finish(ticket))setBusy(false);}};
  const check=()=>run(async valid=>{
   if(!scope||!currentId)throw new Error('Recover the exact reviewed transaction before checking execution.');
   let result:ReviewedBatchStatus;
   try{result=await getReviewedBatchStatus(currentId);}catch(e){if(valid()&&outcomeNotYet(e)){setOutcomeWait(true);return;}throw e;}
   if(!valid())return;setOutcomeWait(false);
   if(!reviewStatusMatches(result,currentId))throw new Error('This response does not match the reviewed transaction.');
-  setStatus(result);live.recheck();
+  setStatus(result);setWhichRan(null);live.recheck();
  });
  const resimulate=()=>run(async valid=>{
   if(!scope||!artifact||!currentId)throw new Error('Recover the exact saved batch before retrying simulation.');
@@ -234,16 +308,19 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   setStatus(fresh);
  });
  const prepare=()=>run(async valid=>{
-  setUnchecked(null);
+  setUnchecked(null);setSavedUnread(null);
   if(!scope||pending||currentId||!recoveryReady||!transport)throw new Error('An existing review must be recovered before preparing another batch.');
   // Setup preparation or another session may have saved the original since
   // the initial read. Recover it before considering generation.
-  const existing=await transport.recoverBatch(context);
+  let existing:SetupArtifact|null;
+  try{existing=await transport.recoverBatch(context);}
+  catch(e){if(!noAnswer(e))throw e;if(valid())setSavedUnread('preparing');return;}
   if(!valid())return;
-  if(existing){const checked=validateSetupArtifact(existing,scope);rememberArtifact(checked);setArtifact(checked);onIdentity(checked.identity);return;}
+  if(existing){savedTries.current=0;const checked=validateSetupArtifact(existing,scope);rememberArtifact(checked);setArtifact(checked);onIdentity(checked.identity);return;}
   let generated:SetupArtifact;
-  try{generated=await generateSetupArtifact(scope);}
+  try{generated=await generateSetupArtifact(scope);savedTries.current=0;}
   catch(error){
+   if(!noAnswer(error))savedTries.current=0;
    // Not a failure: one question for the owner, then prepare again.
    if(asksForWait(error)){if(valid())setWaitNeeded(true);return;}
    // Limits that must come first (a new wallet to cover, or the setup refused until they're signed) are signed here.
@@ -254,9 +331,9 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
    // that run once, show the preparing list, and ask again shortly.
    // An update already sent, downloaded or signed is never replaced; Orbit's words say what to do.
    if(refusalData(error)?.code==='settings_changed_after_send'){if(valid()){setKeptWords((error as Error).message||'Your earlier update was already sent, so it wasn’t replaced. Approve or reject it in your Safe app first.');}return;}
-   // Orbit couldn't check the setup before asking for approval; said plainly, Try again only when
+   // Orbit couldn't check the setup before asking for approval; said plainly, and tried again by itself only when
    // Orbit says retrying can help.
-   if(refusalData(error)?.code==='module_creation_unverified'){if(valid())setUnchecked({retry:refusalData(error)?.retry===true});return;}
+   const cut=uncheckedFrom(error);if(cut){if(valid())setUnchecked(cut);return;}
    // A paid package the access code grants isn't granted yet. A wait, said as one and retried by itself;
    // never "still being installed".
    if(refusalData(error)?.code==='paid_access_pending'){if(valid())setPaidRefused(PAID_WAIT_WORDS(paidTierName((refusalData(error) as {package_id?:string}|null)?.package_id??'')));return;}
@@ -276,10 +353,17 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
     if(!valid())return;
     if(!saved)throw error;
     generated=validateSetupArtifact(saved,scope);
-   }catch{throw error;}
+   }catch(e){
+    // Neither answer arrived, so the setup may have been saved: that is read first, before anything is prepared again.
+    if(noAnswer(e)&&noAnswer(error)){if(valid())setSavedUnread('preparing');return;}
+    throw error;
+   }
   }
   if(!valid())return;setPaidRefused(null);setUnchecked(null);rememberArtifact(generated);setArtifact(generated);onIdentity(generated.identity);
  });
+ // Both ways only read until it is known whether a setup is saved.
+ const readSaved=()=>{if(savedUnread==='arrival')setRetry(v=>v+1);else if(savedUnread)void prepare();};
+ useEffect(()=>{if(!savedUnread||live.stopped||savedTries.current>=UNCHECKED_AGAIN_MS.length)return;const t=setTimeout(()=>{savedTries.current++;readSaved();},UNCHECKED_AGAIN_MS[savedTries.current]);return()=>clearTimeout(t);},[savedUnread,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
  // Each answer starts the wait anew: the same refusal twice is the same words, so `busy` is what says it was asked again.
  useEffect(()=>{if(!paidRefused||currentId||busy)return;const t=setTimeout(()=>void prepare(),PAID_WAIT_RETRY_MS);return()=>clearTimeout(t);},[paidRefused,currentId,busy]); // eslint-disable-line react-hooks/exhaustive-deps
  // Once Orbit has prepared the update itself, recover it here (no error, no click).
@@ -358,13 +442,30 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   const observed=await getReviewedBatchStatus(currentId);if(!valid())return;if(!exactExecution(observed,currentId,scope))throw new Error('Exact execution and current postconditions must be verified first.');
   await transport.finalize(context,currentId);if(!valid())return;const fresh=await getReviewedBatchStatus(currentId);if(!valid())return;setStatus(fresh);live.recheck();
  });
+ // Goes on with the setup that ran instead of the one on screen: Orbit activates it on this computer (it checks the network
+ // itself), then the page shows that setup's own review. Nothing is signed or sent. By itself only where Orbit found both
+ // the same; otherwise the owner sees the difference first and presses.
+ const continueActive=()=>run(async valid=>{
+  if(!scope||!activeReview||!transport)throw new Error('The active setup is unavailable here.');
+  await transport.finalize(context,activeReview);if(!valid())return;
+  const now=await getReviewedBatchStatus(activeReview);if(!valid())return;
+  if(!exactExecution(now,activeReview,scope)||!now.local_root_active)throw new Error('The active setup could not be verified.');
+  const saved=await transport.recoverBatch(context,activeReview);if(!valid())return;
+  if(!saved)throw new Error('The active setup could not be read.');
+  const checked=validateSetupArtifact(saved,scope,activeReview);rememberArtifact(checked);setEarlierRan(null);setArtifact(checked);setStatus(now);onIdentity(checked.identity);live.recheck();
+ });
+ const sameUsed=useRef<string|null>(null);
+ useEffect(()=>{if(compared?.same!==true||!activeReview||!transport||busy||sameUsed.current===activeReview.safe_tx_hash)return;sameUsed.current=activeReview.safe_tx_hash;void continueActive();},[compared,activeReview?.safe_tx_hash,transport,busy]); // eslint-disable-line react-hooks/exhaustive-deps
  // The batch is generated on arrival, execution is re-checked by itself while owners sign, and local activation runs as soon as execution is verified. Sending and downloading stay explicit.
  const autoPrepared=useRef<string|null>(null),autoFinalized=useRef<string|null>(null),verifiedFor=useRef<string|null>(null);
  // A stopped run that clears (its own Try again, or Orbit moving on) starts preparing afresh; otherwise "Preparing your setup."
  // would show with nothing running, since the one automatic prepare for this setup was already used.
  const wasStopped=useRef(false);
- useEffect(()=>{if(live.stopped){wasStopped.current=true;return;}if(wasStopped.current){wasStopped.current=false;autoPrepared.current=null;uncheckedTries.current=0;}},[live.stopped]);
- const askWait=!currentId&&(waitNeeded||(live.readiness?.module_wait?.chosen_seconds===null&&!waitSaved));
+ useEffect(()=>{if(live.stopped){wasStopped.current=true;return;}if(wasStopped.current){wasStopped.current=false;autoPrepared.current=null;uncheckedTries.current={simulation:0,read:0};}},[live.stopped]);
+ // A wait Orbit has now (copied, or set by the agent) also answers the question a refused preparation asked.
+ const waitChosen=live.readiness?.module_wait?.chosen_seconds;
+ useEffect(()=>{if(typeof waitChosen==='number'&&waitNeeded){autoPrepared.current=null;setWaitNeeded(false);}},[waitChosen]); // eslint-disable-line react-hooks/exhaustive-deps
+ const askWait=!currentId&&(waitNeeded||waitPicked||(live.readiness?.module_wait?.chosen_seconds===null&&!waitSaved));
  // Preparing needs nothing from the owner (packages install and the setup is put together on this computer;
  // nothing is sent or paid), so it starts by itself and shows as a running list. Any trouble, or a run that can't start
  // (so nothing would be running), keeps the usual controls.
@@ -373,7 +474,7 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  // The run ended with one of these and Orbit then says the packages are missing: the same run can put it right.
  const installError=live.preparationError===PREPARATION_COPY.instructions||live.preparationError===PREPARATION_COPY.packages;
  // The packages are missing and nothing installs them: every other wait, stop or question on this page goes first.
- const installMissing=(notInstalled||(runFailed&&live.readiness?.owner_batch_ready!==true&&(live.readiness?.packages_ready===false||(installing&&live.canRun))))&&!live.running&&!currentId&&!artifact&&!askWait&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords
+ const installMissing=(notInstalled||(runFailed&&live.readiness?.owner_batch_ready!==true&&(live.readiness?.packages_ready===false||(installing&&live.canRun))))&&!live.running&&!currentId&&!artifact&&!askWait&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!savedUnread&&!keptWords
   &&!live.stopped&&!live.awaitingConfirmation&&!live.registrationUnknown&&!live.preparationRetry&&(!live.preparationError||installError)&&!live.preparationCause&&!live.paidAccessWait&&!live.readiness?.execution_confirmed;
  const installGaveUp=installMissing&&againTries>=INSTALL_AGAIN_MS.length;
  // Never "your packages aren't installed" when Orbit says they are: then it is the rest of the preparation that failed.
@@ -389,10 +490,10 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  /** The owner's press: at once, and with a fresh set of tries after it. */
  const installNow=()=>{if(liveNow.current.running)return;setNotInstalled(false);setRunFailed(false);setAgainTries(0);setInstallWait(n=>n||live.readiness?.can_generate?1:0);void live.run();};
  // Never once the setup has run: an executed setup that is still loading its saved transaction is not being prepared.
- const quietPrepare=!live.stopped&&!prepGaveUp&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!keptWords&&!askWait&&!currentId&&!live.readiness?.execution_confirmed&&((installWait>0&&(!live.preparationError||installError||live.running))||installMissing||(installing&&(live.canRun||live.running)&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&!live.awaitingConfirmation)||(!!live.readiness?.can_generate));
+ const quietPrepare=!live.stopped&&!prepGaveUp&&!limitsFirst&&!error&&!paidRefused&&!unchecked&&!savedUnread&&!keptWords&&!askWait&&!currentId&&!live.readiness?.execution_confirmed&&((installWait>0&&(!live.preparationError||installError||live.running))||installMissing||(installing&&(live.canRun||live.running)&&!live.runError&&!live.registrationUnknown&&!live.preparationError&&!live.awaitingConfirmation)||(!!live.readiness?.can_generate));
  useEffect(()=>{if(!live.stopped&&!askWait&&!currentId&&!pending&&!busy&&!error&&recoveryReady&&attemptReady&&!!transport&&!!scope&&live.readiness?.can_generate&&autoPrepared.current!==key){autoPrepared.current=key;void prepare();}},[currentId,pending,busy,error,recoveryReady,attemptReady,transport,scope?.address,live.readiness?.can_generate,key,askWait,live.stopped]); // eslint-disable-line react-hooks/exhaustive-deps
- useEffect(()=>{if(!currentId||executed||dead||!scope)return;const timer=setInterval(()=>{if(!busy)void check();},SETUP_REVIEW_RECHECK_MS);return()=>clearInterval(timer);},[currentId?.safe_tx_hash,executed,dead,busy,scope?.address]); // eslint-disable-line react-hooks/exhaustive-deps
- useEffect(()=>{if(performed&&status&&!status.local_root_active&&artifact?.body.nothing_to_root!==true&&artifact?.body.installs_root!==false&&transport&&!busy&&!error&&currentId&&autoFinalized.current!==currentId.safe_tx_hash){autoFinalized.current=currentId.safe_tx_hash;void finalize();}},[performed,status?.local_root_active,artifact?.body.nothing_to_root,artifact?.body.installs_root,transport,busy,error,currentId?.safe_tx_hash]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(!currentId||executed||spent||!scope)return;const timer=setInterval(()=>{if(!busy)void check();},SETUP_REVIEW_RECHECK_MS);return()=>clearInterval(timer);},[currentId?.safe_tx_hash,executed,spent,busy,scope?.address]); // eslint-disable-line react-hooks/exhaustive-deps
+ useEffect(()=>{if(performed&&status&&!status.local_root_active&&artifact?.body.nothing_to_root!==true&&artifact?.body.installs_root!==false&&transport&&!busy&&!error&&!savedUnread&&currentId&&autoFinalized.current!==currentId.safe_tx_hash){autoFinalized.current=currentId.safe_tx_hash;void finalize();}},[performed,status?.local_root_active,artifact?.body.nothing_to_root,artifact?.body.installs_root,transport,busy,error,currentId?.safe_tx_hash]); // eslint-disable-line react-hooks/exhaustive-deps
  useEffect(()=>{if(performed&&(status?.local_root_active||artifact?.body.nothing_to_root)&&currentId&&verifiedFor.current!==currentId.safe_tx_hash){verifiedFor.current=currentId.safe_tx_hash;onVerified();}},[performed,status?.local_root_active,artifact?.body.nothing_to_root,currentId?.safe_tx_hash]); // eslint-disable-line react-hooks/exhaustive-deps
  // A proposer stage the rail skipped (owner export chosen, or a network with no Safe service) says why, once, on the review.
  const proposerStage=live.rail?.stages.find(s=>s.id==='proposer_set')?.status;
@@ -445,6 +546,10 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
    .catch(()=>{if(!alive)return;setLimitsFailed(true);again();});
   return()=>{alive=false;clearTimeout(timer);};},[limitsPendingFlag,key,limitsTry]);
  const retryLimits=()=>{limitsFails.current=0;setLimitsTry(v=>v+1);};
+ // The waiting limits name other wallets than this setup has now: they can never be signed, so the owner sets them again
+ // here. The new draft takes the old one's place, and only what is then shown is signed.
+ const [limitsAgain,setLimitsAgain]=useState(false);
+ useEffect(()=>setLimitsAgain(false),[key]);
  const {signMessageAsync:signLimitsMessage}=useSignMessage();
  // A user who pasted their address (or opened a new browser) has no wallet connected; connect first, in the same click.
  const {isConnected:walletConnected,address:walletAddress}=useAccount();
@@ -494,11 +599,11 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
  const historicalVerified=!!simulation&&!!currentId&&simulationMatches(simulation,currentId)&&simulation.status==='verified'&&simulation.historical===true&&typeof simulation.block_number==='number';
  const simNote=historicalVerified||!artifact?null:simulationNote(artifact.body as {sim?:unknown;simulation_unverified?:SimulationUnverified|null},simulation as never);
  // Approved and executed: activating runs by itself (autoFinalized above), shown as the first row of the finishing list.
- if(performed&&!status?.local_root_active&&artifact?.body.nothing_to_root!==true&&!error)return <FinishingList activated={false} protection="pending"/>;
+ if(performed&&!status?.local_root_active&&artifact?.body.nothing_to_root!==true&&!error&&!savedUnread)return <FinishingList activated={false} protection="pending"/>;
  // Once active, the finishing list stays up while the next screen takes over, so "Your setup is approved." never flashes.
- if(performed&&status?.local_root_active&&finishingNext&&!error)return <FinishingList activated protection="active"/>;
+ if(performed&&status?.local_root_active&&finishingNext&&!error&&!savedUnread)return <FinishingList activated protection="active"/>;
  // Handed over after a reload before the transaction is known; no heading until the recovery read lands.
- if(quietUntilKnown&&!recoveryReady&&!currentId&&!error)return <QuietChecking chain={context.chain} onCheck={()=>live.recheck()}/>;
+ if(quietUntilKnown&&!recoveryReady&&!currentId&&!error&&!savedUnread)return <QuietChecking chain={context.chain} onCheck={()=>live.recheck()}/>;
  // Orbit couldn't download what the setup needs. Said as that as soon as the run reports it, with one retry.
  if(downloadFailed)return <section className="wz-stop" data-stop="setup-review" data-download-failed="">
   <h2 className="wz-h">Your setup couldn’t be prepared.</h2>
@@ -512,37 +617,49 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   <h2 className="wz-h">Preparing your setup.</h2>
   {secondStep&&<p className="wz-small" role="status" data-step="2">{STEP_TWO_PREPARING}</p>}
   {installMissing?<p className="wz-lede" role="status" data-install-again="">{againWords??INSTALL_AGAIN} <button type="button" className="wz-text-link" onClick={installNow}>Try again now</button></p>
-   :<LateLine normal={RUNNING_LEDE} onCheck={()=>live.recheck()}/>}
+   :<LateLine normal={RUNNING_LEDE} waitsFor={installing?WAITS_PACKAGES:WAITS_APPROVAL} onCheck={()=>live.recheck()}/>}
   <PreparationProgress stage={installing?PREP_INSTALL(true):PREP_APPROVAL(true)} stages={[PREP_INSTALL(installing,!installing),PREP_APPROVAL(!installing,false)]}/>
  </section>;
  // Only the draft that carries the signed limits over is called "the same"; other limits show as they are.
  const carried=!!limits&&carriedLimitsId()===limits.id;
  const addedName=context.source&&scope?chainName(scope.chain).replace(/ mainnet$/,''):null;
+ const form=live.limitsForm,setAgain=form&&!context.source&&limits?.scope_matches===false?()=>setLimitsAgain(true):undefined;
+ if(limitsAgain&&form)return <section className="wz-stop" data-stop="setup-limits">
+  <h2 className="wz-h">Set your agent’s limits.</h2>
+  <p className="wz-lede">{LIMITS_PURPOSE}</p>
+  <MandateLimits why={form.why} presets={form.presets} waitChainId={form.chainId} submitLabel="Continue to approve" readPending={NONE_WAITING} onReady={()=>{setLimitsAgain(false);setLimits(null);retryLimits();live.recheck();}}/>
+ </section>;
+ // Neither setup is turned on and Orbit can't say which one ran: nothing here offers to approve, prepare or continue one.
+ if(undecided)return <section className="wz-stop" data-stop="setup-review" data-which-setup={undecided.again?'unconfirmed':'unknown'}>
+  <h2 className="wz-h">{NONE_KNOWN_ACTIVE_TITLE}</h2><p className="wz-lede" role="status">{undecided.words}</p>
+  {undecided.again&&<button type="button" className="wz-primary" disabled={busy} onClick={()=>void check()}>Try again</button>}
+ </section>;
  const restView=limitsFirst&&!currentId?<section className="wz-stop" data-stop="setup-review" data-limits-first="">
   <h2 className="wz-h">Sign your limits first.</h2>
   <p className="wz-lede">{carried?`Your limits stay the same. You sign them again so they also cover ${addedName??'this wallet'}. Your wallet asks you to sign them, then to approve the setup.`:`Your limits need to cover ${addedName??'this wallet'} first. Check them below. Your wallet asks you to sign them, then to approve the setup.`}</p>
-  {limitsOwed&&<YourLimits proposal={limits!} onRetry={retryLimits} adding={carried?addedName:null} addingNetwork={!!addedName}/>}
+  {limitsOwed&&<YourLimits proposal={limits!} onRetry={retryLimits} onSetAgain={setAgain} adding={carried?addedName:null} addingNetwork={!!addedName}/>}
   {!limits&&<p className="wz-small" role="status">{limitsAmbiguous?'More than one set of limits is waiting, so Orbit can’t tell which to sign. Ask your agent which one is for this setup.':!limitsPendingFlag?'Your limits aren’t ready to sign yet. Checking again…':'Reading your limits…'} <button type="button" className="wz-text-link" onClick={()=>{retryLimits();live.recheck();live.retryCarryOver?.();}}>Check again</button></p>}
   {limitsLine&&<p className="wz-small" role="status">{limitsLine}</p>}
   <div className="wz-actions"><button type="button" className="wz-primary wz-wallet" disabled={busy||limitsSigning||!limitsShown} onClick={()=>void approveLimitsFirst()}>{limitsSigning?'Waiting for your wallet…':'Approve with your wallet'}</button></div>
   {stepLine&&<p className="wz-small" role="status" data-step="1">{stepLine}</p>}
- </section>:<section className="wz-stop" data-stop="setup-review"><h2 className="wz-h">{askWait?'One choice before you approve.':performed?(status?.local_root_active?'Your setup is approved.':'Approved. Finishing up.'):executed?'Setup transaction history':dead?'Your setup didn’t go through.':currentId?(signing?'Waiting for you.':'Approve your setup.'):keptWords&&!currentId?'Your earlier update is still waiting.':error?'Your setup couldn’t be prepared.':live.stopped&&!currentId?'Your setup is waiting.':live.readiness?.can_generate?'Preparing your setup…':'Prepare your packages.'}</h2><p className="wz-lede">{askWait?'Choose it, and Orbit prepares your setup with it.':performed?(status?.local_root_active?'Your permissions are active.':'You approved it; Orbit is activating the change.'):executed?'This setup transaction has executed. Current setup readiness is checked separately.':dead?'It was turned down in your Safe app, so nothing changed. Prepare it again to approve a fresh one.':signing?'Sign and execute it in your Safe app. This page updates by itself.':currentId?'Check what your agent will be allowed to do, then approve it once with your wallet.':error?'Nothing was sent.':live.stopped&&!currentId?'Nothing was sent.':live.readiness?.can_generate?'Getting the approval ready for you.':'Orbit installs the packages you chose and gets your setup ready to approve.'}</p>{scope&&currentId&&signing&&<div className="wz-proposer-safe"><Address label="Wallet" value={scope.address} chain={scope.chain}/></div>}
+ </section>:<section className="wz-stop" data-stop="setup-review"><h2 className="wz-h">{askWait?'One choice before you approve.':performed?(status?.local_root_active?'Your setup is approved.':'Approved. Finishing up.'):executed?'Setup transaction history':otherRan?(compared?EARLIER_RAN_TITLE:NONE_KNOWN_ACTIVE_TITLE):dead?'Your setup didn’t go through.':currentId?(signing?'Waiting for you.':'Approve your setup.'):keptWords&&!currentId?'Your earlier update is still waiting.':error?'Your setup couldn’t be prepared.':couldNotCheck?UNCHECKED_TITLE:live.stopped&&!currentId?'Your setup is waiting.':live.readiness?.can_generate?'Preparing your setup…':'Prepare your packages.'}</h2>{!(couldNotCheck&&!error&&!askWait&&!performed&&!executed&&!otherRan&&!dead)&&<p className="wz-lede">{askWait?'Choose it, and Orbit prepares your setup with it.':performed?(status?.local_root_active?'Your permissions are active.':'You approved it; Orbit is activating the change.'):executed?'This setup transaction has executed. Current setup readiness is checked separately.':otherRan?otherRan:dead?'It was turned down in your Safe app, so nothing changed. Prepare it again to approve a fresh one.':signing?'Sign and execute it in your Safe app. This page updates by itself.':currentId?'Check what your agent will be allowed to do, then approve it once with your wallet.':error?'Nothing was sent.':live.stopped&&!currentId?'Nothing was sent.':live.readiness?.can_generate?'Getting the approval ready for you.':'Orbit installs the packages you chose and gets your setup ready to approve.'}</p>}{scope&&currentId&&signing&&<div className="wz-proposer-safe"><Address label="Wallet" value={scope.address} chain={scope.chain}/></div>}
   {/* The Safe transaction number this review is bound to, as the Safe app shows it. */}
   {currentId&&!executed&&signing&&status&&typeof status.reviewed_nonce==='number'&&<p className="wz-small">In your Safe app this is transaction #{status.reviewed_nonce}.</p>}
   {/* Only the file route Orbit itself records says why; a download chosen here keeps the wallet-route words away. */}
   {!dead&&live.readiness?.proposal_transport==='owner_export'&&proposerStage?.kind==='skipped'&&<p className="wz-small" role="status">{proposerStage.reason}</p>}
-  {error&&<Trouble sentence="That step did not complete. Nothing was sent twice."/>}
+  {error&&<Trouble sentence={(errorWords?.of===error?errorWords.words:null)??(error===STEP_UNCONFIRMED?STEP_UNCONFIRMED:"That step did not complete. Nothing was sent twice.")} {...(error===STEP_UNCONFIRMED?{primary:{label:"Check again",disabled:busy,onClick:()=>{if(currentId)void check();else{setError(null);live.recheck();}}}}:{})}/>}
+  {savedUnread&&!live.stopped&&<Trouble sentence={savedTries.current<UNCHECKED_AGAIN_MS.length?SAVED_AGAIN:SAVED_OVER} primary={{label:'Check again',onClick:()=>{savedTries.current=0;readSaved();},disabled:busy}}/>}
   {/* Said once: while the setup page shows the run's own stop card, this one stays away. */}
-  {unchecked&&!currentId&&!live.stopped&&<Trouble sentence="Orbit couldn’t check your setup safely just now, so nothing was prepared and nothing was sent." note={unchecked.retry?'Try again in a moment.':UNCHECKED_LATER} primary={unchecked.retry?{label:'Try again',onClick:()=>{setUnchecked(null);void prepare();},disabled:busy}:{label:'Check again',onClick:()=>{setUnchecked(null);setAgainTries(0);live.recheck();void prepare();},disabled:busy}}/>}
+  {unchecked&&!currentId&&!live.stopped&&<Trouble sentence={unchecked.retry&&uncheckedTries.current[unchecked.kind]<UNCHECKED_AGAIN_MS.length?UNCHECKED_AGAIN:UNCHECKED_OVER} primary={{label:'Check again',onClick:()=>{setUnchecked(null);uncheckedTries.current={simulation:0,read:0};setAgainTries(0);live.recheck();void prepare();},disabled:busy}}/>}
   {secondStep&&!currentId&&!error&&<p className="wz-small" role="status" data-step="2">{STEP_TWO_PREPARING}</p>}
   {keptWords&&!currentId&&<p className="wz-small" role="status" data-kept-update="">{keptWords}</p>}
   {keptWords&&!currentId&&transport?.discardBatch&&<div className="wz-actions"><button className="wz-primary" disabled={busy} onClick={()=>void prepareAgain()}>Prepare again</button></div>}
   {keptWords&&!currentId&&againLine&&<p className="wz-small" role="status">{againLine}</p>}
-  {askWait&&scope&&<WaitChoice chainId={scope.chainId} busy={busy} onSaved={()=>{setWaitNeeded(false);setWaitSaved(true);if(live.readiness?.can_generate)void prepare();else live.recheck();}}/>}
+  {askWait&&scope&&<WaitChoice chainId={scope.chainId} busy={busy} canSave={live.readiness?.module_wait?.can_save!==false} chosen={waitChosen} onPicked={setWaitPicked} onSaved={()=>{setWaitNeeded(false);setWaitPicked(false);setWaitSaved(true);if(live.readiness?.can_generate)void prepare();else live.recheck();}}/>}
   {!currentId&&!live.readiness?.can_generate&&live.preparationCause&&<div className="setup-preparation-inline" role="status"><PreparationCauseTrouble cause={live.preparationCause} onBack={live.backToPackages}/></div>}
   {/* A reviewed update already waits for approval, so there is nothing to prepare here. */}
   {!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready===true&&<div className="setup-preparation-inline" role="status" data-setup-waiting=""><p>{UPDATE_WAITING}</p><button className="wz-ghost" onClick={()=>{setError(null);setRetry(v=>v+1);void live.checkRequestStatus();}}>Check again</button></div>}
-  {!askWait&&!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready!==true&&<div className="setup-preparation-inline" role="status">{(live.registrationUnknown||live.running||live.preparationError||live.preparationRetry)&&<p>{live.registrationUnknown?'Proposer access is still being checked. You can switch to owner export on the previous screen.':live.running||prepRetrying?'Preparing your packages…':live.preparationRetry?PREPARATION_NETWORK:'Preparation needs attention. Check status or ask your agent for help.'}</p>}{live.runError&&<Trouble sentence="Setup stopped before finishing. Check the current status before continuing." primary={{label:'Check status',onClick:()=>void live.checkRequestStatus()}}/>}{live.awaitingConfirmation&&<p>Checking the previous request. It will not be sent again.</p>}<button className="wz-primary" disabled={!live.canRun||live.running||prepRetrying||live.awaitingConfirmation||!!live.runError} onClick={()=>{setPrepTries(0);void live.run();}}>{live.running||prepRetrying?'Preparing…':live.preparationRetry?'Try again':'Prepare'}</button>{(live.registrationUnknown||live.readiness?.proposal_transport==='owner_export')&&<button className="wz-ghost" disabled={busy||!transport||live.running||live.awaitingConfirmation} onClick={()=>void run(async valid=>{if(!transport)return;await transport.selectTransport(context,'owner_export');if(!valid())return;setOwnerExport(true);live.recheck();})}>{live.readiness?.proposal_transport==='owner_export'?'Refresh owner-export setup':'Use owner export instead'}</button>}</div>}
+  {!askWait&&!currentId&&!live.readiness?.can_generate&&!live.preparationCause&&live.readiness?.owner_batch_ready!==true&&<div className="setup-preparation-inline" role="status">{(live.registrationUnknown||live.running||live.preparationError||live.preparationRetry)&&<p>{live.registrationUnknown?'Proposer access is still being checked. You can switch to owner export on the previous screen.':live.running||prepRetrying?'Preparing your packages…':live.preparationRetry?PREPARATION_NETWORK:'Preparation needs attention. Check status or ask your agent for help.'}</p>}{live.runError&&!(couldNotCheck&&(live.runErrorLine??RUN_STOPPED)===RUN_STOPPED)&&<Trouble sentence={live.runErrorLine??RUN_STOPPED} primary={{label:'Check status',onClick:()=>void live.checkRequestStatus()}}/>}{live.awaitingConfirmation&&<p>Checking the previous request. It will not be sent again.</p>}<button className="wz-primary" disabled={!live.canRun||live.running||prepRetrying||live.awaitingConfirmation||!!live.runError} onClick={()=>{setPrepTries(0);void live.run();}}>{live.running||prepRetrying?'Preparing…':live.preparationRetry?'Try again':'Prepare'}</button>{(live.registrationUnknown||live.readiness?.proposal_transport==='owner_export')&&<button className="wz-ghost" disabled={busy||!transport||live.running||live.awaitingConfirmation} onClick={()=>void run(async valid=>{if(!transport)return;await transport.selectTransport(context,'owner_export');if(!valid())return;setOwnerExport(true);live.recheck();})}>{live.readiness?.proposal_transport==='owner_export'?'Refresh owner-export setup':'Use owner export instead'}</button>}</div>}
   {pending&&!executed&&!dead&&<p className="wz-small" role="status">{attempt?.outcome==='proposed'?'Proposal submitted. You still need to sign and execute it.':'The proposal outcome is unknown. It may already be in your wallet’s queue.'} This transaction will not be submitted again automatically.</p>}
   {pending&&!executed&&!dead&&attempt?.outcome==='unknown'&&<button className="wz-ghost" disabled={busy} onClick={()=>void recheckSend()}>Check and finish sending</button>}
   {/* Orbit says why it couldn't test-run, and a re-run is offered only where it can help. */}
@@ -557,14 +674,19 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
   {/* Adding a network: said once before the approval, here unless the spending-plan summary already said it. */}
   {artifact&&!executed&&!signing&&addedName&&!swapFeeSaid(context.chain)&&<p className="wz-small" data-swap-fee="">{SWAP_FEE_LINE}</p>}
   {artifact&&!executed&&!signing&&<ProtectionDisclosureLine disclosure={disclosure}/>}
-  {limitsOwed&&!executed&&<YourLimits proposal={limits!} onRetry={retryLimits} adding={carried?addedName:null} addingNetwork={!!addedName}/>}
+  {limitsOwed&&!executed&&<YourLimits proposal={limits!} onRetry={retryLimits} onSetAgain={setAgain} adding={carried?addedName:null} addingNetwork={!!addedName}/>}
   {limitsPendingFlag&&!limitsDone&&!limits&&!executed&&<p className="wz-small" role="status">{limitsAmbiguous?'More than one set of limits is waiting, so Orbit can’t tell which to sign. Ask your agent to clear the extra one, then check again.':limitsFailed?'Orbit couldn’t read your limits just now. Checking again…':'Reading your limits…'}{(limitsAmbiguous||limitsFailed)&&<> <button type="button" className="wz-text-link" onClick={retryLimits}>Try again</button></>}</p>}
   {limitsLine&&<p className="wz-small" role="alert">{limitsLine}</p>}
   {artifact&&!executed&&!plainSummary&&!signing&&<section className="setup-readable-review" aria-label="Setup summary"><SetupEffects artifact={artifact} exportMode={exportMode} settings={false}/></section>}
+  {compared&&<div data-compared=""><p className="wz-small" role="status">{comparedLine}</p>
+   {!!compared.only_in_active?.length&&<><p className="wz-small">Active now, but not in the one you just signed:</p><ul className="wz-small">{compared.only_in_active.map(l=><li key={l}>{l}</li>)}</ul></>}
+   {!!compared.only_in_just_signed?.length&&<><p className="wz-small">In the one you just signed, but not active:</p><ul className="wz-small">{compared.only_in_just_signed.map(l=><li key={l}>{l}</li>)}</ul></>}
+   {compared.same===false&&(compared.permissions_differ||!compared.only_in_active?.length&&!compared.only_in_just_signed?.length)&&<p className="wz-small">Its packages or permissions are different.</p>}
+   {activeReview&&transport&&<button className="wz-primary" disabled={busy} onClick={()=>void continueActive()}>{busy?'Finishing…':'Continue with the active setup'}</button>}</div>}
   {currentId&&<div className="setup-owner-actions">{performed?<>{status?.local_root_active?<p role="status">Your setup is active.</p>:error?<button className="wz-primary" disabled={busy||!transport} onClick={()=>void finalize()}>{busy?'Finishing…':'Finish'}</button>:<p role="status">{busy?'Finishing…':'Activating your setup.'}</p>}</>:executed?<><p>Check the current setup in the console. Do not sign or execute this historical batch again.</p><button className="wz-ghost" disabled={busy} onClick={()=>void check()}>{busy?'Checking current state…':'Check current state'}</button></>:<>
     {/* The same gates as every other approve action — a ready
         artifact, complete requirements, a known route, nothing in flight. */}
-    {walletApprove&&!limitsBlock&&<WalletApproveSetup key={currentId.safe_tx_hash} autoStart={secondStep} owners={live.status?.predicted_safe?.owners??null} acknowledge={ackProtection} expectedSafeTxHash={currentId.safe_tx_hash} before={limitsOwed?{run:signLimits}:undefined} safe={scope.safe} chainId={context.chainId} onDone={()=>{stepTwoOwed.delete(stepKey);live.recheck();void check();}}/>}
+    {walletApprove&&!limitsBlock&&<WalletApproveSetup key={currentId.safe_tx_hash} autoStart={secondStep} owners={live.status?.predicted_safe?.owners??null} acknowledge={ackProtection} expectedSafeTxHash={currentId.safe_tx_hash} before={limitsOwed?{run:signLimits}:undefined} safe={scope.safe} chainId={context.chainId} onDone={()=>{stepTwoOwed.delete(stepKey);live.recheck();void check();}} onEarlierRan={(words,compared)=>{stepTwoOwed.delete(stepKey);setEarlierRan({hash:currentId.safe_tx_hash,words,compared});live.recheck();void check();}}/>}
     {unreadAgain&&<>{plainSummary&&<p className="wz-small" role="alert">{OMISSION_COPY.chain_did_not_answer}</p>}<button className="wz-primary" disabled={busy} onClick={()=>void prepareAgain()}>Prepare again</button></>}
     {!signing&&!dead&&!unreadAgain&&(!routeKnown?(routeLate?<><p role="status">We couldn’t confirm how you approve.</p><button className="wz-primary" onClick={()=>live.recheck()}>Check again</button><button className="wz-ghost" disabled={busy} onClick={()=>setOwnerExport(true)}>Download for your Safe app instead</button></>:<p className="wz-small" role="status">Checking how you approve…</p>):exportMode?<><p>Download the transaction, then import it under New transaction <Glyph c="→"/> Transaction Builder in your Safe app.</p>{exportMode&&scope&&!downloaded&&status?.owner_exported!==true&&(context.chainId===1||context.chainId===8453)&&<div className="setup-proposer-offer"><p className="wz-small">Rather not import files? Approve Orbit’s proposal key once with your approval key. After that, changes wait in the queue of your wallet, a Safe smart wallet that you control, for you to approve; the file stays available if the queue can’t be used.</p><ProposerApprove safe={scope.safe} safeAddress={scope.address} chain={context.chain} chainId={context.chainId} label="Approve once with your approval key" className="wz-ghost" onDone={async()=>{try{await consoleCall('use_safe_service_for_setup',{chain:context.chain,safe:scope.safe,expected_safe:scope.address,expected_chain_id:context.chainId});setOwnerExport(false);}catch{/* not confirmed yet: the file route stays */}live.recheck();}}/></div>}<button className="wz-primary" disabled={busy||!artifact||missingRequirements} onClick={()=>void download()}>Download for your Safe app</button></>:(()=>{const safeRoutes=<>{proposerApproved||!scope?<button className={walletApprove?"wz-ghost":"wz-primary"} disabled={busy||pending||!artifact||!attemptReady||live.registrationUnknown||missingRequirements} onClick={()=>void propose()}>Send to your Safe app instead</button>
       // The proposal key isn't approved at first setup; choosing the Safe app asks for it once here, and Orbit then
@@ -583,16 +705,19 @@ export function SetupReview({context,live,identity,onIdentity,onForgetIdentity,t
         nothing took effect and the nonce is spent, without attributing a cause. */}
     {status?.superseded&&<p role="status">{status.next}</p>}
     {status&&!status.superseded&&!dead&&status.execution_status!=='pending'&&<p role="status">{status.execution_status==='not_observed'?'Your setup didn’t take effect: your wallet moved past it, so it can’t run now. Prepare it again to approve a fresh one.':'Your wallet ran this transaction. Check again to see your current setup.'}</p>}
-    {canPrepareAgain(status,null)&&transport?.discardBatch&&<button className="wz-primary" disabled={busy} onClick={()=>void prepareAgain()}>Prepare again</button>}
+    {canPrepareAgain(status,null)&&!activeReview&&transport?.discardBatch&&<button className="wz-primary" disabled={busy} onClick={()=>void prepareAgain()}>Prepare again</button>}
     {againLine&&<p className="wz-small" role="status">{againLine}</p>}
 
    </>}</div>}
-  {!currentId&&!askWait&&!live.stopped&&live.readiness?.can_generate&&(error?<button className="wz-primary" disabled={busy||pending||!scope||!attemptReady||!recoveryReady} onClick={()=>void prepare()}>{busy?'Preparing…':'Try again'}</button>:<p className="wz-small" role="status">{busy?'Preparing your setup…':!recoveryReady?'Checking for an existing transaction…':'Preparing your setup…'}</p>)}
+  {/* Nothing is being prepared while a card above says what couldn't be checked. */}
+  {!currentId&&!askWait&&!live.stopped&&!unchecked&&!savedUnread&&live.readiness?.can_generate&&(error?<button className="wz-primary" disabled={busy||pending||!scope||!attemptReady||!recoveryReady} onClick={()=>{savedTries.current=0;void prepare();}}>{busy?'Preparing…':'Try again'}</button>:<p className="wz-small" role="status">{busy?'Preparing your setup…':!recoveryReady?'Checking for an existing transaction…':'Preparing your setup…'}</p>)}
   {/* The one collapsed fold. It holds the exact calls whenever the plain summary shows or the owner is
       signing, and Orbit's raw reason when the limits couldn't be shown. */}
   {artifact&&!executed&&(plainSummary||signing)&&<details className="setup-readable-review"><summary>Technical details</summary>{limits?.rows_error&&<p className="wz-small">Limits: {limits.rows_error}</p>}{foldsSettings&&<SettingsApproval value={artifact.body.settings_review} chain={artifact.identity.expected_chain_id} part="folded"/>}<SetupEffects artifact={artifact} exportMode={exportMode} settings={false}/></details>}
-  {currentId&&!artifact&&<Trouble sentence="The reviewed transaction is on record, but its export file is unavailable. Check execution or recover the saved file; nothing is generated again."/>}
-  <div className="wz-actions setup-recovery-actions">{error&&<button className="wz-ghost" disabled={busy} onClick={()=>setRetry(v=>v+1)}>Recover reviewed transaction</button>}</div>
+  {/* The button stays until the setup is read: the regular status check clears `error`, and its button with it. */}
+  {savedMissing&&<Trouble sentence={SAVED_REFUSED} primary={{label:'Check again',onClick:()=>setRetry(v=>v+1),disabled:busy}}/>}
+  {currentId&&!artifact&&!savedUnread&&!savedRefused&&!error&&<p className="wz-small" role="status">Reading your saved setup…</p>}
+  <div className="wz-actions setup-recovery-actions">{error&&!savedMissing&&<button className="wz-ghost" disabled={busy} onClick={()=>setRetry(v=>v+1)}>Recover reviewed transaction</button>}</div>
  </section>;
  // While limits are owed, Orbit is asked first whether the spending plan and the limits can be
  // approved with one signature. Yes: one screen, then setup continues as after signing the limits. No (two_signatures,
@@ -633,6 +758,8 @@ export function SetupAllows({review,tokens,chain,unit,onChange}:{review:SetupEff
 
 /** How long to wait before reading the limits again after a miss; the last value repeats. */
 export const LIMITS_RETRY_MS = [2000, 5000, 10000, 30000];
+/** The limits form asks for new limits although unusable ones wait. */
+const NONE_WAITING=async()=>({proposals:[]});
 /** The global mandate proposal key, as the server stores it. */
 const GLOBAL_PROPOSAL = "*global*";
 
@@ -640,7 +767,8 @@ const GLOBAL_PROPOSAL = "*global*";
  *  included). With no rows there is nothing safe to show, and the page signs nothing. */
 /** The limits rows a person reads first (Orbit's own row labels): per action, per day, position and protocol shares, perp leverage. */
 const MAIN_LIMIT=[/^Most per (action|day)$/,/^Most in one holding$/,/^Most with one provider$/,/^Per-(transaction|action) cap$/,/^Daily deployment/,/^Max position concentration$/,/^Max protocol concentration$/,/Max perp leverage$/];
-export function YourLimits({proposal,onRetry,adding=null,addingNetwork=false}:{proposal:Proposal;onRetry:()=>void;
+export function YourLimits({proposal,onRetry,onSetAgain,adding=null,addingNetwork=false}:{proposal:Proposal;onRetry:()=>void;
+ /** Opens the limits form, where the waiting limits name other wallets and can never be signed. */ onSetAgain?:()=>void;
  /** Adding a network: the same limits, signed again to cover it. */ adding?:string|null;
  /** Adding a network, where other waiting limits that miss the new wallet need the owner, not a retry. */ addingNetwork?:boolean}){
  const scopeChanged=proposal.scope_matches===false;
@@ -650,7 +778,7 @@ export function YourLimits({proposal,onRetry,adding=null,addingNetwork=false}:{p
   {ok?<>{/* The main caps up front; every other row under All settings. */}
    <dl>{proposal.rows!.filter(r=>MAIN_LIMIT.some(m=>m.test(r.label))).map(r=><div key={r.label}><dt>{r.label}</dt><dd>{r.value}</dd></div>)}</dl>
    {proposal.rows!.some(r=>!MAIN_LIMIT.some(m=>m.test(r.label)))&&<details className="wz-details"><summary>All settings</summary><dl>{proposal.rows!.filter(r=>!MAIN_LIMIT.some(m=>m.test(r.label))).map(r=><div key={r.label}><dt>{r.label}</dt><dd>{r.value}</dd></div>)}</dl></details>}</>
-   :<p className="setup-allows-line" role="alert">{scopeChanged&&addingNetwork?'Other limits are waiting to be signed and don’t include this wallet yet. Sign or decline them in Settings first, then check again.':scopeChanged?'These limits are for a different set of wallets. Checking again…':'Orbit couldn’t read these limits just now. Checking again…'} <button type="button" className="wz-text-link" onClick={onRetry}>{scopeChanged&&addingNetwork?'Check again':'Try again'}</button></p>}
+   :<p className="setup-allows-line" role="alert">{scopeChanged&&addingNetwork?'Other limits are waiting to be signed and don’t include this wallet yet. Sign or decline them in Settings first, then check again.':scopeChanged&&onSetAgain?'These limits are for a different set of wallets. Set them again for this setup.':scopeChanged?'These limits are for a different set of wallets. Checking again…':'Orbit couldn’t read these limits just now. Checking again…'} {scopeChanged&&onSetAgain?<button type="button" className="wz-text-link" onClick={onSetAgain}>Set your limits again</button>:<button type="button" className="wz-text-link" onClick={onRetry}>{scopeChanged&&addingNetwork?'Check again':'Try again'}</button>}</p>}
   <p className="setup-allows-line">{adding?`Your limits stay the same. You sign them again so they also cover ${adding}. You can change them at any time later.`:'You sign these first, then the setup. You can change these limits at any time later.'}</p>
  </section>;
 }

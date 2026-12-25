@@ -48,24 +48,35 @@ export const settingsSaved = (approval: SettingsApprovalState | null | undefined
 /** The kinds the setup approval folds into its Technical details. Every other kind, known or not, stays in plain view. */
 const FOLDED = new Set(["gas_top_up", "module_cooldowns"]);
 
+/** A wait copied from another wallet: Orbit's note then has two lines, first the sentence that says so, then the note itself.
+ *  Only the line break counts, never the words, and only in the wait's own section. */
+function waitNote({ kind, note }: SettingsSection): { copied?: string; note?: string | null } {
+  const cut = kind === "module_cooldowns" && note ? note.indexOf("\n") : -1;
+  return cut > 0 ? { copied: note!.slice(0, cut), note: note!.slice(cut + 1) } : { note };
+}
+
 /** The settings this approval also approves, every row, with change tags. `part` splits them over two places, which
- *  together show every section once. */
+ *  together show every section once. A copied wait is said in the plain part, also while its section is folded. */
 export function SettingsApproval({ value, chain, part }: { value: unknown; chain: string | number | null; part?: "plain" | "folded" }) {
   const { text, blocked } = readSettingsReview(value);
   if (blocked && part === "folded") return null;
   if (blocked) return <section className="settings-approval" aria-label="Settings in this approval"><p role="alert">{SETTINGS_UNREADABLE}</p></section>;
   const sections = (text?.sections ?? []).filter(s => !part || FOLDED.has(s.kind) === (part === "folded"));
-  if (!text || sections.length === 0) return null;
+  const copied = part === "plain" ? (text?.sections ?? []).filter(s => FOLDED.has(s.kind)).flatMap(s => waitNote(s).copied ?? []) : [];
+  const said = copied.map(line => <p key={line} className="small" data-wait-copied="">{line}</p>);
+  if (!text || sections.length === 0) return said.length ? <>{said}</> : null;
   return <section className="settings-approval" aria-label="Settings in this approval">
     <h3>{text.heading}</h3>
     <p className="small">{text.lead}</p>
-    {sections.map((section, i) => <div key={`${section.kind}-${i}`} data-settings-kind={section.kind}>
+    {sections.map((section, i) => { const { copied: copiedHere, note } = waitNote(section); return <div key={`${section.kind}-${i}`} data-settings-kind={section.kind}>
       <h4>{section.title}</h4>
       {section.rows.length > 0 && <ul className="setup-effect-list">{section.rows.map((row, j) => {
         const tag = TAGS[row.status];
         return <li key={j} data-row-status={row.status}>{tag && <strong className="settings-tag">{tag}</strong>}{tag && " "}<AddressText text={row.text} chain={chain} />{row.detail && <p className="small">{row.detail}</p>}</li>;
       })}</ul>}
-      {section.note && <p className="small">{section.note}</p>}
-    </div>)}
+      {part !== "folded" && copiedHere && <p className="small" data-wait-copied="">{copiedHere}</p>}
+      {note && <p className="small">{note}</p>}
+    </div>; })}
+    {said}
   </section>;
 }

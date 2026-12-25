@@ -60,6 +60,7 @@ fn owner_sentences() -> Vec<String> {
     let sync = crate::Error::Rpc(format!("{INVENTORY_SYNC_FAILED}: get_logs failed"));
     let late = crate::Error::Config("the live read took longer than 540s".into());
     let other = crate::Error::Rpc("Portfolio chain identity unavailable".into());
+    let store = crate::Error::Internal(eyre::eyre!("{INVENTORY_SYNC_FAILED}: locked"));
     let caught = Some((49_558_234, 49_596_677));
     let mut out = vec![
         stale_snapshot_warnings(3 * 3600, 60)[0].clone(),
@@ -79,6 +80,7 @@ fn owner_sentences() -> Vec<String> {
         (&sync, caught),
         (&sync, None),
         (&other, None),
+        (&store, caught),
     ] {
         if let FreshReadFailure::Warn(w, note) =
             fresh_read_failure("hyperevm-safe", error, progress, Some(SAVED))
@@ -265,4 +267,18 @@ fn catching_up_says_how_far_in_plain_words_and_does_not_block() {
     // A catch-up can be stalled while the balances are old, so the note
     // claims nothing about them.
     assert!(!note.contains("update"), "{note}");
+}
+
+/// A failure of Orbit's own store never sends the owner to the network connection.
+#[test]
+fn a_store_failure_does_not_blame_the_connection() {
+    let store = crate::Error::Internal(eyre::eyre!("{INVENTORY_SYNC_FAILED}: locked"));
+    let words = refresh_failure_words(&store);
+    assert_eq!(words, "its balances couldn't be read");
+    for saved in [Some(SAVED), None] {
+        let said = match fresh_read_failure("base-safe", &store, None, saved) {
+            FreshReadFailure::Warn(w, _) | FreshReadFailure::Fail(w) => w,
+        };
+        assert!(!said.contains("network"), "{said}");
+    }
 }

@@ -163,12 +163,45 @@ fn a_price_above_the_signed_allowance_or_without_one_is_refused() {
         panic!("accepted");
     };
     assert!(e.to_string().contains("allowance"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("highest price allowed right now is 24.15 USDC"),
+        "{e}"
+    );
     // Exactly at the bound passes: mid 25, any allowance.
     assert!(spot_buy_bounds(&order, 2, 2_500_000_000, Some(1)).is_ok());
     // No signed allowance: Orbit has no number of its own, so it refuses.
     assert!(spot_buy_bounds(&order, 2, 2_500_000_000, None).is_err());
     // A zero mid is unreadable, never "anything goes".
     assert!(spot_buy_bounds(&order, 2, 0, Some(500)).is_err());
+}
+
+/// The highest price a refusal names passes when it is given, and the next one up doesn't.
+#[test]
+fn the_highest_price_named_is_one_hyperliquid_takes() {
+    for (mid, bps) in [
+        (2_345_670_000u64, 500u32),
+        (2_300_000_000, 37),
+        (99_990_000, 500),
+        (12_345_600_000_000, 11),
+        (1_234_500_000_000, 333),
+    ] {
+        let mut o = buy();
+        o.sz = 100_000_000_000;
+        let bound = mid / 10_000 * u64::from(10_000 + bps);
+        o.limitPx = highest_on_grid(bound, 2);
+        assert!(within_significant_figures(o.limitPx), "{mid}");
+        assert!(spot_buy_bounds(&o, 2, mid, Some(bps)).is_ok(), "{mid}");
+        assert!(bound - o.limitPx < (bound / 10_000).max(100), "{mid}");
+        o.limitPx = highest_on_grid(bound * 2, 2);
+        let e = spot_buy_bounds(&o, 2, mid, Some(bps)).unwrap_err();
+        let named = crate::pipeline::core_transfer::units_8(highest_on_grid(bound, 2));
+        assert!(
+            e.to_string()
+                .contains(&format!("allowed right now is {named} USDC")),
+            "{e}"
+        );
+    }
 }
 
 #[test]
@@ -330,6 +363,8 @@ fn a_spot_buy_is_judged_by_the_stricter_of_two_prices() {
     // It fits neither: the ordinary refusal.
     let e = at(2_300_000_000, 2_400_000_000).unwrap_err().to_string();
     assert!(e.contains("above the package's price allowance"), "{e}");
+    // 1 % above the lower price, 23, so that it fits both.
+    assert!(e.contains("allowed right now is 23.23 USDC"), "{e}");
     let count = |mids| {
         spot_buy_exposure(
             spot("44.0", "0.1", 1_000_000).as_ref(),
@@ -392,17 +427,31 @@ fn a_payload_that_is_not_a_whole_spot_order_is_not_recorded() {
     assert!(order_for_record(&other_action).is_none());
 }
 
-/// Every purchase has the same client id, so an answer found by it can be about another one: a
-/// spot order keeps the answer it had while its record held no order.
+/// Every purchase has the same client id. One Hyperliquid rejected is reported so, for good; a
+/// later one's fill is never shown as an earlier one's.
 #[test]
-fn a_spot_order_is_not_judged_by_its_client_id() {
+fn a_spot_order_is_judged_only_by_its_own_result() {
     let id = format!("{:#034x}", buy().cloid);
-    let sent = json!({"order": {"cloid": id, "asset": 10107, "sz_wire": "50000000"}});
-    let later = json!({"status": "order", "order": {"status": "filled",
-        "order": {"oid": 7, "cloid": id, "origSz": "0.5", "sz": "0.0"}}});
-    let fills = json!([{"oid": 7, "sz": "0.5", "px": "24.0", "tid": 1}]);
+    let sent = json!({"order": {"cloid": id, "asset": 10107, "is_buy": true,
+        "sz_wire": "50000000", "limit_px_wire": "2500000000"}});
+    let answer = |state: &str, left: &str, coin: &str, at_ms: u64| {
+        json!({"status": "order", "order": {"status": state, "order": {"oid": 7, "cloid": id,
+            "coin": coin, "side": "B", "limitPx": "25.0", "origSz": "0.5", "sz": left,
+            "timestamp": at_ms}}})
+    };
+    let rejected = answer("iocCancelRejected", "0.5", "@107", 1_002_000);
+    let out = order_outcome(&sent, Some(&rejected), Some(&json!([])), 1_000);
+    assert_eq!(out["state"], "no_fill");
+    let own = answer("filled", "0.0", "@107", 1_002_000);
     assert_eq!(
-        order_outcome(&sent, Some(&later), Some(&fills)),
-        order_outcome(&json!({}), None, None)
+        order_outcome(&sent, Some(&own), None, 1_000)["state"],
+        "filled"
     );
+    let later = answer("filled", "0.0", "@107", 9_000_000);
+    let another_pair = answer("filled", "0.0", "@1", 1_002_000);
+    for other in [later, another_pair] {
+        let out = order_outcome(&sent, Some(&other), None, 1_000);
+        assert_eq!(out["state"], "unresolvable");
+        assert_eq!(out["status_line"], ANOTHER_ORDER_LINE);
+    }
 }

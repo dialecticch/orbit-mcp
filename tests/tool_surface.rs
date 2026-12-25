@@ -119,6 +119,7 @@ fn expected_tools() -> Vec<&'static str> {
             "get_quick_setup_run",
             "fund_guardian",
             "get_swap_quote",
+            "check_move",
             "propose_global_mandate",
             // The interview, read without proposing anything.
             "get_mandate_interview",
@@ -360,8 +361,16 @@ default_context = true
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
         for kept in [
+            "finalize_root_update",
+            "get_onboarding_status",
+            "open_owner_wizard",
             "open_tools",
+            "owner_signed_step",
+            "portal_link",
+            "portal_pairings",
+            "prepare_hyperliquid_signer_removal",
             "record_review_outcome",
+            "self_update",
             "set_execution_paused",
         ] {
             assert!(

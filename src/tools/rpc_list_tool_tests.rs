@@ -204,7 +204,7 @@ async fn a_hyperevm_list_names_a_connection_that_cant_serve_orders() {
         check["note"]
             .as_str()
             .unwrap()
-            .starts_with("Connection 2 doesn't read Hyperliquid account data"),
+            .starts_with("Connection 2 can't answer right now. Orbit uses your other connection"),
         "{body}"
     );
     assert_eq!(

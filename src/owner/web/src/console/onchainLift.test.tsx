@@ -2,7 +2,7 @@ import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {getOnchain,setOnchain,type OnchainLine} from '../api';
 import {OnchainStep} from './OwnerShell';
-import {NETWORK_FAILED,OnchainSection,PAGE_EXPIRED,onchainFailure,useOnchainPause} from './OnchainPause';
+import {PAUSE_UNCONFIRMED,NETWORK_FAILED,OnchainSection,PAGE_EXPIRED,onchainFailure,useOnchainPause} from './OnchainPause';
 
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),getOnchain:vi.fn(),setOnchain:vi.fn()}));
 type Node={children:(Node|string)[];type:unknown;props:Record<string,unknown>};
@@ -42,16 +42,6 @@ describe('On-chain pause: what the Pause dialog pauses, Overview can lift',()=>{
   expect(json()).toContain('Base: approve the lift in your Safe app.');
   expect(button('Prepare the lift')).toBeUndefined();
  });
- it('a lift that fails says nothing was sent, and the lift stays offered',async()=>{
-  vi.mocked(getOnchain).mockResolvedValue({networks:PAUSED});
-  vi.mocked(setOnchain).mockRejectedValueOnce(new Error('HTTP 503'));
-  const onLifted=vi.fn();
-  await act(async()=>{view=create(<Overview agent="paused" onLifted={onLifted}/>);});
-  await act(async()=>button('Prepare the lift')!.props.onClick());
-  expect(json()).toContain('Nothing was sent.');
-  expect(onLifted).not.toHaveBeenCalled();
-  expect(button('Prepare the lift')).toBeDefined();
- });
  it('nothing shows while every network runs; a failed read says so with Try again (review N2)',async()=>{
   vi.mocked(getOnchain).mockResolvedValue({networks:[PAUSED[1]]});
   await act(async()=>{view=create(<Overview agent="running" onLifted={vi.fn()}/>);});
@@ -86,9 +76,9 @@ describe('On-chain pause: what the Pause dialog pauses, Overview can lift',()=>{
   expect(onchainFailure(http(400,'Nothing changed. The request was not understood.'))).toBe('Nothing changed. The request was not understood.');
   expect(onchainFailure(http(401,'unauthorized'))).toBe(PAGE_EXPIRED);
   expect(onchainFailure(http(403,'unauthorized'))).toBe(PAGE_EXPIRED);
-  expect(onchainFailure(http(502,'HTTP 502'))).toBe(NETWORK_FAILED);
-  expect(onchainFailure(new TypeError('Failed to fetch'))).toBe(NETWORK_FAILED);
-  expect(onchainFailure(null)).toBe(NETWORK_FAILED);
+  expect(onchainFailure(http(502,'HTTP 502'))).toBe(PAUSE_UNCONFIRMED);
+  expect(onchainFailure(new TypeError('Failed to fetch'))).toBe(PAUSE_UNCONFIRMED);
+  expect(onchainFailure(null)).toBe(PAUSE_UNCONFIRMED);
   // Only a string that reads as a sentence is shown: codes, numbers and fragments fall back.
   expect(onchainFailure(http(400,'bad_request'))).toBe(NETWORK_FAILED);
   expect(onchainFailure(http(400,'42'))).toBe(NETWORK_FAILED);

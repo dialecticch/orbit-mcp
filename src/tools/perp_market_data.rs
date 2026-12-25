@@ -3,7 +3,7 @@
 //! never reach a policy decision (see `reads::perp_market_data`).
 use super::Service;
 use crate::reads::perp_market_data::{self as data, InfoFailure, MarketAsk};
-use alloy::{primitives::B256, providers::Provider};
+use alloy::primitives::B256;
 use rmcp::{
     ErrorData as McpError,
     handler::server::wrapper::Parameters,
@@ -121,7 +121,7 @@ impl Service {
             return Granted::Unknown(UNVERIFIED);
         };
         let root = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            if provider.get_chain_id().await.ok()? != 999 {
+            if crate::chain::read_cache::chain_id(provider).await.ok()? != 999 {
                 return None;
             }
             crate::instructions::verify::fetch_onchain_root(&provider, cfg.module)

@@ -49,7 +49,9 @@ With no one in the chat, the owner's signed limits and recorded instructions ans
 - What existing positions are and are worth: `list_known_positions`, `get_position_value`.
 - Yield, capacity, exit capacity and risk status from the curator: `get_market_context`.
   These are the curator's signed claims, with source and age; say so. A missing exit-capacity
-  figure is a gap in the feed, not a sign that the venue is illiquid.
+  figure is a gap in the feed, not a sign that the venue is illiquid. When `exit_words` is there,
+  it says how the position is left instead (a withdrawal queue, several coins at once, or repaying a loan): relay it
+  before the user deposits.
 - The curator's market data (`get_market_context`) is the source of truth for yields and
   rates. Orbit has no on-chain rate read and none is needed. Its yield is the curator's figure,
   computed by the method `apr.methodology` names (for example a spot rate). A protocol's own app

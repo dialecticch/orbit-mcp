@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { consoleCall, consoleCallRaw, getReviewedBatchStatus, rawJsonField, savedAnswer, type BatchPrerequisites, type OnboardingStatus } from "../api";
 
 import { proposalKey, readProposalAttempt, recordProposalResult, type ProposalAttempt } from "./proposalAttempt";
+import { STEP_UNCONFIRMED, lostAnswer } from "../transport";
 import { Address } from "../wizard/Address";
 import { safeQueueUrl } from "../wizard/safeApp";
 import { SetupEffects, SetupOmissions } from "../wizard/SetupEffects";
@@ -90,7 +91,7 @@ export function BatchPanel({ safe, embedded = false }: { safe: string | null; em
       setBody(body);
       setRaw(rawJsonField(text, "tx_builder_json"));
     } catch (e) {
-      setError((e as Error).message);
+      setError(lostAnswer(e)?STEP_UNCONFIRMED:(e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -121,7 +122,7 @@ export function BatchPanel({ safe, embedded = false }: { safe: string | null; em
       setAttempt(readProposalAttempt(sessionStorage, attemptKey));
       setProposal(result);
     } catch (e) {
-      setError((e as Error).message);
+      setError(lostAnswer(e)?STEP_UNCONFIRMED:(e as Error).message);
     } finally {
       submitting.current = false;
       setBusy(false);
@@ -143,7 +144,7 @@ export function BatchPanel({ safe, embedded = false }: { safe: string | null; em
       setAttempt(readProposalAttempt(sessionStorage, attemptKey));
       setProposal(result);
     } catch (e) {
-      setError((e as Error).message);
+      setError(lostAnswer(e)?STEP_UNCONFIRMED:(e as Error).message);
     } finally {
       submitting.current = false;
       setBusy(false);
@@ -180,7 +181,7 @@ export function BatchPanel({ safe, embedded = false }: { safe: string | null; em
           {prerequisites && safeQueueUrl(prerequisites.chain, prerequisites.safe_address) && <> <a href={safeQueueUrl(prerequisites.chain, prerequisites.safe_address)!} target="_blank" rel="noreferrer">Review in Safe app</a></>}
         </p>}
         {attempt?.outcome === "unknown" && <button className={embedded ? "wz-ghost" : ""} disabled={busy} onClick={() => void recheck()}>Check and finish sending</button>}
-        {error && (embedded ? <p className="wz-lede" role="alert">That step did not complete. Nothing was sent twice.</p> : <div className="warn" role="alert">{error}</div>)}
+        {error && (embedded ? <p className="wz-lede" role="alert">{error===STEP_UNCONFIRMED?error:"That step did not complete. Nothing was sent twice."}</p> : <div className="warn" role="alert">{error}</div>)}
         {artifact && <section className="setup-readable-review" aria-label="Setup summary"><SetupEffects artifact={artifact} exportMode={exportRoute}/></section>}
         {body && !artifact && (
           <div data-batch>

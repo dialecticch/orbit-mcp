@@ -45,10 +45,18 @@ pub const MESSAGE_RECEIVED_TOPIC0: &str =
 /// `cctp_claim::decide` and this module only gathers.
 struct Observed {
     refusal: Option<String>,
+    /// The burn names the only address that may claim it: watched, never claimed.
+    named_claimer: bool,
     attestation: Attestation,
     nonce_used: Option<bool>,
     mint: Option<(MintInfo, &'static str)>,
     forward_state: Option<String>,
+    /// The search read up to the block that was newest when this pass began. Only looked up
+    /// for a transfer already noted as received.
+    searched_to_head: bool,
+    /// The destination block at which the message was seen as received. Only looked up until it
+    /// is noted.
+    received_at: Option<u64>,
 }
 
 /// Finds the mint for our message, by nonce, chunked and cursored.
@@ -158,6 +166,7 @@ async fn find_mint_inner(
                 if scan.answered() {
                     p.dest_scan_window = Some(scan.window());
                 }
+                super::note_search_answered(p);
                 for log in &logs {
                     let Some(tx) = log.transaction_hash else {
                         continue;
@@ -199,6 +208,12 @@ async fn find_mint_inner(
                 continue;
             }
             Err(e) => {
+                // Received, and the search refused at the first block: said to the owner.
+                if completed.is_none()
+                    && !crate::indexer::event_sync::is_transient_connection_error(&e)
+                {
+                    super::note_search_refused(p);
+                }
                 let window = scan.window_after(&e);
                 if window != scan.window() {
                     p.dest_scan_window = Some(window);
@@ -355,6 +370,19 @@ async fn nonce_used(p: &PendingBridge, providers: &Providers, nonce: B256) -> Op
         .map(|v| v != U256::ZERO)
 }
 
+/// The newest destination block, when the message counts as received in its state.
+async fn received_at(p: &PendingBridge, providers: &Providers, nonce: B256) -> Option<u64> {
+    let dest = providers.get(&p.dest_chain).ok()?;
+    let head = dest.get_block_number().await.ok()?;
+    IMessageTransmitterV2::new(p.cctp_route.as_ref()?.destination.message_transmitter, dest)
+        .usedNonces(nonce)
+        .block(head.into())
+        .call()
+        .await
+        .is_ok_and(|v| v != U256::ZERO)
+        .then_some(head)
+}
+
 /// Gather every fact one pass can, in the cheapest order that still answers.
 async fn observe(
     p: &mut PendingBridge,
@@ -369,6 +397,7 @@ async fn observe(
     // A partial Iris response can contain only the first completed message of
     // two indistinguishable burns. Response uniqueness alone cannot establish
     // which source log owns that nonce; prove source uniqueness first.
+    let mut named_claimer = false;
     if let Some(hash) = tx_hash {
         let proof = async {
             let route = p
@@ -392,32 +421,46 @@ async fn observe(
             if !receipt.status() {
                 return Err("CCTP source burn transaction did not succeed");
             }
-            unique_source_burn(p, receipt.inner.logs())
+            let named = unique_source_burn(p, receipt.inner.logs())?;
+            Ok((receipt.block_number, named))
         };
         let proof = tokio::time::timeout(std::time::Duration::from_secs(15), proof)
             .await
             .unwrap_or(Err("CCTP source burn verification timed out"));
+        // The burn is proven, so its block is too. Without it no reading counts the transfer as
+        // sent, and one that arrived elsewhere would leave the limits' total unknown until its
+        // mint is matched.
+        if let Ok((block, named)) = proof {
+            p.sent_block = p.sent_block.or(block);
+            named_claimer = named;
+        }
         if let Err(reason) = proof {
             return (
                 Observed {
                     refusal: Some(reason.into()),
+                    named_claimer,
                     attestation: Attestation::Pending,
                     nonce_used: None,
                     mint: None,
                     forward_state: None,
+                    searched_to_head: false,
+                    received_at: None,
                 },
                 None,
             );
         }
     }
     let attestation = match (source_domain, tx_hash) {
-        (Some(d), Some(h)) => iris::fetch_for_pending(iris_base_url, d, h, p).await,
+        (Some(d), Some(h)) => iris::fetch_for_pending(iris_base_url, d, h, p, named_claimer).await,
         // Without a source domain or a burn tx there is nothing to ask about.
         // Not an error — `decide` will report it as waiting, and the escalation
         // clock still runs.
         _ => Attestation::NotObserved,
     };
     let refusal = match &attestation {
+        Attestation::Complete { message, .. } if named_claimer => {
+            super::metadata::matches_pending_message(p, message).err()
+        }
         Attestation::Complete { message, .. } => {
             super::metadata::verify_pending_message(p, message).err()
         }
@@ -428,9 +471,21 @@ async fn observe(
         Attestation::Complete { message, .. } => cctp::nonce_from_message(message),
         _ => None,
     };
+    let mut searched_to_head = false;
+    let mut seen_at = None;
     let (mint, scanned_to, used) = match nonce {
         Some(n) => {
+            let head = match providers.get(&p.dest_chain) {
+                Ok(dest)
+                    if super::arrival_mark(p)
+                        .is_some_and(|(mark, _)| mark == super::RECEIVED_MINT_UNREAD) =>
+                {
+                    dest.get_block_number().await.ok()
+                }
+                _ => None,
+            };
             let (mint, scanned) = find_mint(p, op, providers, settings, n, now).await;
+            searched_to_head = matches!((scanned, head), (Some(to), Some(head)) if to >= head);
             // Skip the replay read entirely once the mint is in hand: it is
             // settled, and one fewer call on a hot loop.
             let used = if mint.is_some() {
@@ -444,6 +499,20 @@ async fn observe(
                 .ok()
                 .flatten()
             };
+            if mint.is_none()
+                && used == Some(true)
+                && super::arrival_mark(p)
+                    .and_then(|(_, block)| block)
+                    .is_none()
+            {
+                seen_at = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    received_at(p, providers, n),
+                )
+                .await
+                .ok()
+                .flatten();
+            }
             (mint, scanned, used)
         }
         None => (None, None, None),
@@ -451,6 +520,7 @@ async fn observe(
     (
         Observed {
             refusal,
+            named_claimer,
             forward_state: match &attestation {
                 Attestation::Complete { forward_state, .. } => forward_state.clone(),
                 _ => None,
@@ -458,15 +528,18 @@ async fn observe(
             attestation,
             nonce_used: used,
             mint,
+            searched_to_head,
+            received_at: seen_at,
         },
         scanned_to,
     )
 }
 
+/// The one burn of this transaction that is this transfer. `true`: it names its only claimer.
 fn unique_source_burn(
     p: &PendingBridge,
     logs: &[alloy::rpc::types::Log],
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     let route = p
         .cctp_route
         .as_ref()
@@ -493,7 +566,7 @@ fn unique_source_burn(
         super::metadata::Finality::Standard => 2000,
         super::metadata::Finality::Fast => 1000,
     };
-    let count = logs
+    let ours: Vec<_> = logs
         .iter()
         .filter(|log| log.address() == route.source.token_messenger)
         .filter_map(|log| super::cctp_discover::DepositForBurn::decode_log(&log.inner).ok())
@@ -505,14 +578,18 @@ fn unique_source_burn(
                 && event.amount == amount
                 && event.destinationDomain == route.destination.domain
                 && event.destinationTokenMessenger == route.destination.token_messenger.into_word()
-                && event.destinationCaller == B256::ZERO
                 && event.maxFee == fee
                 && event.minFinalityThreshold == finality
         })
+        .collect();
+    let open = ours
+        .iter()
+        .filter(|log| log.data.destinationCaller == B256::ZERO)
         .count();
-    match count {
-        1 => Ok(()),
-        0 => Err(
+    match (open, ours.len()) {
+        (1, _) => Ok(false),
+        (0, 1) => Ok(true),
+        (0, 0) => Err(
             "No source burn matches this recorded CCTP transfer; no claim or credit was assigned",
         ),
         _ => Err(
@@ -547,7 +624,7 @@ pub async fn resolve_cctp(
         #[cfg(feature = "write")]
         claimer,
         now,
-        iris::IRIS_BASE_URL,
+        iris::base_url(),
     )
     .await
 }
@@ -566,6 +643,10 @@ pub(crate) async fn resolve_cctp_with_iris(
     Option<(&'static str, Option<String>, Option<String>)>,
     Vec<EventRow>,
 ) {
+    if super::claim_pass::watched_recently(&settings.state_dir(), &op.id, now) {
+        return (None, vec![]);
+    }
+    super::use_connected_name(&mut p, settings);
     if p.cctp_route.is_none() {
         let scope = match settings.machines.get(&op.machine) {
             Some(cfg) => {
@@ -610,6 +691,7 @@ pub(crate) async fn resolve_cctp_with_iris(
         }),
         Err(error) => Err(error.into()),
     };
+    let dest_head = verification.as_ref().ok().copied();
     if let Err(error) = verification {
         return (
             Some((
@@ -659,7 +741,20 @@ pub(crate) async fn resolve_cctp_with_iris(
         nonce_used: obs.nonce_used,
         mint: obs.mint.as_ref().map(|(m, _)| m.clone()),
         claim_submitted_unix: p.claim_submitted_unix,
+        named_claimer: obs.named_claimer,
+        expired: matches!(
+            (&obs.attestation, dest_head),
+            (Attestation::Complete { message, .. }, Some(head))
+                if super::metadata::expiration_block(message)
+                    .is_some_and(|last| last <= U256::from(head))
+        ),
         now,
+    };
+    let no_claim = match (facts.named_claimer, facts.expired) {
+        (true, _) if obs.nonce_used.is_none() => Some(super::claim_pass::NAMED_CLAIMER_UNREAD),
+        (true, _) => Some(super::claim_pass::NAMED_CLAIMER),
+        (false, true) => Some(super::claim_pass::EXPIRED_ATTESTATION),
+        (false, false) => None,
     };
 
     // The loud half runs before the decision, so a stuck burn is escalated even when nothing
@@ -680,11 +775,19 @@ pub(crate) async fn resolve_cctp_with_iris(
         && !held_by_network
         && obs.mint.is_none()
         && obs.nonce_used != Some(true)
-        && let Some(esc) = cctp_claim::escalation(&p, &obs.attestation, now)
+        && let Some(esc) = cctp_claim::escalation_unless(&p, &obs.attestation, no_claim, now)
     {
         tracing::error!(op = %op.id, "{}", esc.message());
-        events.push(escalation_event(op, &p, &esc, now));
-        p.escalation_notified = true;
+        // An arrival that couldn't be read is said once, under its own key, and leaves the alert
+        // open: what holds the transfer is still to be said.
+        let unread = no_claim == Some(super::claim_pass::NAMED_CLAIMER_UNREAD);
+        let key = if unread {
+            "cctp_arrival_unread"
+        } else {
+            "cctp_unclaimed"
+        };
+        events.push(escalation_event(op, &p, &esc, key, now));
+        p.escalation_notified = !unread;
     }
 
     match cctp_claim::decide(&facts) {
@@ -721,12 +824,20 @@ pub(crate) async fn resolve_cctp_with_iris(
             // Someone received the message; the mint either shares that block or
             // is moments away. Stay pending — the mint is what settles. Kept on the row, so a
             // later pass that cannot read the nonce does not undo it.
-            // Once per transfer the search starts again from the send: an earlier version may
-            // have read past the claim without recognizing the mint.
-            if p.settled_by.as_deref() != Some(super::RECEIVED_MINT_SEARCHED_AGAIN) {
-                p.dest_scan_from = None;
-                p.settled_by = Some(super::RECEIVED_MINT_SEARCHED_AGAIN.into());
-            }
+            // The search may have read past the claim without recognizing the mint, so
+            // the search starts again from the send, once per transfer: only when the mark was
+            // there before this pass and the pass read up to the newest block without the mint.
+            // A search still on its way there just carries on.
+            let mark = match super::arrival_mark(&p) {
+                Some((mark @ super::RECEIVED_MINT_SEARCHED_AGAIN, _)) => mark,
+                Some((mark, _)) if super::arrival_search_refused(&p) => mark,
+                Some(_) if obs.searched_to_head => {
+                    p.dest_scan_from = None;
+                    super::RECEIVED_MINT_SEARCHED_AGAIN
+                }
+                _ => super::RECEIVED_MINT_UNREAD,
+            };
+            super::note_arrival(&mut p, mark, obs.received_at);
             let reason = format!(
                 "CCTP message {nonce} already received on {} (the claim is permissionless — us, \
                  Circle's forwarder, or anyone). Awaiting the mint, which is what settles it.",
@@ -831,15 +942,15 @@ pub(crate) async fn resolve_cctp_with_iris(
                     // covers the case where we never succeed.
                     let reason = if why.starts_with(super::claim_pass::NETWORK_HELD_CLAIM) {
                         format!(
-                            "CCTP claim for message {nonce} is {}. The burn stays claimable \
-                             and is claimed once the check clears.",
+                            "CCTP claim for message {nonce} is {}. Orbit claims it once \
+                             the check clears.",
                             why.trim_end_matches('.')
                         )
                     } else {
                         tracing::warn!(op = %op.id, error = %why, "cctp claim submit failed; will retry");
                         format!(
-                            "CCTP claim submission failed ({why}) — the burn is still claimable \
-                             and will be retried; the funds are not lost"
+                            "CCTP claim submission failed ({why}) — not claimed yet; Orbit tries \
+                             again"
                         )
                     };
                     // A claim waiting on the same hold is written only when something changed
@@ -867,10 +978,15 @@ pub(crate) async fn resolve_cctp_with_iris(
         ClaimAction::Wait { why } => {
             // Persist only when this pass actually learned something, so a burn
             // waiting on Circle does not rewrite its row every five seconds.
-            let learned = p.dest_scan_window != previous_window
+            let watch_only = no_claim == Some(why.as_str());
+            if watch_only {
+                super::claim_pass::watch_only(&settings.state_dir(), &op.id, now);
+            }
+            let learned = (watch_only && op.reason.as_deref() != Some(why.as_str()))
+                || p.dest_scan_window != previous_window
                 || scanned_to.is_some()
                 || newly_not_received
-                || p.attestation_status.as_deref() != Some(obs.attestation.label())
+                || p.attestation_status != previous_attestation
                 || !events.is_empty();
             if learned {
                 (
@@ -885,7 +1001,13 @@ pub(crate) async fn resolve_cctp_with_iris(
 }
 
 /// The never-silent record of an unclaimed burn, with its remedy in the payload.
-fn escalation_event(op: &OperationRow, p: &PendingBridge, esc: &Escalation, now: i64) -> EventRow {
+fn escalation_event(
+    op: &OperationRow,
+    p: &PendingBridge,
+    esc: &Escalation,
+    key: &str,
+    now: i64,
+) -> EventRow {
     let mut payload = serde_json::json!({
         "op": op.id,
         "bridge": p.bridge,
@@ -918,7 +1040,7 @@ fn escalation_event(op: &OperationRow, p: &PendingBridge, esc: &Escalation, now:
         // Synthetic, deduped tx_hash — the same discipline as `breaker_event`:
         // one row per (op, escalation), so a restart mid-escalation cannot
         // double-report and `INSERT OR IGNORE` is the second layer.
-        tx_hash: format!("cctp_unclaimed:{}", op.id),
+        tx_hash: format!("{key}:{}", op.id),
         log_index: 0,
         kind: "bridge_unclaimed".into(),
         initiator: "external".into(),

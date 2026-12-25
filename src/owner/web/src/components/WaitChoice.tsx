@@ -4,7 +4,7 @@
 // an owner-only route and never picks one itself.
 
 import {callOrbit} from '../transport';
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 export const WAIT_ROUTE = "/api/setup/module-cooldown";
 export const WAIT_CHOICE_NEEDED = "module_cooldown_choice_needed";
@@ -40,7 +40,15 @@ export function WaitSelect({ wire, current, label, disabled, onChange }: { wire:
 export const asksForWait = (error: unknown) =>
   (error as { data?: { code?: unknown } } | null)?.data?.code === WAIT_CHOICE_NEEDED;
 
-/** The owner route: owner token, same origin (the browser sends it). */
+/** Orbit refused the choice. Its own technical text is never shown; only a sentence it wrote for the owner is. */
+export const WAIT_NOT_SAVED = "Orbit couldn’t save your choice. Try again, or ask your agent to set it.";
+/** No answer came: the choice may or may not be saved. Saving the same one again changes nothing more. */
+export const WAIT_NO_ANSWER = "Orbit didn’t answer, so your choice may not be saved yet. Press the button again.";
+class WaitUnanswered extends Error { constructor() { super(WAIT_NO_ANSWER); } }
+/** Orbit says it can't save this choice from the page (`can_save: false`), so no choice is offered here. */
+export const WAIT_ASK_AGENT = "This choice can’t be saved on this page. Ask your agent to set it to 30 seconds, 2 minutes, 10 minutes or 30 minutes, and to keep your other setup answers as they are.";
+
+/** The owner route: owner token, same origin (the browser sends it). An error's message is always one for the owner. */
 export async function saveWaitChoice(chainId: number, seconds: number, signal?: AbortSignal): Promise<void> {
   const { TOKEN } = await import("../api");
   const res = await callOrbit(WAIT_ROUTE, {
@@ -49,18 +57,25 @@ export async function saveWaitChoice(chainId: number, seconds: number, signal?: 
     cache: "no-store",
     signal,
     body: JSON.stringify({ chain_id: chainId, seconds }),
-  });
+  }).catch(() => { throw new WaitUnanswered(); });
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body?.error || "Your choice wasn't saved. Try again.");
+    const words = (await res.json().catch(() => null))?.data?.owner_words;
+    throw new Error(typeof words === "string" && words.trim() ? words.trim() : WAIT_NOT_SAVED);
   }
 }
 
-/** One question, four choices, none preselected. `onSaved` prepares again. */
-export function WaitChoice({ chainId, onSaved, busy = false }: { chainId: number; onSaved: () => void; busy?: boolean }) {
+/** One question, four choices, none preselected. `onSaved` prepares again. A refused choice stays selected.
+ *  `canSave` is Orbit's own answer for this network; without one the choices are offered.
+ *  `onPicked` says while an own pick waits to be saved: a wait Orbit fills in meanwhile must not take the question away.
+ *  After a refusal it no longer does until the next pick, so the agent can answer instead. After a save without an answer only the picked wait
+ *  itself (`chosen`, what Orbit has now) answers the question; any other needs the press again. */
+export function WaitChoice({ chainId, onSaved, busy = false, canSave = true, chosen, onPicked }: { chainId: number; onSaved: () => void; busy?: boolean; canSave?: boolean; chosen?: number | null; onPicked?: (picked: boolean) => void }) {
   const [seconds, setSeconds] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+  const unanswered = error instanceof WaitUnanswered;
+  const picked = canSave && seconds !== null && (error === null || (unanswered && chosen !== seconds));
+  useEffect(() => { onPicked?.(picked); return () => onPicked?.(false); }, [picked]); // eslint-disable-line react-hooks/exhaustive-deps
   const save = async () => {
     if (seconds === null) return;
     setSaving(true);
@@ -69,22 +84,26 @@ export function WaitChoice({ chainId, onSaved, busy = false }: { chainId: number
       await saveWaitChoice(chainId, seconds);
       onSaved();
     } catch (e) {
-      setError((e as Error).message || "Your choice wasn't saved. Try again.");
+      setError(e as Error);
     } finally {
       setSaving(false);
     }
   };
+  if (!canSave) return <section className="wait-choice" data-stop="wait-choice" aria-label="Wait between actions">
+    <h3>{WAIT_QUESTION}</h3>
+    <p role="status">{WAIT_ASK_AGENT}</p>
+  </section>;
   return <section className="wait-choice" data-stop="wait-choice" aria-label="Wait between actions">
     <h3>{WAIT_QUESTION}</h3>
     <p className="small">This limits how fast your agent can repeat a swap or the same action. You approve it with this transaction.</p>
     <div role="radiogroup" aria-label="Wait between actions">
       {WAIT_OPTIONS.map(option => <label key={option} className="field">
-        <input type="radio" name="wait-choice" value={option} checked={seconds === option} disabled={busy || saving} onChange={() => setSeconds(option)} />
+        <input type="radio" name="wait-choice" value={option} checked={seconds === option} disabled={busy || saving} onChange={() => { setSeconds(option); setError(null); }} />
         {" "}{every(option)}
       </label>)}
     </div>
     {seconds !== null && <p className="small" role="status">{waitMeaning(seconds)}</p>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert">{error.message}</p>}
     <button className="wz-primary" disabled={seconds === null || busy || saving} onClick={() => void save()}>{saving ? "Saving…" : "Use this wait"}</button>
   </section>;
 }

@@ -418,7 +418,7 @@ impl Route {
     /// Header: version, source/destination domains, nonce, sender, recipient,
     /// destinationCaller, finality fields. Burn body: version, token, recipient,
     /// amount, sender, maxFee, feeExecuted, expirationBlock, optional hook data.
-    pub fn verify_message(
+    pub fn matches_message(
         &self,
         message: &[u8],
         recipient: Address,
@@ -449,7 +449,6 @@ impl Route {
             || word32(8) != self.destination.domain
             || !address_word(44, self.source.token_messenger)
             || !address_word(76, self.destination.token_messenger)
-            || message[108..140].iter().any(|v| *v != 0)
             || word32(140) != threshold
             || word32(144) < threshold
             || word32(148) != 1
@@ -464,10 +463,55 @@ impl Route {
         }
         Ok(())
     }
+
+    /// [`Self::matches_message`], and anyone may claim it: what every claim needs.
+    pub fn verify_message(
+        &self,
+        message: &[u8],
+        recipient: Address,
+        amount: alloy::primitives::U256,
+        minimum: alloy::primitives::U256,
+    ) -> Result<(), String> {
+        self.matches_message(message, recipient, amount, minimum)?;
+        if message[108..140].iter().any(|v| *v != 0) {
+            return Err(super::claim_pass::NAMED_CLAIMER.into());
+        }
+        Ok(())
+    }
 }
 
 /// The claim and its rendered manual remedy share exactly the same binding checks.
 pub fn verify_pending_message(p: &super::PendingBridge, message: &[u8]) -> Result<(), String> {
+    check_pending_message(p, message, Route::verify_message)
+}
+
+/// The same for watching only: the message is this transfer's, whoever may claim it.
+pub fn matches_pending_message(p: &super::PendingBridge, message: &[u8]) -> Result<(), String> {
+    check_pending_message(p, message, Route::matches_message)
+}
+
+/// The destination block from which on the attestation is no longer accepted; `None` when the
+/// message sets none.
+///
+/// Before adding a network built on Arbitrum: Circle counts this in Ethereum blocks there, not in
+/// the network's own, so comparing it with the network's newest block would be wrong. Orbit
+/// supports none of them today.
+pub(crate) fn expiration_block(message: &[u8]) -> Option<alloy::primitives::U256> {
+    let block = alloy::primitives::U256::from_be_slice(message.get(344..376)?);
+    (!block.is_zero()).then_some(block)
+}
+
+fn check_pending_message(
+    p: &super::PendingBridge,
+    message: &[u8],
+    check: impl Fn(
+        &Route,
+        &[u8],
+        Address,
+        alloy::primitives::U256,
+        alloy::primitives::U256,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
     let route = p
         .cctp_route
         .as_ref()
@@ -480,7 +524,8 @@ pub fn verify_pending_message(p: &super::PendingBridge, message: &[u8]) -> Resul
     {
         return Err("CCTP recorded token or chain differs from deployment".into());
     }
-    route.verify_message(
+    check(
+        route,
         message,
         p.recipient
             .parse()

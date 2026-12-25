@@ -272,6 +272,22 @@ pub(crate) fn pick_slot(
     }
 }
 
+/// The refusal for an order that may open or add to a position while a waiting stop-loss's record
+/// can't be read: the order could take that stop's slot and leave a position without it. An order
+/// that can only shrink a position is never held back.
+pub(crate) fn stop_records_unreadable(stops_read: bool, only_shrinks: bool) -> Option<Refusal> {
+    (!stops_read && !only_shrinks).then(|| Refusal {
+        next: Some(
+            "To close or shrink a position now, prepare it with close_position or reduce_only. For a new order, try again in a minute; if it stays like this, ask the person to check that Orbit can read the files in its own data folder."
+                .into(),
+        ),
+        ..refuse(
+            "stop_records_unreadable",
+            "Orbit can't read its own records of stop-losses that are waiting for an order, so it can't open or add to a position safely. Nothing was sent. Closing and shrinking a position still work.",
+        )
+    })
+}
+
 /// Each open order's words by its client order id ("buy 2.5 at 38"), from a `frontendOpenOrders`
 /// answer. A row whose side, size or price isn't readable has no words; [`open_cloids`] still
 /// counts it.
@@ -1136,6 +1152,8 @@ impl Service {
         }
     }
 
+    /// The client ids taken on this market, the open orders in words, and whether every waiting
+    /// stop-loss's record could be read ([`stop_records_unreadable`]).
     async fn held_cloids(
         &self,
         machine: &str,
@@ -1146,6 +1164,7 @@ impl Service {
         (
             std::collections::BTreeSet<u128>,
             std::collections::BTreeMap<u128, String>,
+            bool,
         ),
         (),
     > {
@@ -1158,10 +1177,8 @@ impl Service {
         let words = open_order_words(&body);
         // A stop-loss intent whose entry hasn't filled holds its slot: a later order never takes
         // its id, so the intent never mistakes that order for its entry.
-        held.extend(super::perp_stops::held_entry_slots(
-            &self.settings().state_dir(),
-            safe,
-        ));
+        let waiting = super::perp_stops::held_entry_slots(&self.settings().state_dir(), safe);
+        held.extend(waiting.held);
         let ours: Vec<u128> = SLOTS.iter().map(|s| cloid_for(asset, *s)).collect();
         let rows = {
             let guard = self.inner.indexer.lock().map_err(|_| ())?;
@@ -1182,7 +1199,7 @@ impl Service {
                 held.insert(cloid);
             }
         }
-        Ok((held, words))
+        Ok((held, words, waiting.complete))
     }
 }
 
@@ -1354,7 +1371,7 @@ impl Service {
         // The slot is the order's client id. Every id this Safe's open orders
         // hold, and Orbit's own recorded orders on this market that Hyperliquid
         // still reports open (or can't say), is taken.
-        let (held, open_words) = match self
+        let (held, open_words, stops_read) = match self
             .held_cloids(&name, cfg.safe, market.asset, dex_name)
             .await
         {
@@ -1368,6 +1385,11 @@ impl Service {
                 )));
             }
         };
+        if let Some(r) =
+            stop_records_unreadable(stops_read, args.reduce_only || args.close_position)
+        {
+            return output(refusal_json(&r));
+        }
         let slot = match pick_slot(args.slot.as_deref(), market.asset, &coin, &held) {
             Ok(s) => s,
             Err(r) if r.state == "slots_full" && args.close_position => {

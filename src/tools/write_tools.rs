@@ -99,11 +99,50 @@ pub struct SimulateActionArgs {
     /// of the action you are about to execute.
     pub target: Option<RunOn>,
     /// What to simulate: kind = manage_position | harvest | swap | raw | bridge (+ per-kind fields).
+    #[serde(deserialize_with = "crate::tools::inputs::whole_call")]
     pub call: CallSpec,
     /// eth_call (default) | fork | tenderly
     pub backend: Option<SimBackend>,
     /// From address override; defaults to the configured operator (signer address).
     pub from: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckMoveArgs {
+    /// The steps in the order they would be done, at most four.
+    pub steps: Vec<MoveStepArgs>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveKind {
+    Swap,
+    Deposit,
+    Bridge,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveStepArgs {
+    /// Safe the step acts on. Omit for the session default context.
+    #[serde(rename = "safe")]
+    pub machine: Option<String>,
+    /// swap | deposit (adding to a position) | bridge (to another of the owner's Safes)
+    pub kind: MoveKind,
+    /// The step's value in the currency the Safe counts in (get_portfolio's
+    /// `nav.currency`), e.g. "250" or "250.50". Not an amount of the token.
+    pub amount: String,
+    /// deposit only: the position action, as list_actions names it.
+    pub action: Option<String>,
+    /// bridge only: the Safe that receives it.
+    pub to_safe: Option<String>,
+    /// The token that goes out: its address, or a symbol naming exactly one of
+    /// this Safe's tokens. Needed only when a token has a limit of its own.
+    pub token: Option<String>,
+    /// swap only: true when it ends in the currency the Safe counts in, which
+    /// doesn't use the daily limit.
+    pub into_currency: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -155,6 +194,10 @@ pub struct SubmitBatchSignatureArgs {
     pub presentation_id: String,
     /// The signature exactly as the signing tool printed it.
     pub signature: String,
+    /// Only after Orbit asked about a higher network fee and the owner said yes: that answer's
+    /// `network_fee_wei`, unchanged. Never set it without the owner's yes.
+    #[serde(default)]
+    pub network_fee_yes_wei: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -281,6 +324,7 @@ pub struct ExecuteActionArgs {
     #[serde(rename = "safe")]
     pub machine: Option<String>,
     /// Must be the SAME call that was simulated.
+    #[serde(deserialize_with = "crate::tools::inputs::whole_call")]
     pub call: CallSpec,
     /// Receipt from a fresh simulate_action of this exact call: its
     /// `sim_receipt` object as returned, or that object's `id` (#160).
@@ -289,7 +333,8 @@ pub struct ExecuteActionArgs {
     pub sim_receipt: String,
     /// Caller-supplied; duplicate submissions return the original result.
     /// Reusing the same key is safe: it returns or continues the original
-    /// send. A new key is a new send.
+    /// send, or names the queued action that is already waiting. A new key is
+    /// a new send.
     pub idempotency_key: String,
     /// "agent" (default) | "human"
     pub initiator: Option<String>,
@@ -819,57 +864,94 @@ impl ReferenceSaw {
     }
 }
 
+/// Orbit couldn't ask whether a send was dropped.
+const DROP_NOT_CHECKED: &str = "Orbit couldn't check on its reference connection whether this send can still go through, so nothing was recorded. Try again in a moment.";
+
 /// A pending send whose drop a reference connection could not confirm.
 const PENDING_NOT_PROVEN_DROPPED: &str = "Orbit's reference connection doesn't show that this send was dropped: its transaction may still mine, or its nonce is already used, or the connection didn't answer. Nothing was recorded. If its transaction is on chain, record it as executed with that transaction's hash; otherwise check again in a moment.";
 
 /// A pending send that holds its nonce is recorded as executed only from a mined receipt.
 const PENDING_NEEDS_RECEIPT: &str = "This send is still pending, so Orbit records it as executed only from its mined receipt: give the hash of a transaction Orbit can read on chain that is this operation's own, or one sent from its saved nonce. Nothing was recorded.";
 
-/// Before a pending send that holds its nonce is recorded as not sent, every check that it was
-/// dropped: its last broadcast is at least [`crate::reliability::NONCE_UNCONSUMED_CONFIRM_S`] old
-/// (the same window the reconciler waits before it calls a send never broadcast), and a
-/// reference connection does not know its transaction, pending or mined, and counts its nonce
-/// as unused both with its pending pool and at its head. `Err` names the first check that did
-/// not pass.
-async fn pending_drop_proven(
+/// Every transaction Orbit saved for this row's send.
+fn own_hashes(row: &crate::indexer::store::OperationRow) -> Vec<alloy::primitives::B256> {
+    let mut all = crate::reliability::first_send::signed_hashes(&row.detail_json);
+    if let Some(hash) = row.tx_hash.as_deref().and_then(|h| h.parse().ok())
+        && !all.contains(&hash)
+    {
+        all.push(hash);
+    }
+    all
+}
+
+/// Before a send that holds its nonce is recorded as not sent, every check that it can't go
+/// through any more: its last broadcast is at least
+/// [`crate::reliability::NONCE_UNCONSUMED_CONFIRM_S`] old (the same window the reconciler waits
+/// before it calls a send never broadcast), and a reference connection knows none of its saved
+/// transactions, pending or mined, and counts its nonce as unused both with its pending pool and at
+/// its head. A used nonce passes only when it is used for good and every connection shows that it
+/// wasn't this send. `Err` names the first check that did not pass.
+async fn drop_proven(
     svc: &Service,
     row: &crate::indexer::store::OperationRow,
 ) -> Result<(), &'static str> {
+    use crate::bridges::absence::{Evidence, SourceTx, observe_detailed};
     use crate::onboard::reference_rpc;
     let now = chrono::Utc::now().timestamp();
     if now - row.updated_unix < crate::reliability::NONCE_UNCONSUMED_CONFIRM_S {
         return Err("too_recent");
     }
-    let probe = crate::reliability::parse_broadcast_probe(&row.detail_json).ok_or("no_slot")?;
-    let chain = svc
-        .machine_cfg(&row.machine)
-        .map(|c| c.chain)
-        .unwrap_or_else(|_| probe.chain.clone());
+    let (from, chain, nonce) = crate::writes::nonce_slot::slot(row).ok_or("no_slot")?;
     let reference = reference_rpc::reference_provider(&chain)
         .await
         .ok_or("no_answer")?;
-    if let Some(hash) = row
-        .tx_hash
-        .as_deref()
-        .and_then(|h| h.parse::<alloy::primitives::B256>().ok())
-    {
-        match reference_rpc::knows_transaction(&reference, hash).await {
-            Some(false) => {}
-            Some(true) => return Err("transaction_known"),
-            None => return Err("no_answer"),
+    let hashes = own_hashes(row);
+    let unknown = async || {
+        for hash in &hashes {
+            match reference_rpc::knows_transaction(&reference, *hash).await {
+                Some(false) => {}
+                Some(true) => return Err("transaction_known"),
+                None => return Err("no_answer"),
+            }
         }
-    }
+        Ok(())
+    };
+    unknown().await?;
+    let mut used = false;
     for count in [
-        reference_rpc::pending_nonce(&reference, probe.from).await,
-        reference_rpc::next_nonce(&reference, probe.from).await,
+        reference_rpc::pending_nonce(&reference, from).await,
+        reference_rpc::next_nonce(&reference, from).await,
     ] {
-        match count {
-            Some(n) if n <= probe.nonce => {}
-            Some(_) => return Err("slot_used"),
-            None => return Err("no_answer"),
+        used |= count.ok_or("no_answer")? > nonce;
+    }
+    if !used {
+        return Ok(());
+    }
+    // A row from before Orbit saved the hash can't say whether it was its own transaction there: a
+    // person's word decides, and its amount stays counted.
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    for hash in &hashes {
+        let (seen, _) = observe_detailed(
+            &svc.settings(),
+            &chain,
+            &hash.to_string(),
+            &Evidence::Slot { from, nonce },
+        )
+        .await;
+        if !matches!(
+            seen,
+            SourceTx::Absent { .. }
+                | SourceTx::NoFinality {
+                    absent_everywhere: true
+                }
+        ) {
+            return Err("slot_used");
         }
     }
-    Ok(())
+    // It may have been mined between the reads.
+    unknown().await
 }
 
 /// Asks a reference connection about `row`'s own transaction hash and its saved
@@ -916,7 +998,8 @@ async fn reference_view_of_send(
     ReferenceSaw::NotSeen
 }
 
-/// Turn a blown deadline into a typed refusal that says WHERE it stopped.
+/// Turn a blown deadline into a typed refusal that says WHERE it stopped, for a call that never
+/// sends anything itself.
 ///
 /// Catches a future that stops making progress at an `.await`; it cannot cancel a
 /// future wedged inside its own poll (e.g. parked on a non-reentrant mutex).
@@ -925,23 +1008,58 @@ fn stall_refusal(
     machine: &str,
     stall: &crate::writes::timings::StallMarker,
 ) -> McpError {
-    let last = stall.last_completed();
     McpError::internal_error(
-        format!(
-            "evaluation_timeout: `{tool}` on `{machine}` did not return within {}s and was \
-             abandoned. Last completed phase: `{last}` — so the phase that overran is the one \
-             after it. Nothing was signed or broadcast by this call; a transaction already sent \
-             would still be in the operations ledger, so check list_incomplete_operations \
-             before retrying rather than assuming nothing happened.",
-            EVALUATION_DEADLINE.as_secs()
-        ),
-        Some(serde_json::json!({
-            "code": "evaluation_timeout",
-            "tool": tool,
-            "safe": machine,
-            "deadline_s": EVALUATION_DEADLINE.as_secs(),
-            "last_completed_phase": last,
-        })),
+        "evaluation_timeout: Orbit took too long to check this action and stopped. Nothing was \
+         sent. You can try again.",
+        Some(stall_data(tool, machine, stall)),
+    )
+}
+
+fn stall_data(
+    tool: &str,
+    machine: &str,
+    stall: &crate::writes::timings::StallMarker,
+) -> serde_json::Value {
+    serde_json::json!({
+        "code": "evaluation_timeout",
+        "tool": tool,
+        "safe": machine,
+        "deadline_s": EVALUATION_DEADLINE.as_secs(),
+        "last_completed_phase": stall.last_completed(),
+        "may_have_been_sent": false,
+    })
+}
+
+/// [`stall_refusal`] for `execute_action`, whose send can outlive the call: it runs in a task of
+/// its own. `sent` is what the ledger of this run says about the key, read after the call was
+/// dropped. The row is written before that task starts, so no row means nothing was sent. A ledger
+/// that can't be read proves nothing.
+fn execute_stall_refusal(
+    machine: &str,
+    key: &str,
+    sent: crate::error::Result<Option<(Option<String>, String)>>,
+    stall: &crate::writes::timings::StallMarker,
+) -> McpError {
+    let tx = match sent {
+        Ok(None) => {
+            return McpError::internal_error(
+                "evaluation_timeout: Orbit took too long to check this action and stopped. Nothing \
+                 was sent. You can try again with the same idempotency_key.",
+                Some(stall_data("execute_action", machine, stall)),
+            );
+        }
+        Ok(Some((tx, _))) => tx,
+        Err(_) => None,
+    };
+    let mut data = stall_data("execute_action", machine, stall);
+    data["may_have_been_sent"] = serde_json::json!(true);
+    data["idempotency_key"] = serde_json::json!(key);
+    data["tx_hash"] = serde_json::json!(tx);
+    McpError::internal_error(
+        "evaluation_timeout: Orbit doesn't know yet whether this action went out. Don't send it \
+         again under a new key. Look in list_incomplete_operations and check the position or \
+         balance; an action that isn't in the list may already have gone through.",
+        Some(data),
     )
 }
 
@@ -2355,21 +2473,42 @@ impl Service {
                 .unwrap_or_default(),
         )
         .await;
+        if result.success {
+            crate::writes::sent_words::keep(
+                &result.sim_receipt.id,
+                &words,
+                chrono::Utc::now().timestamp(),
+            );
+        }
         let mut value = serde_json::to_value(&result)
             .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
         crate::writes::run_on::annotate(&mut value, run_on);
+        if run_on == RunOn::Live && result.success {
+            let store = self
+                .inner
+                .indexer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            crate::writes::open_like::annotate(&mut value, &store, &ctx.quotes, &machine, &call);
+        }
         crate::writes::in_words::lift_refusal(&mut value);
         let lead = crate::writes::in_words::lead_fields(&mut value, &words);
-        Ok(CallToolResult::success(vec![Content::text(
-            crate::writes::in_words::lead_with(
-                &Self::stamped(&value, &machine, machine_source),
-                &lead,
-            ),
-        )]))
+        let text = crate::writes::in_words::lead_with(
+            &Self::stamped(&value, &machine, machine_source),
+            &lead,
+        );
+        if let Ok(answer) = serde_json::from_str(&text) {
+            super::fresh_simulation::remember(
+                &result.sim_receipt.id,
+                &answer,
+                chrono::Utc::now().timestamp(),
+            );
+        }
+        Ok(CallToolResult::success(vec![Content::text(text)]))
     }
 
     #[tool(
-        description = "WRITE-PIPELINE step 2. Signs and broadcasts a previously simulated call. REQUIRES a fresh sim_receipt for the exact same call (typed refusal otherwise) and an idempotency_key (duplicates return the original result). target defaults to live (authorized by an active mandate + a non-dev signer, and execution not paused); target=fork is a practice run, only in developer mode, and never touches budgets, reviews, breaker, NAV or ledgers. Parses PositionManaged/Swap events, writes the execution ledger, refreshes the portfolio. For kind: \"bridge\" (USDC through Circle CCTP v2 bridgeId 3; Across and LayerZero are refused), this only broadcasts the source-chain send — destination arrival/settlement is NOT confirmed here and is tracked separately against destination on-chain events. `status`: success = mined and succeeded; reverted = mined and failed; pending = sent, not mined yet; unknown_broadcast = Orbit couldn't establish the outcome, and it may still land; dropped = the chain was asked and doesn't have it. On pending or unknown_broadcast, follow `next`: never send it again under a new idempotency_key; retry with the SAME key, or check list_incomplete_operations. A swap whose quote expired after simulate is re-quoted once at execute with the same parameters: the result then has `requoted: true`, and `notes.requote` carries the stored quote's and the new quote's min_out in output-token base units (`previous`/`fresh`). When `min_out_changed` is true, tell the person the new minimum; never report it as executed as quoted."
+        description = "WRITE-PIPELINE step 2. Signs and broadcasts a previously simulated call. REQUIRES a fresh sim_receipt for the exact same call (typed refusal otherwise; when it only ran out, the refusal carries `fresh_simulation`, a new simulation of the same call with what changed: nothing was sent, read it before you execute with its sim_receipt) and an idempotency_key (duplicates return the original result). target defaults to live (authorized by an active mandate + a non-dev signer, and execution not paused); target=fork is a practice run, only in developer mode, and never touches budgets, reviews, breaker, NAV or ledgers. Parses PositionManaged/Swap events, writes the execution ledger, refreshes the portfolio. For kind: \"bridge\" (USDC through Circle CCTP v2 bridgeId 3; Across and LayerZero are refused), this only broadcasts the source-chain send — destination arrival/settlement is NOT confirmed here and is tracked separately against destination on-chain events. `status`: success = mined and succeeded; reverted = mined and failed; pending = sent, not mined yet; unknown_broadcast = Orbit couldn't establish the outcome, and it may still land; dropped = the chain was asked and doesn't have it. On pending or unknown_broadcast, follow `next`: never send it again under a new idempotency_key; retry with the SAME key, or check list_incomplete_operations. A swap whose quote expired after simulate is re-quoted once at execute with the same parameters: the result then has `requoted: true`, and `notes.requote` carries the stored quote's and the new quote's min_out in output-token base units (`previous`/`fresh`). When `min_out_changed` is true, tell the person the new minimum; never report it as executed as quoted."
     )]
     async fn execute_action(
         &self,
@@ -2383,6 +2522,7 @@ impl Service {
         let safe = self.machine_cfg(&machine)?.safe;
         // The call as prepared: a perp order previewed with a stop-loss is found by it.
         let call_key = serde_json::to_value(&args.call).unwrap_or_default();
+        let asked = args.call.clone();
         // Settled exactly as simulate settled it, so the receipt matches.
         let call = crate::heap_future::on_heap(|| self.settled_call(&machine, args.call)).await?;
         let run_on = RunOn::resolve(args.target, self.settings().mcp.dev_mode);
@@ -2430,29 +2570,92 @@ impl Service {
         // A stop-loss given with this perp order: its intent is written before the order is sent.
         // No intent, no send.
         let state_dir = self.settings().state_dir();
-        let stop_intent = if run_on == RunOn::Live {
+        let made_at_ms = crate::reads::hypercore::now();
+        let confirm_stop = || {
             super::perp_stops::confirm(
                 &state_dir,
                 safe,
                 &call_key,
                 &core.idempotency_key,
-                crate::reads::hypercore::now(),
+                made_at_ms,
             )
             .map_err(|_| {
                 McpError::invalid_params(
                     "Orbit couldn't record the stop-loss for this order, so it sent nothing. Prepare the order again.",
                     None,
                 )
-            })?
-        } else {
-            None
+            })
         };
+        // A review queued under this key: its order keeps the stop-loss it was queued with.
+        let queued_as = (run_on == RunOn::Live)
+            .then(|| {
+                self.inner
+                    .indexer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pending_by_agent_key(&core.idempotency_key)
+            })
+            .and_then(|found| found.ok().flatten())
+            .map(|(review, _)| review.id);
+        let mut stop_intent = queued_as.as_deref().and_then(|review| {
+            super::perp_stops::queued_with(
+                &state_dir,
+                safe,
+                &call_key,
+                &core.idempotency_key,
+                review,
+            )
+        });
+        if run_on == RunOn::Live && stop_intent.is_none() {
+            stop_intent = confirm_stop()?;
+        }
+        // The same order under a new key, while its first send can still arrive: the stop-loss
+        // waits for that send, so this one would go out without it.
+        if run_on == RunOn::Live
+            && stop_intent.is_none()
+            && let Some(earlier) = super::perp_stops::waits_under_another_key(
+                &state_dir,
+                safe,
+                &call_key,
+                &core.idempotency_key,
+            )
+            && let Some(earlier_key) = earlier.idempotency_key.as_deref()
+        {
+            let (may_arrive, not_sent) = {
+                let guard = self
+                    .inner
+                    .indexer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let now = crate::reads::hypercore::now();
+                (
+                    super::perp_stops::may_still_arrive(&guard, earlier_key, now),
+                    super::perp_stops::proven_not_sent(&earlier, &guard),
+                )
+            };
+            if may_arrive {
+                return Err(McpError::invalid_params(
+                    super::perp_stops::EARLIER_SEND_OPEN,
+                    Some(serde_json::json!({
+                        "state": "earlier_send_open",
+                        "sent": false,
+                        "idempotency_key": earlier_key,
+                        "next": super::perp_stops::EARLIER_SEND_NEXT,
+                    })),
+                ));
+            }
+            // Settled since: its stop-loss goes with this send.
+            if not_sent {
+                super::perp_stops::close_unless_guarding(&state_dir, &earlier).await;
+                stop_intent = confirm_stop()?;
+            }
+        }
         // An order that isn't the one prepared with a stop-loss would go out without it. A retry of
         // something already sent is answered from its record as always.
         if run_on == RunOn::Live
             && stop_intent.is_none()
             && super::perp_stops::differs_from_prepared(&state_dir, safe, &call_key)
-            && super::perp_stops::nothing_sent(
+            && super::perp_stops::not_in_flight(
                 &self
                     .inner
                     .indexer
@@ -2470,23 +2673,45 @@ impl Service {
                 })),
             ));
         }
+        // Made for this call, not one a retry of the key goes on with.
+        let new_stop = stop_intent
+            .as_ref()
+            .is_some_and(|i| i.created_at_ms == made_at_ms);
         let idempotency_key = core.idempotency_key.clone();
+        let receipt = core.sim_receipt.clone();
         let stall = crate::writes::timings::StallMarker::new();
         let outcome = tokio::time::timeout(
             deadline.remaining(),
-            pipeline::execute_with_policy(&ctx, &machine, &call, core, &stall),
+            super::call_deadline::within(
+                deadline,
+                pipeline::execute_with_policy(&ctx, &machine, &call, core, &stall),
+            ),
         )
         .await
         .map_err(|_| {
             // The fate of the send is unknown: the intent stays, and the pass decides by the
             // entry's own status.
-            stall_refusal("execute_action", &machine, &stall)
+            let sent = ctx
+                .for_run(run_on)
+                .and_then(|run| crate::writes::execute::may_be_out(&run.indexer, &idempotency_key));
+            execute_stall_refusal(&machine, &idempotency_key, sent, &stall)
         })?;
         // An error: the intent goes only when the ledger proves nothing was sent. Otherwise (the
         // send's outcome is unknown) it is kept for the entry, as on the timeout path, and the
         // answer says so.
         let mut kept_stop = None;
-        if let (Some(intent), Err(_)) = (&stop_intent, &outcome) {
+        if let (Some(intent), Err(_), Some(review)) = (&stop_intent, &outcome, &queued_as) {
+            // Refused as a repeat of the queued order, so this call sent nothing. A stop-loss made
+            // for it goes; the one the order was queued with stays, and waits for the review.
+            if new_stop {
+                super::perp_stops::close_unless_guarding(&state_dir, intent).await;
+            } else {
+                let _ = super::perp_stops::change_intent_now(&state_dir, intent, |i| {
+                    super::perp_stops::wait_for_review(i, Some(review.clone()));
+                })
+                .await;
+            }
+        } else if let (Some(intent), Err(_)) = (&stop_intent, &outcome) {
             let not_sent = {
                 let guard = match self.inner.indexer.lock() {
                     Ok(g) => g,
@@ -2515,8 +2740,17 @@ impl Service {
                 machine_source,
             ))]));
         }
+        // An expired simulation is refused as always; a new one of the same call comes with it.
+        let mut fresh = match &outcome {
+            Err(crate::Error::SimulationExpired { .. }) => {
+                self.fresh_simulation(&machine, &asked, &call, &receipt, run_on, &deadline)
+                    .await
+            }
+            _ => None,
+        };
         let outcome = outcome.map_err(|e| {
             let mut err = self.map_exec_error(&machine, e);
+            super::fresh_simulation::add_to(&mut err, fresh.take());
             if let Some(stop) = kept_stop.take() {
                 let mut data = err.data.take().unwrap_or_else(|| serde_json::json!({}));
                 if !data.is_object() {
@@ -2540,7 +2774,15 @@ impl Service {
         };
         let mut value = serde_json::to_value(&outcome)
             .map_err(|e| McpError::internal_error(crate::redact::scrub(&e.to_string()), None))?;
-        if let Some(intent) = &stop_intent {
+        // The order went out before this call: a stop-loss made for the repeat would be a second one.
+        let repeated = matches!(&outcome, pipeline::ExecOutcome::Executed(r) if r.duplicate);
+        if let (Some(intent), true, true) = (&stop_intent, new_stop, repeated) {
+            super::perp_stops::close_unless_guarding(&state_dir, intent).await;
+            value["stop_loss"] = serde_json::json!({
+                "state": "not_used",
+                "sentence": super::perp_stops::STOP_NOT_USED,
+            });
+        } else if let Some(intent) = &stop_intent {
             value["stop_loss"] = self
                 .stop_after_entry(&machine, &state_dir, intent, &value)
                 .await;
@@ -2555,6 +2797,64 @@ impl Service {
             &machine,
             machine_source,
         ))]))
+    }
+
+    #[tool(
+        description = "READ. Whether a move of up to four steps (swap, deposit, bridge) fits under the owner's limits, before anything is quoted or simulated. Each step is checked with what the steps before it would use, from the Safe's last reading. `fits` is \"yes\", \"no\" or \"couldn't check\", for the move and for each step with its reason; also what each limit leaves, the largest amount that fits if every step uses the same amount, when more of the daily limit frees up, and which step the owner would be asked about. It is no permission and reserves nothing: simulate every step before doing it. Hyperliquid orders, borrowing and withdrawals aren't checked here; simulate those."
+    )]
+    pub(crate) async fn check_move(
+        &self,
+        Parameters(args): Parameters<CheckMoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use crate::pipeline::check_move::{Kind, Step, check};
+        let wrong = |i: usize, why: &str| {
+            McpError::invalid_params(
+                crate::redact::scrub(&format!("step {}: {why}", i + 1)),
+                None,
+            )
+        };
+        if args.steps.is_empty() || args.steps.len() > 4 {
+            return Err(McpError::invalid_params("give one to four steps", None));
+        }
+        let mut steps = Vec::new();
+        for (i, step) in args.steps.into_iter().enumerate() {
+            let (safe, _) = self.resolve_machine(step.machine)?;
+            let cfg = self.machine_cfg(&safe)?;
+            let kind = match (step.kind, step.action, step.to_safe, step.into_currency) {
+                (MoveKind::Swap, None, None, into) => Kind::Swap {
+                    into_currency: into.unwrap_or(false),
+                },
+                (MoveKind::Deposit, Some(action), None, None) => Kind::Position { action },
+                (MoveKind::Bridge, None, Some(to), None) => Kind::Bridge {
+                    to: self.resolve_machine(Some(to))?.0,
+                },
+                _ => {
+                    return Err(wrong(
+                        i,
+                        "a deposit needs `action`, a bridge needs `to_safe`, a swap can have \
+                         `into_currency`, and none takes the others' fields",
+                    ));
+                }
+            };
+            let token = match step.token {
+                None => None,
+                Some(text) => Some(
+                    self.token_arg(&text, &cfg.chain, std::slice::from_ref(&safe))
+                        .await
+                        .map_err(|e| wrong(i, &format!("token: {e}")))?,
+                ),
+            };
+            steps.push(Step {
+                safe,
+                kind,
+                amount: step.amount,
+                token,
+            });
+        }
+        let answer = check(&self.pipeline(), &steps, chrono::Utc::now().timestamp()).await;
+        Ok(CallToolResult::success(vec![Content::text(
+            serde_json::to_string(&answer).unwrap_or_default(),
+        )]))
     }
 
     #[tool(
@@ -3325,6 +3625,10 @@ impl Service {
             && row.kind != "bridge"
             && crate::reliability::parse_broadcast_probe(&row.detail_json)
                 .is_some_and(|p| p.target != "dev");
+        // Neither does a person's word alone free the nonce of a send whose answer was lost.
+        let holds_nonce = pending_slot_holder
+            || row.status == st::SEND_UNCONFIRMED
+                && crate::writes::nonce_slot::slot(&row).is_some();
         if pending_bridge_on_chain_without_finality.is_none()
             && !pending_slot_holder
             && !matches!(
@@ -3450,17 +3754,13 @@ impl Service {
                 ));
             }
             // Freeing a held nonce needs the clean answer: never on a person's word alone.
-            if pending_slot_holder && saw != ReferenceSaw::NotSeen {
+            if holds_nonce && let Err(check) = drop_proven(self, &row).await {
                 return Err(McpError::invalid_params(
-                    PENDING_NOT_PROVEN_DROPPED,
-                    Some(
-                        serde_json::json!({ "code": "not_attestable", "reference_check": saw.label() }),
-                    ),
-                ));
-            }
-            if pending_slot_holder && let Err(check) = pending_drop_proven(self, &row).await {
-                return Err(McpError::invalid_params(
-                    PENDING_NOT_PROVEN_DROPPED,
+                    if check == "no_answer" {
+                        DROP_NOT_CHECKED
+                    } else {
+                        PENDING_NOT_PROVEN_DROPPED
+                    },
                     Some(serde_json::json!({ "code": "not_attestable", "reference_check": check })),
                 ));
             }
@@ -3468,11 +3768,15 @@ impl Service {
         } else {
             None
         };
-        // A dropped pending send frees its nonce, but its amount stays counted: the reconciler
-        // keeps watching its slot (`watch_slot`), records it executed if it mines after all, and
-        // releases the hold only once something else has used its nonce.
-        let hold_kept =
-            pending_slot_holder || reference_saw.is_some_and(|saw| !saw.releases_hold());
+        // A dropped send frees its nonce, but its amount stays counted: the reconciler keeps
+        // watching its slot (`watch_slot`), records it executed if one of its saved transactions
+        // mines after all, and releases the hold only once something else has used its nonce.
+        let watch_slot = pending_slot_holder
+            || holds_nonce
+                && new_status == st::NOT_EXECUTED_ATTESTED
+                && crate::reliability::parse_broadcast_probe(&row.detail_json).is_some()
+                && !own_hashes(&row).is_empty();
+        let hold_kept = watch_slot || reference_saw.is_some_and(|saw| !saw.releases_hold());
 
         let now = chrono::Utc::now().timestamp();
         // The attestation rides on the row, next to whatever the machine had already
@@ -3498,7 +3802,7 @@ impl Service {
                 obj["attestation"]["reference_check"] = serde_json::json!(saw.label());
                 obj["attestation"]["hold_kept"] = serde_json::json!(hold_kept);
             }
-            if pending_slot_holder {
+            if watch_slot {
                 obj["attestation"]["watch_slot"] = serde_json::json!(true);
             }
         }
@@ -3586,16 +3890,19 @@ impl Service {
     }
 
     #[tool(
-        description = "RELIABILITY. Cancels a send whose outcome Orbit cannot establish — a row in `list_incomplete_operations` with `cancel_available: true`. It sends an empty transfer from Orbit's own wallet to itself at the same slot, paid from the operator's gas, so the original can never go through. Call it ONLY after the user approved it in chat; pass their reply verbatim as `user_message_quote`, and the row's `operation_id`. The outcome (cancelled, slot already used, still waiting) is recorded on the operation."
+        description = "RELIABILITY. Cancels a stuck send: a row in `list_incomplete_operations` with `cancel_available: true`. It sends an empty transfer from Orbit's own wallet to itself in the send's place, paid from Orbit's gas. Only one of the two can go through, and the original still can until the cancel is final. FIRST ask the user the row's `cancel_question`, word for word, and wait for their reply. Pass the question as asked, their reply verbatim as `user_message_quote`, and the row's `operation_id` and `cancel_tx_hash`. An approval covers this one send only. The outcome (cancelled, not final yet, slot already used, still waiting) is recorded on the operation, and Orbit keeps checking by itself. `original_went_through` means that the network took the original first; it may have succeeded or failed, so read its result before you tell the user."
     )]
     async fn cancel_unresolved_send(
         &self,
         Parameters(args): Parameters<CancelUnresolvedSendArgs>,
     ) -> Result<CallToolResult, McpError> {
         let ctx = self.pipeline();
-        match crate::writes::cancel::cancel(&ctx, &args.operation_id, &args.user_message_quote)
-            .await
-        {
+        let approval = crate::writes::cancel::Approval {
+            question: &args.question,
+            answer: &args.user_message_quote,
+            tx_hash: args.tx_hash.as_deref(),
+        };
+        match crate::writes::cancel::cancel(&ctx, &args.operation_id, approval).await {
             Ok(v) => Ok(CallToolResult::success(vec![Content::text(v.to_string())])),
             Err(msg) => Err(McpError::invalid_params(
                 msg,
@@ -4618,6 +4925,18 @@ impl Service {
                 None,
             ));
         };
+        let fee_yes = args
+            .network_fee_yes_wei
+            .as_deref()
+            .map(|fee| {
+                fee.parse::<alloy::primitives::U256>().map_err(|_| {
+                    McpError::invalid_params(
+                        "network_fee_yes_wei must be the network_fee_wei Orbit asked about",
+                        None,
+                    )
+                })
+            })
+            .transpose()?;
         let sig = crate::onboard::paste::parse_pasted_signature(&args.signature)
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
         let recovered = crate::onboard::paste::recover_digest_signer(presentation.digest, &sig)
@@ -4683,7 +5002,37 @@ impl Service {
             })?
             .try_into()
             .unwrap_or(u64::MAX);
+        let state_dir = self.settings().state_dir();
+        let machine = self
+            .settings()
+            .machines
+            .iter()
+            .find(|(_, m)| m.safe == safe && m.chain == chain)
+            .map(|(name, _)| name.clone());
+        let compared = |ran: alloy::primitives::B256| {
+            (ran != presentation.digest)
+                .then(|| self.setups_compared(machine.as_deref(), ran, presentation.digest))
+        };
+        let journal =
+            crate::onboard::setup_send::journal(&state_dir, preimage.chain_id, safe, nonce);
         if live_nonce != nonce {
+            // An approval Orbit sent earlier may be what ran: say so, never "sign again" first.
+            if let Ok(Some(out)) = crate::onboard::setup_send::ran(provider, &journal).await
+                && let Ok(Some(receipt)) =
+                    alloy::providers::Provider::get_transaction_receipt(provider, out.hash).await
+                && receipt.status()
+            {
+                let _ = self.presentations().consume(&args.presentation_id);
+                crate::onboard::setup_send::forget(&journal);
+                crate::onboard::setup_send::forget_fee(&state_dir, preimage.chain_id);
+                return Ok(setup_ran_answer(
+                    &receipt,
+                    out.digest,
+                    presentation.digest,
+                    &[],
+                    compared(out.digest),
+                ));
+            }
             return Err(McpError::invalid_params(
                 format!(
                     "the Safe's nonce moved ({nonce} was shown, {live_nonce} is live) — something executed meanwhile; present_batch_for_signing again and re-sign",
@@ -4694,6 +5043,8 @@ impl Service {
         // Operator signatures never count, even as an owner.
         crate::onboard::headless::admit_signer(recovered, self.signer_operator(), &owners)
             .map_err(|e| McpError::invalid_params(crate::redact::scrub(&e), None))?;
+        // The setup fee the owner saw last before signing is the most a replacement may cost.
+        crate::onboard::setup_send::tie_fee(&state_dir, preimage.chain_id, presentation.digest);
         let collected = self
             .presentations()
             .add_signature(&args.presentation_id, recovered, sig.0);
@@ -4740,68 +5091,164 @@ impl Service {
         let parsed: alloy::transports::http::reqwest::Url = url.parse().map_err(|e| {
             McpError::internal_error(crate::redact::scrub(&format!("rpc url: {e}")), None)
         })?;
-        let sender = alloy::providers::ProviderBuilder::new()
-            .with_simple_nonce_management()
-            .wallet(wallet)
-            .connect_client(crate::chain::pacing::client(parsed))
+        let plain = alloy::providers::ProviderBuilder::new()
+            .connect_client(crate::chain::pacing::client(parsed.clone()))
             .erased();
         let ctx = self.pipeline();
-        let receipt = {
-            let _send_guard = ctx.send_lock.lock().await;
-            let _send_gate = ctx.send_gate.lock().await?;
-            let safe_exec = bs::ISafeHeadless::new(safe, &sender);
-            let call = safe_exec.execTransaction(
-                tx.to,
-                tx.value,
-                tx.data.clone(),
-                tx.operation,
-                tx.safeTxGas,
-                tx.baseGas,
-                tx.gasPrice,
-                tx.gasToken,
-                tx.refundReceiver,
-                blob.into(),
-            );
-            let pending = call.send().await.map_err(|e| {
-                McpError::internal_error(
-                    crate::redact::scrub(&format!("execTransaction send: {e}")),
-                    None,
-                )
-            })?;
-            crate::onboard::executor::bounded_receipt(pending, &receipt_rpcs).await
+        use alloy::sol_types::SolCall as _;
+        let calldata: alloy::primitives::Bytes = bs::ISafeHeadless::execTransactionCall {
+            to: tx.to,
+            value: tx.value,
+            data: tx.data.clone(),
+            operation: tx.operation,
+            safeTxGas: tx.safeTxGas,
+            baseGas: tx.baseGas,
+            gasPrice: tx.gasPrice,
+            gasToken: tx.gasToken,
+            refundReceiver: tx.refundReceiver,
+            signatures: blob.into(),
+        }
+        .abi_encode()
+        .into();
+        let operator = wallet.default_signer().address();
+        // The owner's pause, and an approval that was withdrawn, used up or ran out, stop it.
+        let still_allowed = |()| -> Result<(), String> {
+            let paused = ctx
+                .indexer
+                .lock()
+                .map_err(|_| "execution status unavailable".to_string())?
+                .execution_paused(ctx.settings.mcp.execution_paused)
+                .map_err(|_| "execution status unavailable".to_string())?;
+            if paused {
+                return Err("Orbit is paused".into());
+            }
+            self.presentations()
+                .recall(&args.presentation_id)
+                .map(|_| ())
+                .map_err(|_| "this approval is no longer open".to_string())
         };
-        // Sent either way: the signatures are spent, so the presentation is too.
-        let _ = self.presentations().consume(&args.presentation_id);
-        let receipt = match receipt {
-            Ok(receipt) => receipt,
-            // Sent and not yet confirmed is not a failure: no endpoint answered the
-            // receipt in time. Re-signing would only race the transaction already out.
-            Err((hash, _detail)) => {
-                return Ok(CallToolResult::success(vec![Content::text(
-                    serde_json::to_string(&serde_json::json!({
-                        "stage": "sent",
-                        "tx_hash": format!("{hash:?}"),
-                        "confirmed": false,
-                        "signers": collected.iter().map(|(a, _)| a.to_checksum(None)).collect::<Vec<_>>(),
-                        "next": "the approval was broadcast and no endpoint has confirmed it yet — do not ask the owner to sign again; read the Safe or the transaction hash to see it land",
-                    }))
-                    .unwrap_or_default(),
-                )]));
+        let number_free = |(number, new): (u64, bool)| -> Result<(), String> {
+            use crate::writes::nonce_slot;
+            let store = ctx
+                .indexer
+                .lock()
+                .map_err(|_| "Orbit's other sends can't be read".to_string())?;
+            let holder = if new {
+                nonce_slot::held_by_another(&store, operator, &chain, number, "")
+            } else {
+                nonce_slot::held_at(&store, operator, &chain, number, &[])
+            }?;
+            holder.map_or(Ok(()), |h| Err(h.refusal()))
+        };
+        let others: Vec<crate::chain::RootProvider> = receipt_rpcs
+            .iter()
+            .filter_map(|url| {
+                Some(
+                    alloy::providers::ProviderBuilder::new()
+                        .connect_client(crate::chain::pacing::client(url.parse().ok()?))
+                        .erased(),
+                )
+            })
+            .collect();
+        let approved = crate::onboard::setup_send::Approved {
+            chain_id: preimage.chain_id,
+            safe,
+            safe_nonce: nonce,
+            digest: presentation.digest,
+            calldata,
+            until: presentation.valid_until(),
+            budget: crate::onboard::setup_send::reviewed_fee(
+                &state_dir,
+                preimage.chain_id,
+                presentation.digest,
+            ),
+            yes: fee_yes,
+            others: &others,
+            still_allowed: &still_allowed,
+            number_free: &number_free,
+        };
+        let mut pause = crate::onboard::setup_send::FIRST_PAUSE;
+        let mut round = 1;
+        let sent = loop {
+            let tried = {
+                let _send_guard = ctx.send_lock.lock().await;
+                let _send_gate = ctx.send_gate.lock().await?;
+                // On the heap: the signing is deep for this tool's own frame.
+                crate::heap_future::on_heap(|| {
+                    crate::onboard::setup_send::once(&wallet, &parsed, &plain, &approved, &journal)
+                })
+                .await
+            };
+            let again = round < crate::onboard::setup_send::TRIES
+                && tried.as_ref().is_err_and(|e| e.worth_repeating());
+            if !again {
+                break tried;
+            }
+            // Other sends go on meanwhile. Everything the approval rests on is read again.
+            tokio::time::sleep(pause).await;
+            pause *= 2;
+            round += 1;
+            let now = async {
+                let owners = safe_c.getOwners().call().await.ok()?;
+                let threshold = safe_c.getThreshold().call().await.ok()?;
+                let nonce = safe_c.nonce().call().await.ok()?;
+                Some((owners, threshold, nonce))
+            }
+            .await;
+            match now {
+                Some((o, t, n))
+                    if o == owners
+                        && t == alloy::primitives::U256::from(threshold)
+                        && n == alloy::primitives::U256::from(nonce) => {}
+                // Changed or unread: the next press starts from a fresh reading. What was tried
+                // so far keeps its own answer.
+                _ => break tried,
             }
         };
-        Ok(CallToolResult::success(vec![Content::text(
-            serde_json::to_string(&serde_json::json!({
-                "stage": "executed",
-                "tx_hash": format!("{:?}", receipt.transaction_hash),
-                "status_ok": receipt.status(),
-                // What the agent paid for the owner's setup approval, the measurement behind its
-                // gas budget.
-                "gas_used": receipt.gas_used,
-                "signers": collected.iter().map(|(a, _)| a.to_checksum(None)).collect::<Vec<_>>(),
-                "note": "the operator broadcast WITH the collected owner signatures — it signed only the outer gas-paying transaction, never the SafeTx",
-            }))
-            .unwrap_or_default(),
-        )]))
+        let out = match sent {
+            Ok(out) => out,
+            Err(stop) => {
+                let until =
+                    signature_valid_until(provider, safe, nonce, presentation.valid_until()).await;
+                return Err(setup_not_out(stop, &chain, operator, until));
+            }
+        };
+        let receipt = crate::onboard::executor::bounded_receipt(
+            alloy::providers::PendingTransactionBuilder::new(plain.root().clone(), out.hash),
+            &receipt_rpcs,
+        )
+        .await;
+        let signers: Vec<alloy::primitives::Address> = collected.iter().map(|(a, _)| *a).collect();
+        match receipt {
+            // Mined, with or without success: the approval is used up, and a new one needs a new
+            // review and a new signature.
+            Ok(receipt) => {
+                let _ = self.presentations().consume(&args.presentation_id);
+                crate::onboard::setup_send::forget(&journal);
+                crate::onboard::setup_send::forget_fee(&state_dir, preimage.chain_id);
+                Ok(setup_ran_answer(
+                    &receipt,
+                    out.digest,
+                    presentation.digest,
+                    &signers,
+                    compared(out.digest),
+                ))
+            }
+            // Sent and not yet confirmed is not a failure: no endpoint answered the receipt in
+            // time. The approval stays open: another try only finds or repeats this transaction.
+            Err((hash, _detail)) => Ok(CallToolResult::success(vec![Content::text(
+                serde_json::to_string(&serde_json::json!({
+                    "stage": "sent",
+                    "tx_hash": format!("{hash:?}"),
+                    "confirmed": false,
+                    "earlier_approval": out.digest != presentation.digest,
+                    "signature_valid_until": presentation.valid_until(),
+                    "signers": signers.iter().map(|a| a.to_checksum(None)).collect::<Vec<_>>(),
+                    "next": "the approval was broadcast and no endpoint has confirmed it yet. Do not ask the owner to sign again; read the Safe or the transaction hash to see it land. If nothing has changed in a few minutes, submit the same presentation_id and signature again: Orbit then looks for this transaction first and sends no second one beside it",
+                }))
+                .unwrap_or_default(),
+            )])),
+        }
     }
 
     /// One first-setup install as a `corridor.packages` row. A missing credential
@@ -5562,6 +6009,8 @@ impl Service {
             })
             .cloned()
             .collect();
+        let wallet =
+            crate::onboard::creation_sent::wallet(&wallet, operator, &self.settings().state_dir());
         let signed = alloy::providers::ProviderBuilder::new()
             .with_simple_nonce_management()
             .wallet(wallet)
@@ -6982,6 +7431,289 @@ fn said_reason(step: &serde_json::Value) -> String {
     };
     format!(
         " The reason given: {short}{end} Tell the owner in plain words what stopped and that nothing was sent."
+    )
+}
+
+/// Until when a signature over a shown setup batch can still be sent. `None` once the Safe has run
+/// something else since, when that can't be read, or when the time is over: then nothing is
+/// promised about it.
+async fn signature_valid_until<P: alloy::providers::Provider>(
+    provider: &P,
+    safe: alloy::primitives::Address,
+    nonce: u64,
+    until: i64,
+) -> Option<i64> {
+    let live = crate::onboard::batch_show::ISafeHeadless::new(safe, provider)
+        .nonce()
+        .call()
+        .await
+        .ok()?;
+    (live == alloy::primitives::U256::from(nonce) && until > chrono::Utc::now().timestamp())
+        .then_some(until)
+}
+
+/// What the agent does after a refusal that used nothing up. The Safe and the time are checked
+/// again on every try, so an old signature is refused there and never sent.
+const SAME_SIGNATURE_NEXT: &str = "call the same step again with the same presentation_id and signature. If Orbit then says the Safe has moved on or the presentation is too old, show the approval again and ask the owner to sign the new one.";
+
+/// The setup approval can't be paid for: nothing was sent and the owner's signature isn't used up.
+/// `figures` is the wallet's balance and what this transaction needs, when known; `until` is
+/// [`signature_valid_until`].
+fn setup_approval_gas_short(
+    chain: &str,
+    wallet: alloy::primitives::Address,
+    figures: Option<(alloy::primitives::U256, alloy::primitives::U256)>,
+    until: Option<i64>,
+) -> McpError {
+    let kept = until.map_or(String::new(), |t| {
+        format!(
+            ", and your signature stays valid until {}",
+            super::plan_fee_wait::time(t)
+        )
+    });
+    let name = crate::kit_chain::display_name(chain);
+    let missing = figures.map(|(have, need)| need.saturating_sub(have));
+    let more = missing.map_or("more gas".to_string(), |m| {
+        format!("{} more", crate::gas_route::native_units(chain, m))
+    });
+    McpError::invalid_params(
+        format!(
+            "Your agent's wallet on {name} needs {more} to send your setup approval. Nothing was sent{kept}. Send it to {}, then try again.",
+            wallet.to_checksum(None)
+        ),
+        Some(serde_json::json!({
+            "code": "agent_gas_short", "retry": true, "sent": false,
+            "chain": chain, "address": wallet.to_checksum(None),
+            "shortfall_wei": missing.map(|m| m.to_string()),
+            "signature_valid_until": until,
+            "owner_words": "Your agent's wallet needs more funds for the network fee, so your setup wasn't sent. Top it up, then try again.",
+            "next": format!("Once the gas has arrived, {SAME_SIGNATURE_NEXT}"),
+        })),
+    )
+}
+
+/// No estimate for the setup approval: nothing was signed or sent. Some nodes refuse it for want
+/// of gas already.
+fn setup_approval_not_estimated(
+    chain: &str,
+    wallet: alloy::primitives::Address,
+    why: &str,
+    until: Option<i64>,
+) -> McpError {
+    let lower = why.to_ascii_lowercase();
+    if crate::writes::execute::node_refused_for_funds(why).is_some()
+        || lower.contains("gas required exceeds allowance")
+    {
+        return setup_approval_gas_short(chain, wallet, None, until);
+    }
+    let detail = crate::redact::scrub(why);
+    let kept = until.map_or("Try again in a minute.".to_string(), |t| {
+        format!(
+            "Your signature stays valid until {}; try again in a minute.",
+            super::plan_fee_wait::time(t)
+        )
+    });
+    if lower.contains("revert") {
+        // Also what a node a few blocks behind says right after the Safe was created.
+        return McpError::internal_error(
+            format!(
+                "The network refused your setup approval when Orbit checked it just now, so nothing was sent. {kept} If it's refused again, ask your agent to check the setup."
+            ),
+            Some(
+                serde_json::json!({"code": "setup_approval_refused_at_check", "retry": true, "sent": false,
+                "signature_valid_until": until, "detail": detail,
+                "owner_words": "The network refused your setup when Orbit checked it, so it wasn't sent. Try again in a minute.",
+                "next": format!("Try once more: in a minute, {SAME_SIGNATURE_NEXT} If the network refuses it again, read get_onboarding_status for this network and follow its next step.")}),
+            ),
+        );
+    }
+    McpError::internal_error(
+        format!("The network couldn't check your setup approval, so nothing was sent. {kept}"),
+        Some(
+            serde_json::json!({"code": "setup_approval_not_checked", "retry": true, "sent": false,
+            "signature_valid_until": until, "detail": detail,
+            "owner_words": "The network couldn't check your setup, so it wasn't sent. Try again in a minute.",
+            "next": format!("In a minute, {SAME_SIGNATURE_NEXT}")}),
+        ),
+    )
+}
+
+/// The answer once a setup approval has its receipt. `ran` is the approval that was mined; when it
+/// isn't the one just signed, nothing here says the new one is active.
+fn setup_ran_answer(
+    receipt: &alloy::rpc::types::TransactionReceipt,
+    ran: alloy::primitives::B256,
+    signed: alloy::primitives::B256,
+    signers: &[alloy::primitives::Address],
+    compared: Option<serde_json::Value>,
+) -> CallToolResult {
+    let body = if ran == signed {
+        serde_json::json!({
+            "stage": "executed",
+            "tx_hash": format!("{:?}", receipt.transaction_hash),
+            "status_ok": receipt.status(),
+            // What the agent paid for the owner's setup approval, the measurement behind its
+            // gas budget.
+            "gas_used": receipt.gas_used,
+            "signers": signers.iter().map(|a| a.to_checksum(None)).collect::<Vec<_>>(),
+            "note": "the operator broadcast WITH the collected owner signatures — it signed only the outer gas-paying transaction, never the SafeTx",
+        })
+    } else {
+        let went_through = receipt.status();
+        serde_json::json!({
+            "stage": "earlier_approval_ran",
+            "tx_hash": format!("{:?}", receipt.transaction_hash),
+            "status_ok": went_through,
+            "ran_safe_tx_hash": format!("{ran:?}"),
+            "signed_safe_tx_hash": format!("{signed:?}"),
+            // Only a setup that went through is active.
+            "compared": compared.filter(|_| went_through),
+            "owner_words": if went_through {
+                "Your earlier approval went through. The one you just signed did not run. Check the setup that is active now."
+            } else {
+                "Your earlier approval was sent but didn't go through, and the one you just signed was not sent. Review your setup and approve it again."
+            },
+            "next": if went_through {
+                "Show the owner `compared`: the setup that is active now and how it differs from the one just signed. Never call the one just signed active. Then call run_quick_setup for this network with this Safe, so Orbit finishes setup with the one that ran. A change needs a new review and a new signature."
+            } else {
+                "Read get_onboarding_status for this network, then prepare the setup again for a new review and a new signature."
+            },
+        })
+    };
+    CallToolResult::success(vec![Content::text(
+        serde_json::to_string(&body).unwrap_or_default(),
+    )])
+}
+
+/// The answer when the setup isn't known to be out. "Nothing was sent" is said only where
+/// [`crate::onboard::setup_send::NotOut`] proves it for every try so far.
+fn setup_not_out(
+    stop: crate::onboard::setup_send::NotOut,
+    chain: &str,
+    wallet: alloy::primitives::Address,
+    until: Option<i64>,
+) -> McpError {
+    use crate::onboard::setup_send::{Before, NotOut, Unsure, network_busy};
+    let (why, kind) = match stop {
+        NotOut::NothingSent(Before::GasShort { have, need }) => {
+            return setup_approval_gas_short(chain, wallet, Some((have, need)), until);
+        }
+        NotOut::NothingSent(Before::Estimate(why)) if !network_busy(&why) => {
+            return setup_approval_not_estimated(chain, wallet, &why, until);
+        }
+        NotOut::NothingSent(Before::Held(why)) => {
+            return McpError::internal_error(
+                crate::redact::scrub(&why),
+                Some(
+                    serde_json::json!({"code": "setup_approval_waits", "retry": true, "sent": false,
+                    "signature_valid_until": until,
+                    "owner_words": "Another payment from your agent's wallet has to finish first, so your setup wasn't sent. Try again in a few minutes.",
+                    "next": format!("Settle the open send first (list_incomplete_operations). Then {SAME_SIGNATURE_NEXT}")}),
+                ),
+            );
+        }
+        NotOut::NothingSent(Before::Stopped(why)) => {
+            return McpError::invalid_params(
+                format!(
+                    "Your setup approval was not sent: {}.",
+                    crate::redact::scrub(&why)
+                ),
+                Some(
+                    serde_json::json!({"code": "setup_approval_not_sent_stopped", "retry": true,
+                    "sent": false, "signature_valid_until": until,
+                    "owner_words": "Your setup wasn't sent, because Orbit is paused or this approval is no longer open.",
+                    "next": format!("If Orbit is paused, only the owner resumes it. After that, {SAME_SIGNATURE_NEXT}")}),
+                ),
+            );
+        }
+        NotOut::NothingSent(Before::Estimate(why) | Before::Other(why)) => {
+            let busy = network_busy(&why);
+            return McpError::internal_error(
+                "Your setup approval was not sent. Try again in a minute.",
+                Some(serde_json::json!({
+                    "code": if busy { "network_busy_not_sent" } else { "not_sent" },
+                    "retry": true, "sent": false, "signature_valid_until": until,
+                    "detail": crate::redact::scrub(&why),
+                    "owner_words": if busy {
+                        "The network is busy, so your setup wasn't sent. Try again in a minute."
+                    } else {
+                        "Your setup wasn't sent. Try again in a minute."
+                    },
+                    "next": format!("In a minute, {SAME_SIGNATURE_NEXT}"),
+                })),
+            );
+        }
+        NotOut::Refused(why) if crate::writes::execute::node_refused_for_funds(&why).is_some() => {
+            return setup_approval_gas_short(chain, wallet, None, until);
+        }
+        NotOut::Refused(why) => {
+            return McpError::internal_error(
+                "The network refused your setup approval, so it was not sent. Try again in a minute.",
+                Some(
+                    serde_json::json!({"code": "not_sent", "retry": true, "sent": false,
+                    "signature_valid_until": until, "detail": crate::redact::scrub(&why),
+                    "owner_words": "The network refused your setup, so it wasn't sent. Try again in a minute.",
+                    "next": format!("In a minute, {SAME_SIGNATURE_NEXT}")}),
+                ),
+            );
+        }
+        NotOut::MayBeOut { why, kind } => (why, kind),
+    };
+    // What the network asks today, for one yes. No new signature.
+    let asked = match kind {
+        Unsure::FeesRose(fee) => format!(
+            "Sending your setup now costs about {} in network fees. Send it?",
+            crate::gas_route::native_units(chain, fee)
+        ),
+        Unsure::EarlierOpen(fee) => format!(
+            "An earlier approval of yours may still go through. Sending this one instead costs about {} in network fees. Send it anyway?",
+            crate::gas_route::native_units(chain, fee)
+        ),
+        _ => String::new(),
+    };
+    let next = if kind.ask().is_some() {
+        format!(
+            "Ask the owner exactly that question. Only after their yes, {SAME_SIGNATURE_NEXT} Add network_fee_yes_wei with this answer's network_fee_wei. The owner doesn't sign again. Without a yes, send nothing: the earlier transaction can still go through."
+        )
+    } else if kind == Unsure::TooMany {
+        "Read get_onboarding_status for this network: it shows when the setup went through. Don't submit this setup again, Orbit sends no other transaction for it. The Safe runs one approval only once, so it can't take effect twice.".to_string()
+    } else {
+        format!(
+            "Read get_onboarding_status for this network before anything else. Only if it still shows this setup approval as not carried out after a few minutes, {SAME_SIGNATURE_NEXT} The Safe runs one approval only once, so it can't take effect twice."
+        )
+    };
+    let (code, words) = match kind {
+        Unsure::NoAnswer if network_busy(&why) => (
+            "network_busy_unconfirmed",
+            "The network is busy, and Orbit couldn't confirm yet whether your setup was sent. If nothing changes in a minute, try again. Your setup can't run twice.",
+        ),
+        Unsure::NoAnswer => (
+            "setup_approval_unconfirmed",
+            "Orbit couldn't confirm yet whether your setup was sent. If nothing changes in a minute, try again. Your setup can't run twice.",
+        ),
+        Unsure::Blocked => (
+            "setup_approval_blocked",
+            "Another payment from your agent's wallet goes first. Orbit can't confirm your setup until that one is through. Try again in a few minutes.",
+        ),
+        Unsure::FeesRose(_) => ("setup_approval_fees_rose", asked.as_str()),
+        Unsure::EarlierOpen(_) => ("setup_approval_earlier_open", asked.as_str()),
+        Unsure::Stopped => (
+            "setup_approval_stopped",
+            "Orbit stopped before trying again. Your setup may already have been sent. Check whether Orbit is paused.",
+        ),
+        Unsure::TooMany => (
+            "setup_approval_too_many_tries",
+            "Orbit tried several times to send your setup and never got a clear answer, so it won't send it again. It can still go through. Your setup can't run twice.",
+        ),
+    };
+    McpError::internal_error(
+        words.to_string(),
+        Some(
+            serde_json::json!({"code": code, "retry": kind != Unsure::TooMany, "sent": "unknown",
+            "signature_valid_until": until, "owner_words": words,
+            "network_fee_wei": kind.ask().map(|fee| fee.to_string()),
+            "detail": crate::redact::scrub(&why), "next": next}),
+        ),
     )
 }
 
@@ -8520,7 +9252,12 @@ fn resolved_meanwhile() -> McpError {
 pub struct CancelUnresolvedSendArgs {
     /// The operation id from `list_incomplete_operations` whose row says `cancel_available: true`.
     pub operation_id: String,
-    /// The user's GENUINE reply approving the cancel, quoted verbatim from the conversation.
+    /// The row's `cancel_tx_hash`, exactly as given. Leave it out only where the row has none.
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+    /// The question you put to the user, as asked. It contains the row's `cancel_question` word for word.
+    pub question: String,
+    /// The user's GENUINE reply to that question, quoted verbatim from the conversation.
     pub user_message_quote: String,
 }
 
@@ -9084,16 +9821,29 @@ pub(crate) fn map_exec_error_payload(e: crate::Error) -> McpError {
             message,
             technical,
             next,
-        } => Some(serde_json::json!({
-            "code": "core_transfer_refused",
-            "reason_code": reason_code,
-            "message": message,
-            "technical": technical,
-            "next": next
-                .as_deref()
-                .unwrap_or(crate::pipeline::core_transfer::refusal_next(reason_code).0),
-            "retry": crate::pipeline::core_transfer::refusal_next(reason_code).1,
-        })),
+        } => {
+            use crate::pipeline::core_transfer::{
+                CORE_MARKET_DIFFERS, CORE_POSITION_DIFFERS, CORE_POSITION_UNREAD,
+            };
+            let differs =
+                [CORE_POSITION_DIFFERS, CORE_MARKET_DIFFERS].contains(&reason_code.as_str());
+            // These three refuse an order, not a transfer.
+            let order = differs || reason_code == CORE_POSITION_UNREAD;
+            let mut p = serde_json::json!({
+                "code": if order { "core_order_refused" } else { "core_transfer_refused" },
+                "reason_code": reason_code,
+                "message": message,
+                "technical": technical,
+                "next": next
+                    .as_deref()
+                    .unwrap_or(crate::pipeline::core_transfer::refusal_next(reason_code).0),
+                "retry": crate::pipeline::core_transfer::refusal_next(reason_code).1,
+            });
+            if differs {
+                p["use_instead"] = serde_json::json!({"tool": "recheck_network_pause"});
+            }
+            Some(p)
+        }
         crate::Error::CoreOrderUnverified {
             reason_code,
             message,
@@ -9270,6 +10020,22 @@ pub(crate) fn map_exec_error_payload(e: crate::Error) -> McpError {
             "sent": false,
             "retry": false,
             "next": crate::error::OPERATOR_GAS_SHORT_NEXT,
+        })),
+        // Signed and handed over, so never `sent: false`: the same key goes out again, no other.
+        crate::Error::SendRefusedForGas {
+            chain,
+            have_wei,
+            need_wei,
+            idempotency_key,
+        } => Some(serde_json::json!({
+            "code": crate::reliability::reason_code::SEND_REFUSED_FOR_GAS,
+            "chain": chain,
+            "balance_wei": have_wei,
+            "needed_wei": need_wei,
+            "sent": "unknown",
+            "retry": false,
+            "idempotency_key": idempotency_key,
+            "next": crate::error::SEND_REFUSED_FOR_GAS_NEXT,
         })),
         // Invalid-params refusals are -32602 with a typed code, not -32603 internal errors
         // for want of a payload.
@@ -11255,6 +12021,7 @@ above_daily = "200"
             .submit_batch_signature(Parameters(SubmitBatchSignatureArgs {
                 presentation_id: bogus.into(),
                 signature: "0x00".into(),
+                network_fee_yes_wei: None,
             }))
             .await
             .expect_err("an unknown presentation is refused")
@@ -11743,21 +12510,22 @@ mod resolve_review_tests {
         assert_eq!(charged(&svc), 1, "the hold stays");
     }
 
-    /// With no reference answer the finding is recorded, but the hold is kept and
-    /// the result says so: silence is never "not sent".
+    /// Silence is never "not sent". A send that holds its number stays open with its hold: nothing
+    /// is recorded. One without a saved number is recorded, with the hold kept.
     #[tokio::test]
-    async fn a_silent_reference_records_the_finding_and_keeps_the_hold() {
+    async fn a_silent_reference_never_ends_a_send_at_its_number() {
         // No reference connection at all.
         let dir = tempfile::tempdir().unwrap();
         let svc = unconfirmed_send(dir.path(), "send_unconfirmed", true, true).await;
         crate::onboard::reference_rpc::set_test_references(vec![]);
-        let res = svc
+        let err = svc
             .resolve_operation(args("op", "not_executed", NOT_SENT))
             .await
-            .unwrap();
-        let text = serde_json::to_string(&res.content).unwrap();
-        assert!(text.contains("still counts toward your limits"), "{text}");
-        assert_eq!(status_of(&svc), "not_executed_attested");
+            .unwrap_err();
+        let data = err.data.unwrap();
+        assert_eq!(data["code"], "not_attestable");
+        assert_eq!(data["reference_check"], "no_answer");
+        assert_eq!(status_of(&svc), "send_unconfirmed");
         assert_eq!(charged(&svc), 1, "not released on a person's word alone");
 
         // A reference that is there but does not answer the receipt read.
@@ -11774,9 +12542,10 @@ mod resolve_review_tests {
     }
 
     /// The reference answers and shows no trace of the send (no receipt, slot
-    /// unused): the finding releases the hold, as it always did.
+    /// unused): the finding is recorded. The send can still arrive at that slot, so
+    /// its amount stays counted and Orbit keeps watching it.
     #[tokio::test]
-    async fn a_send_the_reference_has_no_trace_of_releases_the_hold() {
+    async fn a_send_the_reference_has_no_trace_of_is_recorded_and_watched() {
         let dir = tempfile::tempdir().unwrap();
         let svc = unconfirmed_send(dir.path(), "send_unconfirmed", true, true).await;
         crate::onboard::reference_rpc::set_test_references(vec![
@@ -11787,9 +12556,9 @@ mod resolve_review_tests {
             .await
             .unwrap();
         let text = serde_json::to_string(&res.content).unwrap();
-        assert!(!text.contains("still counts toward your limits"), "{text}");
+        assert!(text.contains("still counts toward your limits"), "{text}");
         assert_eq!(status_of(&svc), "not_executed_attested");
-        assert_eq!(charged(&svc), 0);
+        assert_eq!(charged(&svc), 1);
         let detail: Value = serde_json::from_str(
             &svc.inner
                 .indexer
@@ -11802,7 +12571,8 @@ mod resolve_review_tests {
         )
         .unwrap();
         assert_eq!(detail["attestation"]["reference_check"], "not_seen");
-        assert_eq!(detail["attestation"]["hold_kept"], false);
+        assert_eq!(detail["attestation"]["hold_kept"], true);
+        assert_eq!(detail["attestation"]["watch_slot"], true);
     }
 
     /// A saved slot the reference shows as used means something went out from it.

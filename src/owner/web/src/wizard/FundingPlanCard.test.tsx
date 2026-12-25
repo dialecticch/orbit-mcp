@@ -1,7 +1,7 @@
 import {act,create,type ReactTestRenderer} from 'react-test-renderer';
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {consoleCall} from '../api';
-import {FUNDING_PLAN_APPROVE,FundingPlanCard,FundingPlanView,hasSpends,lineStateWords,type FundingPlan} from './FundingPlanCard';
+import {FUNDING_PLAN_APPROVE,FundingPlanCard,FundingPlanView,hasSpends,lineStateWords,TRANSFER_NOT_SEEN,type FundingPlan} from './FundingPlanCard';
 
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),consoleCall:vi.fn(),TOKEN:'t'}));
 const sign=vi.hoisted(()=>vi.fn());
@@ -49,7 +49,7 @@ describe('one spending plan, approved once on the page (#233 gap 5)',()=>{
  it('R4: a failed step says what it cost, and a plan with one is never "done"',async()=>{
   expect(lineStateWords({state:'failed',fees_paid:true})).toBe('Didn’t go through; only network fees were paid');
   expect(lineStateWords({state:'failed',fees_paid:false})).toBe('Didn’t go through, nothing was moved');
-  expect(lineStateWords({state:'failed',fees_paid:true,refund_check:true})).toBe('Didn’t arrive; check your agent’s wallet for a refund');
+  expect(lineStateWords({state:'failed',fees_paid:true,refund_check:true})).toBe(TRANSFER_NOT_SEEN);
   const p=plan('unfinished');
   p.networks[1].lines[0].state={state:'failed',fees_paid:true};
   p.note='Some steps didn’t go through, so nothing more is sent under this plan. Review a new one.';

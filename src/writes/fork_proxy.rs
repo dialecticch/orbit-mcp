@@ -166,10 +166,20 @@ fn serve(
             client: reqwest::Client,
             slots: Arc<tokio::sync::Semaphore>,
         }
-        // Errors are reduced to a fixed 502 and a fixed log line: reqwest's
+        // Errors are reduced to a fixed status and a fixed log line: reqwest's
         // own text can carry the URL, and the URL is the secret.
         fn bad_gateway() -> Response {
             (StatusCode::BAD_GATEWAY, "upstream did not answer").into_response()
+        }
+        // A connection that failed or was cut is worth asking again, and anvil
+        // does so (a set number of times, with its own pause) only after a 429
+        // or a 503. A request that used up its time is not: asking again would
+        // outlast the fork's own timeout.
+        fn no_answer(e: &reqwest::Error) -> Response {
+            if e.is_timeout() {
+                return bad_gateway();
+            }
+            (StatusCode::SERVICE_UNAVAILABLE, "upstream did not answer").into_response()
         }
         async fn forward(State(st): State<St>, Path(token): Path<String>, body: Bytes) -> Response {
             let route = st
@@ -200,9 +210,12 @@ fn serve(
                 .body(body)
                 .send()
                 .await;
-            let Ok(mut resp) = sent else {
-                tracing::warn!("fork relay: the upstream did not answer");
-                return bad_gateway();
+            let mut resp = match sent {
+                Ok(resp) => resp,
+                Err(e) => {
+                    tracing::warn!("fork relay: the upstream did not answer");
+                    return no_answer(&e);
+                }
             };
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -225,9 +238,9 @@ fn serve(
                         bytes.extend_from_slice(&c);
                     }
                     Ok(None) => break,
-                    Err(_) => {
+                    Err(e) => {
                         tracing::warn!("fork relay: the upstream answer was cut off");
-                        return bad_gateway();
+                        return no_answer(&e);
                     }
                 }
             }
@@ -506,10 +519,11 @@ mainnet = "ws://eth-fork.example-gateway.invalid/WSFORKKEY8"
         );
     }
 
-    /// When the upstream cannot be reached the relay answers a bare 502: the
-    /// body names neither the upstream host nor its key path.
+    /// When the upstream cannot be reached the relay answers a bare 503, which
+    /// anvil asks again after: the body names neither the upstream host nor its
+    /// key path.
     #[tokio::test]
-    async fn a_failed_upstream_gives_a_502_that_names_no_url_or_key() {
+    async fn a_failed_upstream_gives_a_503_that_names_no_url_or_key() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_port = closed.local_addr().unwrap().port();
         drop(closed);
@@ -524,7 +538,7 @@ mainnet = "ws://eth-fork.example-gateway.invalid/WSFORKKEY8"
             .send()
             .await
             .unwrap();
-        assert_eq!(r.status(), 502);
+        assert_eq!(r.status(), 503);
         let body = r.text().await.unwrap();
         assert_eq!(body, "upstream did not answer");
         assert!(!body.contains("SECRETKEY777") && !body.contains(&dead_port.to_string()));

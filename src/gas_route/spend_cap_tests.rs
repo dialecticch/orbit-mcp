@@ -79,7 +79,7 @@ async fn a_quote_above_the_line_refuses_and_plans_nothing() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, PlanError::AboveCap(_)), "{err:?}");
+    assert!(matches!(err, PlanError::NeedAboveCap(_)), "{err:?}");
     assert_eq!(plans(&f), before, "nothing was planned");
 }
 
@@ -132,7 +132,7 @@ async fn a_rise_in_the_destination_need_within_the_headroom_stays_within_the_lin
     f.set_dest_price(super::tests::HYPER_PRICE * 3);
     f.set_relay_value(first_value * U256::from(3u8));
     let err = capped(&f, line).await.unwrap_err();
-    assert!(matches!(err, PlanError::AboveCap(_)), "{err:?}");
+    assert!(matches!(err, PlanError::NeedAboveCap(_)), "{err:?}");
 }
 
 #[tokio::test]
@@ -296,6 +296,7 @@ async fn a_rise_in_the_setup_need_within_the_ceiling_stays_within_the_line() {
             Some(need),
             ceiling,
             cap,
+            None,
         )
     };
     let v = plan(need, Some(ceiling), None).await.unwrap();
@@ -322,7 +323,7 @@ async fn a_rise_in_the_setup_need_within_the_ceiling_stays_within_the_line() {
     let err = plan(need * U256::from(2u8), None, Some(line))
         .await
         .unwrap_err();
-    assert!(matches!(err, PlanError::AboveCap(_)), "{err:?}");
+    assert!(matches!(err, PlanError::NeedAboveCap(_)), "{err:?}");
 }
 
 #[tokio::test]
@@ -335,7 +336,7 @@ async fn a_fee_rise_is_never_reported_as_a_gas_shortage() {
         .await
         .unwrap();
     let id: B256 = v["plan_id"].as_str().unwrap().parse().unwrap();
-    f.set_base_gas_estimate(80_000);
+    f.set_base_gas_estimate(90_000);
     let err = send(f.ctx.clone(), id, Some(&f.routes), |_| None, || true)
         .await
         .unwrap_err();
@@ -468,6 +469,7 @@ mod one_figure {
             "hyperevm",
             Some(n),
             Some(ceiling),
+            None,
         )
         .await
         .unwrap();
@@ -519,6 +521,7 @@ mod one_figure {
             Some(n),
             None,
             Some(cap),
+            None,
         )
         .await
     }
@@ -554,7 +557,7 @@ mod one_figure {
     }
 
     #[tokio::test]
-    async fn a_real_price_rise_after_approval_still_pauses_as_a_cost_rise() {
+    async fn a_real_price_rise_after_approval_waits_without_asking_relay() {
         let f = super::super::tests::fixture().await;
         f.set_base_payer_balance(U256::from(10u128.pow(19)));
         // Approved at 0.1 gwei, run at 1 gwei: the need is past the line's
@@ -562,15 +565,81 @@ mod one_figure {
         let (_, cap, _) = line_at(&f, 106_448_230).await;
         let before = plans(&f);
         let err = run_at(&f, 1_000_000_014, cap).await.unwrap_err();
-        let PlanError::AboveCap(why) = err else {
+        let PlanError::NeedAboveCap(why) = err else {
             panic!("{err:?}");
         };
-        assert!(
-            why.contains("costs more than the plan you approved"),
-            "{why}"
-        );
+        assert!(why.contains("above the plan you approved"), "{why}");
         assert_eq!(plans(&f), before, "nothing was planned");
-        // The funding plan stops on it as a cost rise (`Due::Outside`).
-        assert!(fp::Outside::cost(why).cost_rose);
     }
+}
+
+/// Between approval and send the gas price, the gas a deposit needs and Base's data fee all move a
+/// little. Within what was approved the send goes on; past it nothing goes out. The reviewed
+/// budget is 40,000 gas at twice the price, plus twice the data fee: 0.0001 ETH.
+#[tokio::test]
+async fn a_small_fee_rise_is_sent_and_one_past_the_approval_is_not() {
+    use super::tests::BASE_PRICE;
+    const DATA: u128 = 10_000_000_000_000;
+    let rose = "Network fees rose since the review";
+    for (price, gas, data, refused) in [
+        (BASE_PRICE + 1, 40_000, DATA, None),
+        (BASE_PRICE, 40_012, DATA, None),
+        (BASE_PRICE, 40_000, DATA + DATA / 2, None),
+        (BASE_PRICE * 2, 40_000, DATA, None),
+        (BASE_PRICE * 2 + 1, 40_000, DATA, Some(rose)),
+        (BASE_PRICE, 40_000, DATA * 7, Some(FEE_ROSE_SINCE_REVIEW)),
+    ] {
+        let why = format!("{price} {gas} {data}");
+        let f = super::tests::fixture().await;
+        f.set_base_data_fee(DATA);
+        let v = prepare(&f.ctx, &f.routes, "base", "hyperevm", Role::Operator, None)
+            .await
+            .unwrap();
+        assert_eq!(v["consent"]["fee_cap_raw"], "100000000000000", "{v}");
+        let id: B256 = v["plan_id"].as_str().unwrap().parse().unwrap();
+        f.set_base_price(price);
+        f.set_base_gas_estimate(gas);
+        f.set_base_data_fee(data);
+        let sent = send(f.ctx.clone(), id, Some(&f.routes), |_| None, || true).await;
+        match refused {
+            None => assert!(sent.is_ok(), "{why}: {sent:?}"),
+            Some(words) => assert!(sent.unwrap_err().starts_with(words), "{why}"),
+        }
+        assert_eq!(f.base_send_count(), usize::from(refused.is_none()), "{why}");
+    }
+}
+
+/// Under a spending plan the approved line's own fee ceiling still decides, also when the gas
+/// price is within the route's reviewed one.
+#[tokio::test]
+async fn a_fee_rise_past_the_approved_line_is_not_sent() {
+    use super::tests::BASE_PRICE;
+    let f = super::tests::fixture().await;
+    let line = SpendCap {
+        max_value: U256::MAX,
+        deliver: U256::MAX,
+        fee: Some(U256::from(40_000 * BASE_PRICE * 5 / 4)),
+    };
+    let v = prepare_capped_within(
+        &f.ctx,
+        &f.routes,
+        "base",
+        "hyperevm",
+        Role::Operator,
+        None,
+        None,
+        None,
+        Some(line),
+        None,
+    )
+    .await
+    .unwrap();
+    let id: B256 = v["plan_id"].as_str().unwrap().parse().unwrap();
+    f.set_base_price(BASE_PRICE * 3 / 2);
+    let go = || send(f.ctx.clone(), id, Some(&f.routes), |_| None, || true);
+    assert_eq!(go().await.unwrap_err(), FEE_ABOVE_PLAN);
+    assert_eq!(f.base_send_count(), 0);
+    f.set_base_price(BASE_PRICE * 6 / 5);
+    go().await.unwrap();
+    assert_eq!(f.base_send_count(), 1);
 }

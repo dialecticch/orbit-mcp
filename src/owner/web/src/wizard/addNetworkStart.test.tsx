@@ -6,8 +6,8 @@ import type {WizardIntegration} from './setupIntegration';
 import type {WizardState} from './types';
 import {PLAN_RUN_EVERY_MS} from './SetupFunding';
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),consoleCall:vi.fn()}));
-const fixture=vi.hoisted(()=>({status:null as OnboardingStatus|null,rail:null as WizardState|null}));
-vi.mock('./useRail',()=>({useRail:()=>({rail:fixture.rail,env:{outcome:'rail',chain:'hyperevm',rail:fixture.rail},lastSeen:null,checking:false,paused:false,setPaused:vi.fn(),recheck:vi.fn()})}));
+const fixture=vi.hoisted(()=>({status:null as OnboardingStatus|null,rail:null as WizardState|null,doubted:false}));
+vi.mock('./useRail',()=>({useRail:()=>({rail:fixture.rail,env:{outcome:'rail',chain:'hyperevm',rail:fixture.rail},lastSeen:null,doubted:fixture.doubted,checking:false,paused:false,setPaused:vi.fn(),recheck:vi.fn()})}));
 vi.mock('./useSetupStatus',()=>({useSetupStatus:()=>({data:fixture.status,error:null}),readSetupStatus:vi.fn()}));
 // On an add-network journey, an approved spending plan pays the new agent wallet's gas (no funding
 // screen while it does), and the Add click is the go-ahead, so the wallet is created without a second click.
@@ -24,6 +24,7 @@ beforeEach(()=>{
  storage=new Map();
  vi.stubGlobal('localStorage',{getItem:(k:string)=>storage.get(k)??null,setItem:(k:string,v:string)=>{storage.set(k,v);},removeItem:(k:string)=>{storage.delete(k);}});
  vi.stubGlobal('sessionStorage',{getItem:()=>null,setItem:vi.fn(),removeItem:vi.fn()});
+ fixture.doubted=false;
  fixture.status={recovery_backup:{required:true,saved_by_user:true},batch_prerequisites:null} as unknown as OnboardingStatus;
 });
 afterEach(async()=>{await act(async()=>view?.unmount());view=undefined;vi.useRealTimers();vi.unstubAllGlobals();vi.resetAllMocks();});
@@ -39,7 +40,6 @@ async function mount(adding:boolean,run=vi.fn(async()=>({}))){
 }
 const text=()=>JSON.stringify(view!.toJSON());
 const runs=()=>vi.mocked(consoleCall).mock.calls.filter(([name])=>name==='run_funding_plan').length;
-
 it('adding a network: an approved plan paying this network keeps the running list and runs the plan',async()=>{
  vi.useFakeTimers({toFake:['setTimeout','clearTimeout','setInterval','clearInterval']});
  fixture.rail=rail('operator_ready');
@@ -62,6 +62,7 @@ it('adding a network: a failed plan line falls back to the funding screen with o
  vi.mocked(consoleCall).mockImplementation(async(name:string)=>{
   if(name==='get_funding_plan')return activePlan;
   if(name==='run_funding_plan')return {...activePlan,networks:[{...activePlan.networks[0],lines:[{...activePlan.networks[0].lines[0],state:{state:'failed'}}]}]};
+  if(name==='end_plan_gas_transfer')return {state:'ended'};
   if(name==='get_onboarding_status')return {};
   throw new Error('Unexpected '+name);
  });
@@ -70,12 +71,33 @@ it('adding a network: a failed plan line falls back to the funding screen with o
  expect(text()).toContain('Your spending plan couldn’t move the network fees. Send them yourself below.');
 });
 
+// The step bar never goes back: while Orbit still finds out who pays the network fees, the step is Fund, not Create.
+it('adding a network: the step bar says Fund while the plan is read, and stays there when the plan can’t pay',async()=>{
+ fixture.rail=rail('operator_ready');
+ const phase=()=>view!.root.findByProps({'aria-label':'Setup phase'}).props['data-phase-at'];
+ let answer:(plan:unknown)=>void=()=>{};
+ vi.mocked(consoleCall).mockImplementation((async(name:string)=>{
+  if(name==='get_funding_plan')return new Promise(r=>{answer=r;});
+  if(name==='end_plan_gas_transfer')return {state:'ended'};
+  if(name==='get_onboarding_status')return {};
+  throw new Error('Unexpected '+name);
+ }) as never);
+ await mount(true);
+ expect(text()).toContain('Setting up HyperEVM.');
+ expect(phase()).toBe('Fund');
+ await act(async()=>{answer({...activePlan,networks:[]});});
+ for(let i=0;i<20;i++)await act(async()=>{await Promise.resolve();});
+ expect(text()).toContain('Fund your agent.');
+ expect(phase()).toBe('Fund');
+});
+
+// Orbit sets up the first wallet on Base only, and never sends network fees there.
 it('first setup never reads a spending plan at the funding step',async()=>{
  fixture.rail=rail('operator_ready');
  vi.mocked(consoleCall).mockImplementation(async(name:string)=>{if(name==='get_onboarding_status')return {};throw new Error('Unexpected '+name);});
- await mount(false);
+ await act(async()=>{view=create(<LiveWizard chain="base" token="t" presets={{unavailable:'test'}} network={{chain:'base',chain_id:8453,quick_setup:true} as never} integration={integration(async()=>({}),false)}/>);});for(let i=0;i<20;i++)await act(async()=>{await Promise.resolve();});
  expect(text()).toContain('Fund your agent.');
- expect(vi.mocked(consoleCall).mock.calls.some(([name])=>name==='get_funding_plan'||name==='run_funding_plan')).toBe(false);
+ expect(vi.mocked(consoleCall).mock.calls.some(([name])=>name==='get_funding_plan'||name==='run_funding_plan'||name==='end_plan_gas_transfer')).toBe(false);
 });
 
 it('the Add click starts the wallet without a second click, once',async()=>{
@@ -142,8 +164,11 @@ it('adding a network: a plan Orbit can’t work out falls back to sending the fe
  fixture.rail=rail('operator_ready');
  vi.mocked(consoleCall).mockImplementation(async(name:string)=>{
   if(name==='get_funding_plan')throw Object.assign(new Error('Orbit couldn’t price the gas for HyperEVM right now. Try again in a moment.'),{status:400,body:{data:{code:'gas_price_unavailable',retry:true}}});
+  if(name==='end_plan_gas_transfer')return {state:'ended'};
   return {};
  });
+ // The regular status names the network's fees, so it says who sends them.
+ fixture.status={...fixture.status,operator_funding:{chain:'hyperevm',gas_route_offer:{by_hand:true}}} as unknown as OnboardingStatus;
  await mount(true);
  expect(text()).toContain('Nothing for you to do.');
  expect(text()).not.toContain('Fund your agent.');

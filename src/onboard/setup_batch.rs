@@ -264,10 +264,32 @@ impl PlannedCalls {
     }
 
     /// The error data of [`Self::module_refusal`]: its code, plus `"retry": true` when the
-    /// refusal is temporary (bridge lanes not checked yet), so the owner page offers a retry.
-    pub fn refusal_data(&self) -> serde_json::Value {
-        refusal_data(self.refusal_code())
+    /// refusal is temporary (bridge lanes not checked yet, or the connection failed while the
+    /// module's address or creation route was read), so the owner page offers a retry.
+    /// `connection_failed` says whether a failed read's text means that the connection failed.
+    pub fn refusal_data(&self, connection_failed: fn(&str) -> bool) -> serde_json::Value {
+        match &self.module_refusal {
+            Some(why)
+                if (why.starts_with(MODULE_ADDRESS_UNREAD)
+                    || why.starts_with(MODULE_ROUTE_UNCHECKED))
+                    && connection_failed(why) =>
+            {
+                module_unverified_data(true)
+            }
+            _ => refusal_data(self.refusal_code()),
+        }
     }
+}
+
+/// The error data when Orbit couldn't check the module's creation before the setup approval:
+/// `"retry": true` when the connection failed. That check only reads, so the owner page may ask
+/// again by itself. Any other cause carries no retry.
+pub fn module_unverified_data(connection_failed: bool) -> serde_json::Value {
+    let mut data = serde_json::json!({"code": "module_creation_unverified"});
+    if connection_failed {
+        data["retry"] = serde_json::json!(true);
+    }
+    data
 }
 
 /// The error data for a refusal code: `{"code": …}`, plus `"retry": true` for
@@ -380,7 +402,7 @@ pub fn module_refusal(
     match prediction {
         ModulePrediction::NotRead | ModulePrediction::FreshForProof => None,
         ModulePrediction::Unreadable(why) => Some(format!(
-            "this Safe's module address couldn't be read, so this batch can't create or enable \
+            "{MODULE_ADDRESS_UNREAD}, so this batch can't create or enable \
              it ({why}); nothing was prepared — try again in a moment"
         )),
         ModulePrediction::Read { predicted, .. } if *predicted != cfg.module => Some(format!(
@@ -400,6 +422,9 @@ pub fn module_refusal(
         ModulePrediction::Read { .. } => None,
     }
 }
+
+/// The start of [`module_refusal`]'s answer when the module's address couldn't be read.
+const MODULE_ADDRESS_UNREAD: &str = "this Safe's module address couldn't be read";
 
 /// [`module_refusal`]'s answer for a creation route that isn't open.
 pub const MODULE_ROUTE_CLOSED: &str = "this Safe's module can't be created right now (the module factory isn't open for it); nothing was prepared";
@@ -1258,11 +1283,7 @@ pub fn plan_calls(
                 to: cfg.module,
                 sig: kind.setter().into(),
                 args: vec![seconds.to_string()],
-                summary: format!(
-                    "{} — {} wait → {seconds} s — source: the owner's choice",
-                    kind.setter(),
-                    kind.label(),
-                ),
+                summary: format!("{} — {} wait → {seconds} s", kind.setter(), kind.label()),
             },
         );
         covered.push(req.clone());
@@ -1810,7 +1831,7 @@ mod tests {
         assert_eq!(plan.module_refusal.as_deref(), Some(BRIDGE_LANES_UNCHECKED));
         assert_eq!(plan.refusal_code(), "bridge_lanes_unverified");
         assert_eq!(
-            plan.refusal_data(),
+            plan.refusal_data(|_| false),
             serde_json::json!({"code": "bridge_lanes_unverified", "retry": true})
         );
         for extra in [vec![lanes(false)], vec![lanes(true), lanes(false)]] {
@@ -1822,7 +1843,7 @@ mod tests {
             );
             assert_eq!(plan.refusal_code(), "bridge_lanes_not_covered");
             assert_eq!(
-                plan.refusal_data(),
+                plan.refusal_data(|_| false),
                 serde_json::json!({"code": "bridge_lanes_not_covered"})
             );
         }

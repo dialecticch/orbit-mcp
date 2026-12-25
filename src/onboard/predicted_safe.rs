@@ -131,8 +131,10 @@ pub async fn money_may_be_there<P: Provider>(
     safe: Address,
 ) -> Result<bool, String> {
     const READ: &str = "the network couldn't be read";
-    // The balances are read on the network they're for.
-    if crate::chain::read_cache::chain_id(&provider)
+    // The balances are read on the network they're for, asked each time: "nothing there" lets the
+    // address go.
+    if provider
+        .get_chain_id()
         .await
         .map_err(|_| READ.to_string())?
         != chain_id

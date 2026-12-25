@@ -67,3 +67,33 @@ async fn reads_that_start_together_share_one_chain_id_ask() {
     assert!(ids.into_iter().all(|id| id.unwrap() == 8453));
     assert_eq!(stub.lock().unwrap().requests, 1);
 }
+
+#[tokio::test]
+async fn the_factorys_code_is_kept_once_it_is_the_pinned_one() {
+    let stub = rpc::state(10, 1);
+    let p = provider(&stub).await;
+    let pinned: Bytes = crate::onboard::deploy::tests::PROXY_CREATION_CODE_1_4_1
+        .parse()
+        .unwrap();
+    let asked = std::cell::Cell::new(0);
+    let ask = |answer: Result<Bytes, &'static str>| {
+        proxy_code(&p, async {
+            asked.set(asked.get() + 1);
+            answer
+        })
+    };
+    // Neither a failed read nor other code is kept.
+    assert!(ask(Err("busy")).await.is_err());
+    let other = Bytes::from_static(&[1]);
+    assert_eq!(ask(Ok(other.clone())).await.unwrap(), other);
+    assert_eq!(ask(Ok(pinned.clone())).await.unwrap(), pinned);
+    assert_eq!(ask(Err("not asked")).await.unwrap(), pinned);
+    assert_eq!(asked.get(), 3);
+    // Another connection asks for itself.
+    let q = provider(&stub).await;
+    assert!(
+        proxy_code(&q, async { Err::<Bytes, _>("busy") })
+            .await
+            .is_err()
+    );
+}

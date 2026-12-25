@@ -222,6 +222,56 @@ async fn reference_owners(
     }
 }
 
+/// The most [`Service::portal_unconfirmed`] takes.
+const LINK_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Why the owners of a wallet can't be confirmed for a browser connection now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unconfirmed {
+    /// The settled block doesn't have the wallet yet; how old that block is.
+    TooNew {
+        settled_age_s: Option<u64>,
+    },
+    Unread,
+}
+
+/// [`reference_owners`], for the browser connection only (its sign-in, its report and its pause).
+/// A wallet this Orbit set up itself, and that the settled block doesn't have yet, is read at a
+/// recent block instead; the owners and approvals there must be exactly the recorded ones.
+async fn browser_owners(
+    settings: &crate::settings::Settings,
+    n: &Named,
+) -> Result<Vec<alloy::primitives::Address>, Unconfirmed> {
+    use crate::onboard::owner_pin::{self, PinSource};
+    use crate::onboard::reference_rpc::{NewWallet, new_wallet_owners};
+    if let Ok(owners) = reference_owners(settings, n).await {
+        return Ok(owners);
+    }
+    let NewWallet::New {
+        owners,
+        settled_age_s,
+    } = new_wallet_owners(&n.cfg.chain, n.cfg.safe).await
+    else {
+        return Err(Unconfirmed::Unread);
+    };
+    let too_new = Unconfirmed::TooNew { settled_age_s };
+    let chain_id = crate::chain::chain_id_for(&n.cfg.chain).ok_or(Unconfirmed::Unread)?;
+    let pin = owner_pin::trusted(
+        &settings.state_dir(),
+        &owner_pin::quick_setup_chain_key(&n.cfg.chain),
+        chain_id,
+        n.cfg.safe,
+    );
+    let set_up_here = matches!(
+        &pin,
+        Ok(Some(p)) if matches!(p.source, PinSource::SetupBatch | PinSource::QuickSetupReceipt)
+    );
+    let Some((live, threshold)) = owners.filter(|_| set_up_here) else {
+        return Err(too_new);
+    };
+    owner_pin::judge(pin, &live, threshold).map_err(|_| too_new)
+}
+
 /// The configured Safes (with an address), sorted by name.
 pub(crate) fn configured_safes(settings: &crate::settings::Settings) -> Vec<String> {
     let mut names: Vec<String> = settings
@@ -280,7 +330,7 @@ impl Service {
             .map_err(|_| Refusal::NotOwner)?;
         let mut unread = false;
         for n in &named {
-            let Ok(owners) = reference_owners(&settings, n).await else {
+            let Ok(owners) = browser_owners(&settings, n).await else {
                 unread = true;
                 continue;
             };
@@ -341,7 +391,7 @@ impl Service {
         };
         let (mut owned, mut unread) = (Vec::new(), false);
         for n in &named {
-            match reference_owners(&settings, n).await {
+            match browser_owners(&settings, n).await {
                 Ok(o) if o.contains(&owner) => owned.push(n.name.clone()),
                 Ok(_) => {}
                 Err(_) => unread = true,
@@ -351,6 +401,27 @@ impl Service {
             return Err(());
         }
         Ok(owned)
+    }
+
+    /// Why a browser couldn't be connected now, read before a link is made. `None`: at least one
+    /// wallet set up here can be confirmed, or none is set up.
+    pub(crate) async fn portal_unconfirmed(&self) -> Option<Unconfirmed> {
+        let settings = self.settings();
+        let named = self.named_safes(&configured_safes(&settings)).ok()?;
+        let read = async {
+            let mut why = Unconfirmed::Unread;
+            for n in &named {
+                match browser_owners(&settings, n).await {
+                    Ok(_) => return None,
+                    Err(e @ Unconfirmed::TooNew { .. }) => why = e,
+                    Err(Unconfirmed::Unread) => {}
+                }
+            }
+            Some(why)
+        };
+        tokio::time::timeout(LINK_CHECK_LIMIT, read)
+            .await
+            .unwrap_or(Some(Unconfirmed::Unread))
     }
 
     /// The owners recorded for each Safe, after the live chain agreed.
@@ -1633,3 +1704,7 @@ impl Service {
         answer_json(json!({"approved": true, "result": result}))
     }
 }
+
+#[cfg(test)]
+#[path = "new_wallet_browser_tests.rs"]
+mod new_wallet_browser_tests;

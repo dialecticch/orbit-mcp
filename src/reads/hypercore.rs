@@ -650,6 +650,14 @@ pub fn known_positions(scopes: &[ManagedCore]) -> (Vec<Value>, &'static str) {
     (out, source)
 }
 
+/// The account's resting orders, those on its venues included.
+fn every_order(
+    account: &CoreSnapshot,
+) -> impl Iterator<Item = &super::hypercore_account::OpenOrder> {
+    let venues = account.venues.iter().flat_map(|v| &v.open_orders.rows);
+    account.open_orders.rows.iter().chain(venues)
+}
+
 /// The one plain sentence the portfolio summary and the fleet answer both add,
 /// from the already-read `open_orders` surface on each account: no new read, no
 /// "$", never touches the NAV figures. Counts top-level orders only (a child, such
@@ -659,13 +667,76 @@ pub fn known_positions(scopes: &[ManagedCore]) -> (Vec<Value>, &'static str) {
 /// A row the shared parser could not read is counted separately and named, never
 /// folded into or hidden by the readable count. `None` only when there is nothing
 /// open to report, readable or not.
+///
+/// A market or venue with a position whose orders weren't read is named, so the count never passes for all.
 pub fn open_orders_line(scopes: &[ManagedCore]) -> Option<String> {
+    let unread = orders_unread(scopes);
+    let missing = (!unread.is_empty()).then(|| {
+        format!(
+            "Orbit couldn't read the open orders on {} just now.",
+            unread.join(", ")
+        )
+    });
+    let said: Vec<String> = counted_orders(scopes).into_iter().chain(missing).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
+/// Where a position is held and the open orders weren't read, by name.
+pub fn orders_unread(scopes: &[ManagedCore]) -> Vec<String> {
+    let accounts = scopes.iter().flat_map(|scope| &scope.accounts);
+    let mut names: Vec<String> = accounts
+        .flat_map(|account| {
+            let main = (!account.native_perps.positions.rows.is_empty()
+                && account.open_orders.provenance.is_none())
+            .then(|| "Hyperliquid's main market".to_owned());
+            let venues = account
+                .venues
+                .iter()
+                .filter(|v| !v.perps.positions.rows.is_empty())
+                .filter(|v| v.open_orders.provenance.is_none())
+                .map(venue_label);
+            main.into_iter().chain(venues).collect::<Vec<_>>()
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The perp dexes of each Safe, by name (`""` is the main one), and whether every account's
+/// positions there were read in full just now.
+pub fn perp_dexes_read(
+    scopes: &[ManagedCore],
+) -> std::collections::BTreeMap<(String, String), bool> {
+    let mut out = std::collections::BTreeMap::new();
+    for scope in scopes {
+        for account in &scope.accounts {
+            let books = std::iter::once((String::new(), &account.native_perps)).chain(
+                account.venues.iter().map(|v| {
+                    let name = if v.venue.is_empty() {
+                        venue_label(v)
+                    } else {
+                        v.venue.clone()
+                    };
+                    (name, &v.perps)
+                }),
+            );
+            for (dex, perps) in books {
+                let read = perps.positions_source == "fresh" && perps.positions.complete;
+                *out.entry((scope.safe.clone(), dex)).or_insert(true) &= read;
+            }
+        }
+    }
+    out
+}
+
+fn counted_orders(scopes: &[ManagedCore]) -> Option<String> {
     let mut readable = 0usize;
     let mut stops = 0usize;
     let mut unreadable = 0usize;
     for scope in scopes {
         for account in &scope.accounts {
-            for row in &account.open_orders.rows {
+            for row in every_order(account) {
                 match &row.order {
                     Some(order) => {
                         readable += 1;
@@ -755,6 +826,9 @@ pub fn stop_state(
     let Some(size) = scaled(magnitude).filter(|s| !s.is_zero()) else {
         return StopState::CantTell;
     };
+    let Ok(market) = super::hypercore_account::classify_market(coin) else {
+        return StopState::CantTell;
+    };
     let closing = if long { "sell" } else { "buy" };
     let mut covered = alloy::primitives::U256::ZERO;
     let mut whole = false;
@@ -764,11 +838,7 @@ pub fn stop_state(
             unreadable = true;
             continue;
         };
-        let same_market = matches!(
-            &order.market,
-            super::hypercore_account::OrderMarket::Perp { dex: None, name } if name == coin
-        );
-        if !same_market
+        if order.market != market
             || !order.reduce_only
             || order.side != closing
             || order.trigger_kind != Some(TriggerKind::StopLoss)
@@ -852,7 +922,7 @@ pub fn open_orders_list(
     let mut out = vec![];
     for scope in scopes {
         for account in &scope.accounts {
-            for row in &account.open_orders.rows {
+            for row in every_order(account) {
                 push(&mut out, &scope.safe, scope.safe_address, row, None, placed);
             }
         }
@@ -861,7 +931,7 @@ pub fn open_orders_list(
 }
 
 /// One entry per open perp: its stop state, machine-readable, with the plain label. A perp on a
-/// HIP-3 venue is "can't tell": its orders rest on its own dex, which this read doesn't cover.
+/// HIP-3 venue is judged by the orders on that venue.
 pub fn perp_stops(scopes: &[ManagedCore]) -> Vec<Value> {
     let mut out = vec![];
     for scope in scopes {
@@ -875,22 +945,19 @@ pub fn perp_stops(scopes: &[ManagedCore]) -> Vec<Value> {
                     {
                         continue;
                     }
-                    let state = if venue.is_some() {
-                        StopState::CantTell
-                    } else {
-                        stop_state(
-                            &p.coin,
-                            &p.signed_size,
-                            perps.positions_source,
-                            &account.open_orders,
-                        )
-                    };
+                    let state = stop_state(
+                        &p.coin,
+                        &p.signed_size,
+                        perps.positions_source,
+                        venue.map_or(&account.open_orders, |v| &v.open_orders),
+                    );
                     let mut row = json!({
                         "safe": scope.safe,
                         "coin": p.coin,
                         "signed_size": p.signed_size,
                         "stop": state,
                         "stop_words": state.words(),
+                        "read_at_ms": perps.positions_observed_at_ms,
                     });
                     if let Some(v) = venue {
                         row["perp_venue"] = json!(v.venue);
@@ -1197,6 +1264,46 @@ fn core_spot_from_body(body: &Value, at: u64) -> Option<(String, String, u64)> {
             })
     };
     Some((total(0, "USDC")?, total(150, "HYPE")?, at))
+}
+/// Whether this address holds anything on Hyperliquid, in its spot or its perp account. `None`
+/// when an answer is missing or can't be read, and nothing was found in the other.
+pub async fn holds(user: Address) -> Option<bool> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let (url, user) = (info_url(), format!("{user:#x}"));
+    let (spot, perp) = futures::join!(
+        query(&http, &url, "spotClearinghouseState", &user),
+        query(&http, &url, "clearinghouseState", &user),
+    );
+    holds_from(
+        spot.ok().as_ref().map(|s| &s.body),
+        perp.ok().as_ref().map(|p| &p.body),
+    )
+}
+
+fn holds_from(spot: Option<&Value>, perp: Option<&Value>) -> Option<bool> {
+    let zero = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(is_zero_units);
+    let spot = spot.and_then(|body| {
+        let zeros: Option<Vec<bool>> = body["balances"]
+            .as_array()?
+            .iter()
+            .map(|row| zero(&row["total"]))
+            .collect();
+        let on_its_way = escrowed_hype_in_transit(body)?;
+        Some(zeros?.contains(&false) || !is_zero_units(&on_its_way))
+    });
+    let perp = perp.and_then(|body| {
+        let open = !body["assetPositions"].as_array()?.is_empty();
+        Some(open || !zero(&body["marginSummary"]["accountValue"])?)
+    });
+    match (spot, perp) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
 }
 /// Whether this Safe's Core account has ever sent a transfer out (full ledger
 /// history, `startTime` 0). `None` when the ledger could not be read; the caller
@@ -2047,11 +2154,48 @@ fn venue_accounts(
                 venue: names.get(dex).cloned().unwrap_or_default(),
                 dex: *dex,
                 perps,
+                open_orders: super::hypercore_account::orders_not_read(),
             }
         })
         .collect();
     apply_venue_overlap(mode, &mut out);
     out
+}
+
+/// How long the venues' orders may take together, so that they never cost the caller the figures
+/// read before them.
+const VENUE_ORDERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The orders of each venue that holds a position, one request per such venue: they rest on the
+/// venue's own dex. What isn't read stays unread.
+async fn read_venue_orders(
+    http: &reqwest::Client,
+    endpoint: &str,
+    address: &str,
+    account: &mut CoreSnapshot,
+) {
+    let in_use: Vec<(usize, String)> = account
+        .venues
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| !v.venue.is_empty() && !v.perps.positions.rows.is_empty())
+        .map(|(i, v)| (i, v.venue.clone()))
+        .collect();
+    let reads = futures::future::join_all(in_use.iter().map(|(_, venue)| {
+        let body = json!({"type":"frontendOpenOrders","user":address,"dex":venue});
+        query_body(http, endpoint, body)
+    }));
+    let Ok(answers) = tokio::time::timeout(VENUE_ORDERS_WITHIN, reads).await else {
+        return;
+    };
+    for ((i, _), fetched) in in_use.iter().zip(&answers) {
+        account.venues[*i].open_orders = super::hypercore_account::venue_orders(
+            &account.account,
+            observation(address, fetched).as_ref(),
+            now(),
+            60_000,
+        );
+    }
 }
 
 async fn read_at_in(
@@ -2198,6 +2342,9 @@ async fn read_at_in(
         60_000,
         spot_meta_body,
     );
+    if !skip_orders && !master_rate_limited {
+        read_venue_orders(&http, endpoint, &address, &mut master).await;
+    }
     result.accounts.push(master);
     let prices = super::hypercore_prices::SpotPrices::parse(
         prices.as_ref().ok().map(|p| &p.body),
@@ -2963,8 +3110,6 @@ mod spec1_tests {
     #[test]
     fn open_orders_line_counts_readable_top_level_orders_and_their_triggers() {
         let now = 1_000_000_000;
-        assert_eq!(open_orders_line(&[scope(vec![good(now)], vec![])]), None);
-
         // A spot row with no spot meta resolves unreadable ("order_quote_token_unresolved"),
         // used both counted alone and alongside readable rows, never silently dropped.
         let unreadable_row = json!(
@@ -2980,6 +3125,15 @@ mod spec1_tests {
                 None,
             )
         };
+
+        // Read, and none open: nothing to say. Not read, with a position: said.
+        let mut none_open = good(now);
+        none_open.open_orders = surface_of(json!([]));
+        assert_eq!(open_orders_line(&[scope(vec![none_open], vec![])]), None);
+        assert_eq!(
+            open_orders_line(&[scope(vec![good(now)], vec![])]).as_deref(),
+            Some("Orbit couldn't read the open orders on Hyperliquid's main market just now.")
+        );
 
         // Readable orders only (1 plain, 1 trigger).
         let readable_rows = json!([
@@ -3730,6 +3884,33 @@ mod acceptance_extra_agents {
             std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL");
         }
         server.abort();
+    }
+
+    /// "Nothing" needs both answers, complete and zero.
+    #[test]
+    fn an_account_holds_nothing_only_after_two_full_answers() {
+        let spot = |rows: Value| json!({"balances": rows});
+        let perp = |equity: &str, open: Value| json!({"assetPositions": open, "marginSummary": {"accountValue": equity}});
+        let (empty, flat) = (spot(json!([])), perp("0.0", json!([])));
+        let says = |s: Option<&Value>, p: Option<&Value>| super::holds_from(s, p);
+        assert_eq!(says(Some(&empty), Some(&flat)), Some(false));
+        let zero = spot(json!([{"coin": "USDC", "token": 0, "total": "0.0"}]));
+        assert_eq!(says(Some(&zero), Some(&flat)), Some(false));
+        let other = spot(json!([{"coin": "XYZ", "token": 77, "total": "0.5"}]));
+        assert_eq!(says(Some(&other), Some(&flat)), Some(true));
+        assert_eq!(says(Some(&other), None), Some(true));
+        assert_eq!(says(None, Some(&perp("12.5", json!([])))), Some(true));
+        assert_eq!(says(None, Some(&perp("0.0", json!([{}])))), Some(true));
+        let odd = spot(json!([{"coin": "USDC", "token": 0, "total": null}]));
+        for (s, p) in [
+            (None, Some(&flat)),
+            (Some(&empty), None),
+            (Some(&odd), Some(&flat)),
+            (Some(&json!({})), Some(&flat)),
+            (Some(&empty), Some(&json!({}))),
+        ] {
+            assert_eq!(says(s, p), None, "{s:?} {p:?}");
+        }
     }
 }
 #[cfg(test)]

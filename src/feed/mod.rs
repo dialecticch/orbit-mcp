@@ -25,6 +25,8 @@ pub mod billing;
 /// The pollers' spread-out grids and the curator's 429.
 pub mod cadence;
 mod connect;
+/// How a position without a withdrawable amount is left.
+pub mod exit;
 /// A refused feed is asked again less often.
 pub mod hold;
 /// Feed signer key rotation, anchored on the manifest key.
@@ -354,6 +356,24 @@ pub struct PositionFeed {
     pub capacity: Option<Capacity>,
     #[serde(default)]
     pub liquidity: Option<Liquidity>,
+    /// The withdrawal queue, for a vault that has one. Information only, see [`exit`].
+    #[serde(
+        default,
+        deserialize_with = "exit::tolerant_exit_queue",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exit_queue: Option<exit::ExitQueue>,
+    /// The coins a pool pays out, when it pays in its own mix. Information only.
+    #[serde(
+        default,
+        deserialize_with = "exit::tolerant_exit_mix",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exit_mix: Option<exit::ExitMix>,
+    /// What kind of leg this is, as the curator signs it (`debt`, `supply`, `collateral`). Any other
+    /// word is an unknown kind, never an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leg_kind: Option<String>,
     #[serde(default)]
     pub risk_factors: Vec<RiskFactor>,
     #[serde(default)]
@@ -444,6 +464,9 @@ pub fn parse_position(raw: &serde_json::Value) -> Result<(PositionFeed, Vec<Stri
     let tvl = advisory::<Amount>(raw, "tvl", &mut notes);
     let capacity = advisory::<Capacity>(raw, "capacity", &mut notes);
     let liquidity = advisory::<Liquidity>(raw, "liquidity", &mut notes);
+    let exit_queue = exit::parse_exit_queue(raw.get("exit_queue"), &mut notes);
+    let exit_mix = exit::parse_exit_mix(raw.get("exit_mix"), &mut notes);
+    let leg_kind = advisory::<String>(raw, "leg_kind", &mut notes);
     let risk_factors =
         advisory::<Vec<RiskFactor>>(raw, "risk_factors", &mut notes).unwrap_or_default();
     let risk_score = advisory::<f64>(raw, "risk_score", &mut notes);
@@ -474,6 +497,9 @@ pub fn parse_position(raw: &serde_json::Value) -> Result<(PositionFeed, Vec<Stri
             tvl,
             capacity,
             liquidity,
+            exit_queue,
+            exit_mix,
+            leg_kind,
             risk_factors,
             self_issued: core.self_issued,
         },

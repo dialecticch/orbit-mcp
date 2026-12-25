@@ -57,7 +57,7 @@ pub struct StuckRange {
     pub endpoints: usize,
 }
 
-fn key(machine: &str) -> String {
+pub(crate) fn key(machine: &str) -> String {
     format!("log_sync_stuck:{machine}")
 }
 

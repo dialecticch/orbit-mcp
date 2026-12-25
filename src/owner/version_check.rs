@@ -1,7 +1,11 @@
-//! The newest Orbit release beside the running one, for the owner page.
+//! The newest Orbit release beside the running one, for the owner page and the hourly check.
 //!
 //! One source, [`releases_url`]: the public release list of the distribution
-//! host, read without a key, at most once a day, and kept in memory. A build
+//! host, read without a key, once a day; after a failed read again after an hour at the
+//! earliest. The page and the hourly check
+//! share that read; its time and version are saved in the state folder, so a
+//! restart doesn't read again. `[mcp] version_check = false` stops it. Only the
+//! parsed version number is taken from the answer. A build
 //! on a prerelease compares against every release; a stable build against
 //! stable releases only. Any failure answers `newest: null` with
 //! `status: "unavailable"`; nothing is guessed.
@@ -13,6 +17,8 @@ use axum::{
     response::IntoResponse,
 };
 use serde_json::{Value, json};
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{AppState, authed};
@@ -41,8 +47,102 @@ struct ReleaseRead {
     newest: Option<ReleaseVersion>,
 }
 
-/// The last read. Held across a read, so requests that arrive together share one.
-static LAST_READ: tokio::sync::Mutex<Option<ReleaseRead>> = tokio::sync::Mutex::const_new(None);
+/// The last read of this process and the file it is saved in. Held across a read, so requests that
+/// arrive together share one.
+static LAST_READ: tokio::sync::Mutex<Option<(PathBuf, ReleaseRead)>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// The last read as saved. `prerelease` is the kind of build that read it: a stable build must not
+/// take over what a prerelease build found.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    at: i64,
+    newest: Option<String>,
+    prerelease: bool,
+}
+
+fn file(state_dir: &Path) -> PathBuf {
+    state_dir.join("release-check.json")
+}
+
+/// The saved read; anything unreadable or from another kind of build is "not read yet".
+fn load(file: &Path, running: ReleaseVersion) -> Option<ReleaseRead> {
+    let saved: Saved = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    if saved.prerelease != running.rc.is_some() {
+        return None;
+    }
+    let newest = match saved.newest {
+        Some(v) => Some(ReleaseVersion::parse(&v)?),
+        None => None,
+    };
+    Some(ReleaseRead {
+        at: saved.at,
+        newest,
+    })
+}
+
+fn save(file: &Path, running: ReleaseVersion, read: ReleaseRead) {
+    let saved = Saved {
+        at: read.at,
+        newest: read.newest.map(|v| v.to_string()),
+        prerelease: running.rc.is_some(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&saved) {
+        let _ = crate::atomic_file::write_atomic(file, &bytes);
+    }
+}
+
+/// The last read, or a new one when it is due. `mine` is what this process read itself, for a state
+/// folder that can't be written. A time in the future is never taken over.
+async fn read_with(
+    mine: Option<ReleaseRead>,
+    file: &Path,
+    running: ReleaseVersion,
+    now: i64,
+    list: impl Future<Output = Option<Value>>,
+) -> ReleaseRead {
+    let last = [mine, load(file, running)]
+        .into_iter()
+        .flatten()
+        .filter(|r| r.at <= now)
+        .max_by_key(|r| r.at);
+    if let Some(read) = last.filter(|_| !due(last, now)) {
+        return read;
+    }
+    let newest = list.await.and_then(|list| newest_of(&list, running));
+    if newest.is_none() {
+        tracing::warn!("release list could not be read");
+    }
+    let read = ReleaseRead { at: now, newest };
+    save(file, running, read);
+    read
+}
+
+/// The read the owner page and the hourly check share.
+async fn shared(
+    state_dir: &Path,
+    running: ReleaseVersion,
+    now: i64,
+    list: impl Future<Output = Option<Value>>,
+) -> ReleaseRead {
+    let file = file(state_dir);
+    let mut last = LAST_READ.lock().await;
+    let mine = last.as_ref().filter(|(f, _)| *f == file).map(|(_, r)| *r);
+    let read = read_with(mine, &file, running, now, list).await;
+    *last = Some((file, read));
+    read
+}
+
+/// The newest release for the hourly check; `None` when it isn't known.
+#[cfg(feature = "write")]
+pub(crate) async fn newest(
+    state_dir: &Path,
+    running: ReleaseVersion,
+    now: i64,
+    list: impl Future<Output = Option<Value>>,
+) -> Option<ReleaseVersion> {
+    shared(state_dir, running, now, list).await.newest
+}
 
 /// Whether a new read may run: none yet, the last one a day old, a failed one
 /// an hour old, or a clock that went back.
@@ -90,7 +190,7 @@ fn body(running: ReleaseVersion, read: Option<ReleaseRead>) -> Value {
 }
 
 /// One bounded read of the release list; `None` on any failure.
-async fn read_release_list() -> Option<Value> {
+pub(crate) async fn read_release_list() -> Option<Value> {
     let client = reqwest::Client::builder()
         .timeout(READ_TIMEOUT)
         .user_agent("orbit")
@@ -133,18 +233,14 @@ pub(super) async fn version_get(
             .into_response();
     }
     let running = ReleaseVersion::running();
-    let mut last = LAST_READ.lock().await;
-    let now = chrono::Utc::now().timestamp();
-    if due(*last, now) {
-        let newest = read_release_list()
-            .await
-            .and_then(|list| newest_of(&list, running));
-        if newest.is_none() {
-            tracing::warn!("release list could not be read");
-        }
-        *last = Some(ReleaseRead { at: now, newest });
-    }
-    Json(body(running, *last)).into_response()
+    let settings = state.ctx().settings.clone();
+    let read = if settings.mcp.version_check {
+        let now = chrono::Utc::now().timestamp();
+        Some(shared(&settings.state_dir(), running, now, read_release_list()).await)
+    } else {
+        None
+    };
+    Json(body(running, read)).into_response()
 }
 
 #[cfg(test)]
@@ -245,6 +341,63 @@ mod tests {
         });
         assert!(!due(failed, 1_000 + RETRY_AFTER_FAILURE_SECS - 1));
         assert!(due(failed, 1_000 + RETRY_AFTER_FAILURE_SECS));
+    }
+
+    #[tokio::test]
+    async fn one_read_a_day_also_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file(dir.path());
+        let first = read_with(None, &file, v("0.1.16"), 1_000, async { Some(list()) }).await;
+        assert_eq!(first.newest, Some(v("0.1.17")));
+        // Nothing in memory, as after a restart: the saved read answers.
+        let none = async { panic!("read again within a day") };
+        let again = read_with(None, &file, v("0.1.16"), 1_000 + READ_EVERY_SECS - 1, none).await;
+        assert_eq!(again, first);
+        let newer = async { Some(json!([{"tag_name": "v0.1.18"}])) };
+        let next = read_with(None, &file, v("0.1.16"), 1_000 + READ_EVERY_SECS, newer).await;
+        assert_eq!(next.newest, Some(v("0.1.18")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_waits_an_hour_also_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file(dir.path());
+        let failed = read_with(None, &file, v("0.1.17"), 1_000, async { None }).await;
+        assert_eq!(failed.newest, None);
+        let soon = 1_000 + RETRY_AFTER_FAILURE_SECS - 1;
+        let none = async { panic!("read again within the hour") };
+        assert_eq!(
+            read_with(None, &file, v("0.1.17"), soon, none).await,
+            failed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clock_set_back_reads_once_not_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file(dir.path());
+        read_with(None, &file, v("0.1.16"), 9_000, async { Some(list()) }).await;
+        let back = read_with(None, &file, v("0.1.16"), 1_000, async { Some(list()) }).await;
+        assert_eq!(back.at, 1_000);
+        let none = async { panic!("read on every run") };
+        assert_eq!(read_with(None, &file, v("0.1.16"), 1_100, none).await, back);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_or_another_kind_of_build_is_not_read_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file(dir.path());
+        for bad in [
+            "",
+            "{",
+            r#"{"at":1000,"newest":"nonsense","prerelease":false}"#,
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(load(&file, v("0.1.17")), None, "{bad}");
+        }
+        read_with(None, &file, v("0.1.17-rc.1"), 1_000, async { Some(list()) }).await;
+        assert!(load(&file, v("0.1.17-rc.1")).is_some());
+        assert_eq!(load(&file, v("0.1.17")), None);
     }
 
     #[test]

@@ -13,13 +13,17 @@ pub mod g1_runtime;
 pub mod global;
 pub mod global_eval;
 pub mod interview;
+pub mod left_out;
 pub mod mandate;
 pub mod matrix;
 pub mod overlay_scope;
 pub mod profile;
+pub mod refused_by;
 pub mod registry;
 pub mod review;
+pub mod room;
 pub mod sources;
+pub mod what_fits;
 
 pub use engine::{ActionFacts, Counters, PolicyResult, Verdict, classify, evaluate};
 pub use global::{GlobalMandate, parse_global, validate_global};

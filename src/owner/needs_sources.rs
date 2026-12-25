@@ -159,6 +159,40 @@ pub fn stuck_from_store(ctx: &PipelineCtx) -> Vec<NeedItem> {
         .collect()
 }
 
+/// A transfer the destination says it received, whose arrival Orbit can't look up because the
+/// connection there doesn't keep activity that old.
+pub fn arrival_refused(op: &str, machine: &str, p: &crate::bridges::PendingBridge) -> NeedItem {
+    let network = network_name(&p.dest_chain);
+    let amount = crate::bridges::tracking::amount_for_humans(&p.input_amount, Some(6));
+    item(
+        format!("arrival:{op}"),
+        format!("Orbit can’t look up the arrival of {amount} USDC on {network}"),
+        "It has been received there. A network connection that keeps older activity lets Orbit complete the record.",
+        Some(crate::kit_chain::canonicalize(&p.dest_chain)),
+        "connections",
+        Some(machine.to_string()),
+        p.sent_unix,
+    )
+}
+
+pub fn arrivals_refused_from_store(ctx: &PipelineCtx) -> Vec<NeedItem> {
+    let Ok(store) = ctx.indexer.lock() else {
+        return Vec::new();
+    };
+    arrivals_refused(&store.pending_operations().unwrap_or_default())
+}
+
+pub(crate) fn arrivals_refused(ops: &[crate::indexer::store::OperationRow]) -> Vec<NeedItem> {
+    ops.iter()
+        .filter(|op| op.kind == "bridge")
+        .filter_map(|op| {
+            let p = crate::bridges::recovery::canonical(op)?;
+            crate::bridges::arrival_search_refused(&p)
+                .then(|| arrival_refused(&op.id, &op.machine, &p))
+        })
+        .collect()
+}
+
 /// The line under "Approve the connections Orbit uses on {network}".
 pub const CONNECTIONS_WAITING: &str =
     "Your wallet hasn’t approved them yet. Open them, save, and approve with your wallet.";

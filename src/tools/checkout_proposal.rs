@@ -186,6 +186,12 @@ pub(crate) const EXPORT_STEP: &str = "Call get_checkout_export for the exact fil
 /// review again just before sending, so there is no review step to repeat.
 pub(crate) const PROPOSE_STEP: &str = "Send it to the Safe app queue with propose_checkout; Orbit checks it again just before sending.";
 
+/// The Safe app's queue for this Safe, on every network Orbit knows.
+fn queue_link(chain_id: u64, safe: Address) -> Option<String> {
+    let chain = crate::kit_chain::network_by_id(chain_id)?;
+    crate::kit_chain::safe_queue_url(chain.key, safe)
+}
+
 fn view(frozen: &Frozen, attempt: Option<&Attempt>, remote: Remote, registration: &str) -> Value {
     let status = if remote == Remote::Found {
         "proposed"
@@ -237,7 +243,7 @@ fn view(frozen: &Frozen, attempt: Option<&Attempt>, remote: Remote, registration
     };
     json!({"scope":frozen.scope,"checkout_id":frozen.id,"original_checkout_id":attempt.map(|a|a.checkout_id),
         "safe_tx_hash":frozen.safe_tx_hash,"safe_nonce":frozen.preimage.nonce,"registration":registration,"proposal_status":status,
-        "safe_url":crate::kit_chain::by_id(frozen.scope.expected_chain_id).and_then(|chain|crate::kit_chain::safe_queue_url(chain.key,frozen.scope.expected_safe)),
+        "safe_url":queue_link(frozen.scope.expected_chain_id, frozen.scope.expected_safe),
         "remote_status":match remote{Remote::Found=>"found",Remote::Absent=>"not_found",Remote::Unknown=>"unknown"},
         "transport": if has_queue { "safe_service" } else { "owner_export" },
         "can_propose":can_propose,
@@ -642,7 +648,7 @@ pub(crate) fn reviewed_view(
             t.preimage.nonce
         ));
     }
-    // The configured network, not the deploy table: `kit_chain::by_id` knows
+    // The configured network, not the deploy table: `kit_chain::default_setup_by_id` knows
     // only the networks Orbit deploys on.
     let chain_key = crate::kit_chain::network_by_key(&t.chain)
         .filter(|c| c.chain_id == t.chain_id)

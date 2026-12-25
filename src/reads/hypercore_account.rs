@@ -358,6 +358,9 @@ pub struct VenueAccount {
     pub dex: u32,
     #[serde(flatten)]
     pub perps: PerpAccount,
+    /// The orders resting on this venue, read only while it holds a position ([`venue_orders`]).
+    #[serde(skip)]
+    pub open_orders: Surface<OpenOrder>,
 }
 
 // Validate API decimal strings without floating point or lossy unit conversion.
@@ -1041,12 +1044,18 @@ fn build_words(
     quote: &str,
     size_text: &str,
 ) -> String {
+    // A builder-deployed dex's collateral isn't resolved: its prices are said without a unit.
+    let unit = if quote.is_empty() {
+        String::new()
+    } else {
+        format!(" {quote}")
+    };
     let verb = if side == "buy" { "Buy" } else { "Sell" };
     let mut words = if order.whole_position {
         format!("{verb} the position in {display_name}")
     } else {
         format!(
-            "{verb} {size_text} {display_name} at {} {quote}",
+            "{verb} {size_text} {display_name} at {}{unit}",
             trim_decimal(&order.limit_price)
         )
     };
@@ -1064,7 +1073,7 @@ fn build_words(
             ),
         };
         words.push_str(&format!(
-            ", triggers when the price {phrase} {} {quote}",
+            ", triggers when the price {phrase} {}{unit}",
             trim_decimal(&trigger.price)
         ));
     }
@@ -1096,11 +1105,26 @@ fn render_order_result(
 ) -> OpenOrder {
     match result {
         Err(code) => unreadable_order(code),
-        Ok(order) => render_order(order, spot_meta),
+        Ok(order) => render_order(order, |market| market_label(market, spot_meta), spot_meta),
     }
 }
 
-fn render_order(order: &RestingOrder, spot_meta: Option<&Value>) -> OpenOrder {
+/// A builder-deployed dex's market by its full name (`xyz:NVDA`), and no unit for its prices.
+fn venue_label(market: &OrderMarket) -> Option<(String, String)> {
+    match market {
+        OrderMarket::Perp {
+            dex: Some(dex),
+            name,
+        } => Some((format!("{dex}:{name}"), String::new())),
+        _ => None,
+    }
+}
+
+fn render_order(
+    order: &RestingOrder,
+    label: impl Fn(&OrderMarket) -> Option<(String, String)> + Copy,
+    spot_meta: Option<&Value>,
+) -> OpenOrder {
     // Display-only requirements beyond the shared parse: a readable side and a trigger with a known
     // direction; otherwise the row is shown unreadable.
     let Some(side) = order.side else {
@@ -1113,14 +1137,17 @@ fn render_order(order: &RestingOrder, spot_meta: Option<&Value>) -> OpenOrder {
     {
         return unreadable_with_oid("order_trigger_condition_unreadable", order.oid);
     }
-    let Some((display_name, quote)) = market_label(&order.market, spot_meta) else {
+    let Some((display_name, quote)) = label(&order.market) else {
         return unreadable_with_oid("order_quote_token_unresolved", order.oid);
     };
     let size_text = sized_for_display(&order.market, &order.size, spot_meta);
     let children: Vec<OpenOrder> = order
         .children
         .iter()
-        .map(|c| render_order_result(c, spot_meta))
+        .map(|c| match c {
+            Err(code) => unreadable_order(code),
+            Ok(order) => render_order(order, label, spot_meta),
+        })
         .collect();
     let words = build_words(order, side, &display_name, &quote, &size_text);
     OpenOrder {
@@ -1159,6 +1186,36 @@ pub fn open_orders_surface(
     max_age_ms: u64,
     spot_meta: Option<&Value>,
 ) -> Surface<OpenOrder> {
+    orders_surface(account, observation, now_ms, max_age_ms, |row| {
+        render_order_result(row, spot_meta)
+    })
+}
+
+/// [`open_orders_surface`] for one venue's own `frontendOpenOrders{dex}`.
+pub fn venue_orders(
+    account: &AccountIdentity,
+    observation: Option<&Observation<'_>>,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> Surface<OpenOrder> {
+    orders_surface(account, observation, now_ms, max_age_ms, |row| match row {
+        Err(code) => unreadable_order(code),
+        Ok(order) => render_order(order, venue_label, None),
+    })
+}
+
+/// A venue's orders that weren't read.
+pub(super) fn orders_not_read() -> Surface<OpenOrder> {
+    empty()
+}
+
+fn orders_surface(
+    account: &AccountIdentity,
+    observation: Option<&Observation<'_>>,
+    now_ms: u64,
+    max_age_ms: u64,
+    render: impl Fn(&std::result::Result<RestingOrder, &'static str>) -> OpenOrder,
+) -> Surface<OpenOrder> {
     let mut surface = empty();
     let Some(o) = bound(account, observation, &mut surface.issues) else {
         return surface;
@@ -1177,7 +1234,7 @@ pub fn open_orders_surface(
     surface.source = "fresh";
     for row in rows {
         let parsed = parse_resting_order(row);
-        let rendered = render_order_result(&parsed, spot_meta);
+        let rendered = render(&parsed);
         if rendered.issue.is_some() {
             issue(&mut surface.issues, "open_orders_partially_unreadable");
         }

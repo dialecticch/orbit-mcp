@@ -7,6 +7,10 @@ metadata:
 ---
 # Orbit Hyperliquid Perps
 
+<!-- write-build-only -->
+If a tool named here isn't in your list, call `open_tools` with `group` "owner" (packages, limits and what the owner signs), then use it. Once setup is done, Orbit lists fewer tools.
+<!-- /write-build-only -->
+
 ## When to use
 - The user asks what a perp is, or wants to go long or short on Hyperliquid.
 - The user asks why money must be "moved over" before trading, or how to bring it back.

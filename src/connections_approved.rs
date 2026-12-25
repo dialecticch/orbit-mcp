@@ -252,8 +252,11 @@ fn write_entry(
         .insert(id.clone(), Endpoints::Many(urls.to_vec()));
     // A guarded network is only written after the owner's wallet (or their limits signature), so
     // nothing waits any more. A list kept for a Safe not created yet is replaced only by another
-    // signature: before that Safe exists, saves run on the token alone.
-    record.awaiting_owner.remove(&id);
+    // signature: before that Safe exists, saves run on the token alone. So does the setup page's
+    // save on a guarded network with no Safe, where a waiting mark stays.
+    if has_safe(settings, chain) || guard || unguard_without_safe {
+        record.awaiting_owner.remove(&id);
+    }
     if guard {
         record.signed.remove(&id);
     }

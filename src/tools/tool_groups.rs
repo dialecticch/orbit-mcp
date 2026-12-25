@@ -1,9 +1,10 @@
 //! A shorter tool list once every Safe finished its first setup.
 //!
 //! Tools in the groups below leave `tools/list` once setup is done, and come
-//! back through `open_tools`. A hidden tool still answers when called by name:
-//! only the list gets shorter, so a host that keeps an old list, or a guide
-//! that names a hidden tool, still works. The read-only build hides nothing.
+//! back through `open_tools`. A hidden tool still answers when called by name,
+//! but some hosts let their agent call only what is listed. So a guide that
+//! names a hidden tool names `open_tools` and the group too. The read-only
+//! build hides nothing.
 
 // The read-only build keeps the lists (for `hidden_tools`) but never opens a group.
 #![cfg_attr(not(feature = "write"), allow(dead_code))]
@@ -29,17 +30,11 @@ pub(crate) const GROUPS: &[Group] = &[
             "apply_hyperliquid_account_change",
             "audit_package",
             "compose_root",
-            "finalize_root_update",
             "get_reviewed_batch_status",
             "install_package",
             "list_owner_functions",
             "list_owner_targets",
-            "open_owner_wizard",
-            "owner_signed_step",
-            "portal_link",
-            "portal_pairings",
             "prepare_hyperliquid_signer",
-            "prepare_hyperliquid_signer_removal",
             "present_batch_for_signing",
             "present_hyperliquid_account_action",
             "present_mandate_for_signing",
@@ -101,7 +96,6 @@ pub(crate) const GROUPS: &[Group] = &[
             "generate_onboarding_batch",
             "get_add_chain_context",
             "get_add_network_gas_check",
-            "get_onboarding_status",
             "get_quick_setup_run",
             "present_setup_approval_for_signing",
             "propose_onboarding_batch",
@@ -114,11 +108,10 @@ pub(crate) const GROUPS: &[Group] = &[
     },
     Group {
         key: "settings",
-        about: "Settings: Safe name, connections, history, updates.",
+        about: "Settings: Safe name, connections, history.",
         tools: &[
             "record_rpc_profile",
             "reset_index",
-            "self_update",
             "set_history_retention",
             "set_rpc_usage_mode",
             "set_safe_api_key",
@@ -151,14 +144,23 @@ pub(crate) const GROUPS: &[Group] = &[
     },
 ];
 
-/// Tools no group may ever hold: the owner or a safety check needs them at any time.
+/// Tools no group may ever hold: the owner or a safety check needs them at any time, and some hosts
+/// offer their agent only the listed tools.
 pub(crate) const NEVER_HIDDEN: &[&str] = &[
     "clear_failed_operation",
+    "finalize_root_update",
+    "get_onboarding_status",
     "health_check",
+    "open_owner_wizard",
     "open_tools",
+    "owner_signed_step",
+    "portal_link",
+    "portal_pairings",
+    "prepare_hyperliquid_signer_removal",
     "prepare_watchdog",
     "record_review_outcome",
     "renew_subscription",
+    "self_update",
     "set_execution_paused",
 ];
 
@@ -267,7 +269,7 @@ mod open {
     #[tool_router(router = open_tools_tool_router, vis = "pub(crate)")]
     impl Service {
         #[tool(
-            description = "LOCAL FILES. Once every Safe finished its first setup, Orbit lists fewer tools. Pass group (owner, plan, network, settings, first_setup, or all) to list that group's tools again; close=true hides it again; omit group to see the groups. A hidden tool still works when called by name."
+            description = "LOCAL FILES. Once every Safe finished its first setup, Orbit lists fewer tools. Pass group (owner, plan, network, settings, first_setup, or all) to list that group's tools again; close=true hides it again; omit group to see the groups. Use it when a tool Orbit or a guide names isn't in your list or isn't found."
         )]
         pub(crate) async fn open_tools(
             &self,
@@ -317,7 +319,7 @@ mod open {
                 &serde_json::json!({
                     "groups": groups,
                     "list_change_sent": list_change_sent,
-                    "note": "A hidden tool still works when called by name. If the tools you opened don't show up, the agent app kept its old list: start a new chat.",
+                    "note": "Orbit still answers a hidden tool called by name; some agent apps only call listed ones. If the tools you opened don't show up, the agent app kept its old list: start a new chat.",
                 }),
             ))]))
         }
@@ -378,6 +380,56 @@ mod tests {
         {
             assert!(names.contains(*t), "{t} is not a tool");
         }
+    }
+
+    /// Wanted at any time after setup, also on a host that calls only listed tools: the paired page,
+    /// the owner's signature on a waiting action, the owner page, the status that names the next
+    /// step, and taking Orbit's Hyperliquid key off after an alert, to its last step.
+    #[test]
+    fn what_the_owner_may_need_at_any_time_stays_listed_after_setup() {
+        let h = hidden(true, false, &BTreeSet::new());
+        for t in [
+            "portal_link",
+            "portal_pairings",
+            "owner_signed_step",
+            "open_owner_wizard",
+            "prepare_hyperliquid_signer_removal",
+            "finalize_root_update",
+            "get_onboarding_status",
+            "self_update",
+        ] {
+            assert!(!h.contains(t), "{t}");
+            assert!(NEVER_HIDDEN.contains(&t), "{t}");
+        }
+    }
+
+    /// A guide that names a tool of a group says how to list it again.
+    #[test]
+    fn every_guide_names_the_groups_of_the_tools_it_names() {
+        let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        let mut named = 0;
+        for dir in std::fs::read_dir(skills).unwrap() {
+            let file = dir.unwrap().path().join("SKILL.md");
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for g in GROUPS {
+                let Some(tool) = g.tools.iter().find(|t| text.contains(&format!("`{t}`"))) else {
+                    continue;
+                };
+                named += 1;
+                assert!(
+                    text.contains("`open_tools`") && text.contains(&format!("\"{}\"", g.key)),
+                    "{} names `{tool}`, but not `open_tools` with \"{}\"",
+                    file.display(),
+                    g.key
+                );
+            }
+        }
+        assert!(
+            named > 10,
+            "only {named} found: are the guides still there?"
+        );
     }
 
     #[test]

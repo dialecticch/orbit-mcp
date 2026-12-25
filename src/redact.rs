@@ -750,6 +750,11 @@ fn shown_host(host: &str) -> bool {
     public_hosts().iter().any(|h| h.eq_ignore_ascii_case(host))
 }
 
+/// Whether `host` is one of the free public connections Orbit ships with.
+pub(crate) fn is_public_host(host: &str) -> bool {
+    public_hosts().iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
 /// Whether a configured endpoint's host may be shown on its own (no scheme, port, path or query)
 /// in a text the owner reads or signs: exactly the hosts Layer 1 never remembers as secret
 /// (loopback, a measured public RPC, Orbit's own, or a name too short to be a credential). A

@@ -1,7 +1,7 @@
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { WaitChoice, WAIT_ROUTE, WAIT_OPTIONS, asksForWait, waitMeaning } from "./WaitChoice";
+import { WaitChoice, WAIT_ASK_AGENT, WAIT_NOT_SAVED, WAIT_QUESTION, WAIT_ROUTE, WAIT_OPTIONS, asksForWait, waitMeaning } from "./WaitChoice";
 import { PendingChangesPanel, type CheckoutDraft, type CheckoutScope, type PendingChangesActions } from "../console/PendingChangesPanel";
 vi.mock("../api", () => ({ consoleCall: vi.fn(), TOKEN: "test-token" }));
 
@@ -34,15 +34,47 @@ it("offers the choices with none selected, and saves only the owner's pick", asy
   expect(onSaved).toHaveBeenCalledOnce();
 });
 
-it("keeps the step open with the server's words when saving fails", async () => {
+// Whatever the network: a refusal reads as a plain sentence, the step stays open and the pick stays selected.
+it.each([1, 8453, 999])("a refused choice on network %i says so in plain words and stays selected", async chainId => {
   const onSaved = vi.fn();
-  await act(async () => { view = create(<WaitChoice chainId={1} onSaved={onSaved} />); });
-  await act(async () => view!.root.findAllByType("input")[0].props.onChange());
-  fetchMock.mockResolvedValueOnce(reply(400, { error: "Choose a wait of 30 seconds, 2 minutes, 10 minutes or 30 minutes." }));
+  await act(async () => { view = create(<WaitChoice chainId={chainId} onSaved={onSaved} />); });
+  await act(async () => view!.root.findAllByType("input")[2].props.onChange());
+  fetchMock.mockResolvedValueOnce(reply(400, { error: "Unknown network" }));
   await act(async () => useButton().props.onClick());
   await flush();
   expect(onSaved).not.toHaveBeenCalled();
-  expect(JSON.stringify(view!.toJSON())).toContain("Choose a wait of 30 seconds, 2 minutes, 10 minutes or 30 minutes.");
+  const text = JSON.stringify(view!.toJSON());
+  expect(text).toContain(WAIT_NOT_SAVED);
+  expect(text).not.toContain("Unknown network");
+  expect(view!.root.findAllByType("input").map(r => r.props.checked)).toEqual([false, false, true, false]);
+  expect(useButton().props.disabled).toBe(false);
+  // The same press again saves the same choice.
+  fetchMock.mockResolvedValueOnce(reply(200, { saved: true, seconds: 600 }));
+  await act(async () => useButton().props.onClick());
+  await flush();
+  expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ chain_id: chainId, seconds: 600 });
+  expect(onSaved).toHaveBeenCalledOnce();
+  expect(JSON.stringify(view!.toJSON())).not.toContain(WAIT_NOT_SAVED);
+});
+
+it("shows the sentence Orbit wrote for the owner, when it sent one", async () => {
+  await act(async () => { view = create(<WaitChoice chainId={1} onSaved={vi.fn()} />); });
+  await act(async () => view!.root.findAllByType("input")[0].props.onChange());
+  fetchMock.mockResolvedValueOnce(reply(400, { error: "technical", data: { owner_words: "Words for the owner." } }));
+  await act(async () => useButton().props.onClick());
+  await flush();
+  const text = JSON.stringify(view!.toJSON());
+  expect(text).toContain("Words for the owner.");
+  expect(text).not.toContain("technical");
+});
+
+it("offers no choice where Orbit says it can't be saved, and says who can set it", async () => {
+  await act(async () => { view = create(<WaitChoice chainId={999} canSave={false} onSaved={vi.fn()} />); });
+  const text = JSON.stringify(view!.toJSON());
+  expect(text).toContain(WAIT_QUESTION);
+  expect(text).toContain(WAIT_ASK_AGENT);
+  expect(view!.root.findAllByType("input")).toHaveLength(0);
+  expect(view!.root.findAllByType("button")).toHaveLength(0);
 });
 
 it("recognises the stop by its code, never by its words", () => {

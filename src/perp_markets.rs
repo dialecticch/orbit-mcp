@@ -299,7 +299,7 @@ pub fn holds_template_position(
 pub fn core_hype_step(top_up: Option<&str>) -> String {
     match top_up {
         Some(name) => format!(
-            "Buy a small amount of HYPE with buy_spot: run {name} (simulate_action, then execute_action), paid from the Safe's Hyperliquid spot USDC; no owner step is needed"
+            "Buy a small amount of HYPE with buy_spot: run {name} (simulate_action, then execute_action), paid from the Safe's Hyperliquid spot USDC; no owner step is needed. Give a highest price above the current one, because an order at exactly the current price can end without buying anything; a price that is too high is refused with the highest one allowed"
         ),
         None => "Ask the owner to send HYPE to the Safe's address on Hyperliquid spot".into(),
     }

@@ -6,6 +6,8 @@ import {useEffect,useId,useRef,useState} from 'react';
 import {useAccount,useSignMessage} from 'wagmi';
 import {useConnectModal} from '@rainbow-me/rainbowkit';
 import {beginOwnerSign,forgetOpen,keepOpen,onOwnerSign,openAfterReload,ownerProof,sendAgain,signerHint,type OwnerQuestion,type OwnerSignRequest} from '../ownerSign';
+import {checkReview} from '../console/reviewHold';
+import {APPROVE_STILL_WAITS} from '../console/NeedsYouList';
 import {forgetReads} from '../sharedReads';
 
 type View={kind:'loading'}|{kind:'failed';line:string}|{kind:'question';q:OwnerQuestion};
@@ -19,7 +21,10 @@ export const WALLET_WORDS={
 /** When a request kept across a reload is refused, and the server gave no words of its own. */
 export const RESUMED_FAILED='That didn’t go through. Nothing was changed. Try again from the page.';
 
-/** `onResumed`: a request kept across a reload went through; the page reads its views again. */
+/** The same, with no answer: it may have gone through. The page's views are read again behind it. */
+export const RESUMED_UNCONFIRMED='Orbit couldn’t confirm this, so it may have gone through. Look at the page again before you repeat it.';
+
+/** `onResumed`: a request kept across a reload went through, or may have; the page reads its views again. */
 export function OwnerSignDialog({onResumed}:{onResumed?:()=>void}={}) {
  const id=useId();
  const [request,setRequest]=useState<OwnerSignRequest|null>(null);
@@ -44,6 +49,13 @@ export function OwnerSignDialog({onResumed}:{onResumed?:()=>void}={}) {
   // caller is gone, so the card sends the request itself once the owner signs.
   const open=openAfterReload();
   if(open){
+   // An approval of a waiting action isn't offered again before the list was read.
+   const unconfirmed=()=>{
+    forgetOpen();forgetReads();setView({kind:'failed',line:RESUMED_UNCONFIRMED});
+    const id=/^\/api\/confirmations\/([^/]+)\/approve$/.exec(open.path)?.[1];
+    if(id)void checkReview(decodeURIComponent(id),APPROVE_STILL_WAITS);
+    resumed.current?.();
+   };
    const r:OwnerSignRequest={path:open.path,body:open.body,resolve:proof=>{
     if(!proof)return;
     setRequest(r);setBusy(true);
@@ -51,8 +63,9 @@ export function OwnerSignDialog({onResumed}:{onResumed?:()=>void}={}) {
      forgetOpen();
      if(res.ok){forgetReads();setRequest(null);resumed.current?.();return;}
      const b=await res.json().catch(()=>null);
+     if(res.status>=500&&!b?.code){unconfirmed();return;}
      setView({kind:'failed',line:typeof b?.error==='string'?b.error:RESUMED_FAILED});
-    },()=>{forgetOpen();setView({kind:'failed',line:RESUMED_FAILED});}).finally(()=>setBusy(false));
+    },unconfirmed).finally(()=>setBusy(false));
    }};
    setRequest(r);setView({kind:'question',q:open.q});
   }

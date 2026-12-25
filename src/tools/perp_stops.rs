@@ -420,7 +420,7 @@ pub(crate) fn stop_cloid_gen(intent_id: &str, generation: u32) -> u128 {
 
 // ── records ─────────────────────────────────────────────────────────────────
 
-fn dir(state: &Path, safe: Address) -> PathBuf {
+pub(crate) fn dir(state: &Path, safe: Address) -> PathBuf {
     state.join("perp-stops").join(format!("{safe:x}"))
 }
 fn pending_path(state: &Path, safe: Address, call: B256) -> PathBuf {
@@ -437,6 +437,29 @@ fn intent_path(state: &Path, safe: Address, intent_id: &str) -> PathBuf {
     dir(state, safe)
         .join("intents")
         .join(format!("{intent_id}.json"))
+}
+
+/// Whether a stop-loss of this Safe is still active. One that ended as `refused` or `stale` with
+/// no stop on the book is over; any other state counts as active, also one this version doesn't
+/// know. A preview was never sent. A record that can't be read is an error.
+pub(crate) fn has_open_stop(state: &Path, safe: Address) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(dir(state, safe).join("intents")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let intent: Intent =
+            serde_json::from_slice(&std::fs::read(&path)?).map_err(std::io::Error::other)?;
+        if !matches!(intent.state.as_str(), "refused" | "stale") || intent.stop_oid.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Write through a temporary file in the same folder, a rename and a folder sync: a reader sees
@@ -589,14 +612,51 @@ fn kept_for_retry(state: &Path, safe: Address, call: &Value, key: &str) -> Optio
     intents(state, safe).into_iter().find(|i| {
         i.state == "waiting"
             && i.idempotency_key.as_deref() == Some(key)
-            && std::fs::read(confirmed_path(state, safe, &i.preview_id))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<StopPreview>(&b).ok())
-                .is_some_and(|p| {
-                    p.safe == safe && p.entry_call_hash == hash && p.entry_cloid == i.entry_cloid
-                })
+            && confirmed_for_call(state, i, hash)
     })
 }
+
+/// Whether `i` was confirmed for the call with this hash.
+fn confirmed_for_call(state: &Path, i: &Intent, hash: B256) -> bool {
+    std::fs::read(confirmed_path(state, i.safe, &i.preview_id))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<StopPreview>(&b).ok())
+        .is_some_and(|p| {
+            p.safe == i.safe && p.entry_call_hash == hash && p.entry_cloid == i.entry_cloid
+        })
+}
+
+/// The stop-loss a queued order already has: a repeat of the same key uses it, whatever was
+/// prepared since. Two would each place a stop for one order.
+pub(crate) fn queued_with(
+    state: &Path,
+    safe: Address,
+    call: &Value,
+    key: &str,
+    review_id: &str,
+) -> Option<Intent> {
+    let hash = call_hash(call);
+    intents(state, safe).into_iter().find(|i| {
+        let under =
+            |id: &Option<String>| matches!(id.as_deref(), Some(k) if k == key || k == review_id);
+        matches!(i.state.as_str(), "waiting" | "in_review" | "guarding")
+            && (under(&i.idempotency_key) || under(&i.review_id))
+            && confirmed_for_call(state, i, hash)
+    })
+}
+
+/// The stop waits for the review its order was queued as, not for the arrival clock. Only a stop
+/// that isn't following a send yet.
+pub(crate) fn wait_for_review(i: &mut Intent, review_id: Option<String>) {
+    if i.state == "waiting" && (i.idempotency_key.is_none() || i.idempotency_key != review_id) {
+        i.state = "in_review".into();
+        i.review_id = review_id;
+        i.reason = Some("in_review".into());
+    }
+}
+
+/// Said when a repeat of a sent order came with a stop-loss prepared since.
+pub(crate) const STOP_NOT_USED: &str = "This order had already gone out, so the stop-loss prepared with it now isn't used. A stop-loss it was sent with stays as it is.";
 
 /// Whether the operation under `key` is proven never to have been sent: no row at all (execute
 /// writes one before any send), or a row with no transaction whose status says nothing went out.
@@ -605,7 +665,97 @@ fn kept_for_retry(state: &Path, safe: Address, call: &Value, key: &str) -> Optio
 /// This rests on execute's ordering: every send writes its probe row (`send_unconfirmed`) under the
 /// key BEFORE it broadcasts (writes/execute.rs, `presend_row`), and the refusal rows below are never
 /// written over such a row. If that ordering ever changes, this list must change with it.
+///
+/// A send that was given up without an answer isn't proof either: until its nonce is used it can
+/// still arrive ([`may_still_arrive`]), and then its stop-loss must still be there.
 pub(crate) fn nothing_sent(store: &crate::indexer::store::IndexerStore, key: &str) -> bool {
+    not_in_flight(store, key)
+        && !matches!(store.get_operation(key), Ok(Some(row))
+            if crate::reliability::first_send::of(&row).is_some())
+}
+
+/// Whether the send under `key` can still reach Hyperliquid, or was mined so recently that
+/// Hyperliquid may not show it yet. A ledger that doesn't answer says yes: the stop waits.
+pub(crate) fn may_still_arrive(
+    store: &crate::indexer::store::IndexerStore,
+    key: &str,
+    now_ms: u64,
+) -> bool {
+    use crate::reliability::{first_send, status as st};
+    match store.get_operation(key) {
+        Ok(None) => false,
+        Ok(Some(row))
+            if matches!(
+                row.status.as_str(),
+                st::EXECUTED | st::MANUAL_CHECK_REQUIRED
+            ) =>
+        {
+            (now_ms / 1000) as i64 - row.updated_unix <= super::perp_order::CORE_PROCESSING_DELAY_S
+        }
+        Ok(Some(row)) => first_send::of(&row).is_some(),
+        Err(_) => true,
+    }
+}
+
+/// The arrival clock of an entry that can still arrive starts again when it has run out, so the
+/// stop-loss waits as long as the entry can come. True when the record changed.
+pub(crate) fn wait_for_late_entry(intent: &mut Intent, may_arrive: bool, now_ms: u64) -> bool {
+    if intent.state != "waiting" || !may_arrive || !never_arrived(intent, now_ms) {
+        return false;
+    }
+    intent.arrive_by_ms = Some(now_ms.saturating_add(UNKNOWN_SEND_MAX_MS));
+    true
+}
+
+/// A review that ended after a send without an answer: while that send can still arrive, the stop
+/// follows it.
+pub(crate) fn review_or_its_send(next: ReviewNext, may_arrive: bool) -> ReviewNext {
+    match next {
+        ReviewNext::Ended(_) if may_arrive => ReviewNext::SentUnknown,
+        next => next,
+    }
+}
+
+/// A review that sent the entry, or may have: the stop follows the entry from now, by the ledger
+/// row of the review's own send.
+pub(crate) fn follow_review_send(intent: &mut Intent, next: &ReviewNext, now_ms: u64) {
+    intent.state = waiting();
+    if let Some(id) = intent.review_id.take() {
+        intent.idempotency_key = Some(id);
+    }
+    if *next == ReviewNext::Sent {
+        intent.sent_at_ms = Some(now_ms);
+    } else {
+        intent.arrive_by_ms = Some(now_ms.saturating_add(UNKNOWN_SEND_MAX_MS));
+    }
+}
+
+/// Said when this exact order was sent before under another key and can still arrive.
+pub(crate) const EARLIER_SEND_OPEN: &str =
+    "This order was already sent once and may still arrive, so nothing was sent now.";
+pub(crate) const EARLIER_SEND_NEXT: &str = "Send exactly this order again with the idempotency_key given here: then only one of the two can go through, and its stop-loss stays. With another key it could be placed twice, or without its stop-loss.";
+
+/// The waiting intent of this exact call that was confirmed under another key.
+pub(crate) fn waits_under_another_key(
+    state: &Path,
+    safe: Address,
+    call: &Value,
+    key: &str,
+) -> Option<Intent> {
+    let hash = call_hash(call);
+    intents(state, safe).into_iter().find(|i| {
+        i.state == "waiting"
+            && i.idempotency_key.as_deref().is_some_and(|k| k != key)
+            && std::fs::read(confirmed_path(state, safe, &i.preview_id))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<StopPreview>(&b).ok())
+                .is_some_and(|p| p.safe == safe && p.entry_call_hash == hash)
+    })
+}
+
+/// Whether the row under `key` leaves nothing in flight: another try of the key isn't answered
+/// from its record.
+pub(crate) fn not_in_flight(store: &crate::indexer::store::IndexerStore, key: &str) -> bool {
     use crate::reliability::status as st;
     match store.get_operation(key) {
         Ok(None) => true,
@@ -784,16 +934,65 @@ pub(crate) fn placing_row_for(intent: &Intent, oid: u64) -> Option<Option<u64>> 
 /// A guarding intent holds none. Its entry filled, and its passes no longer read the entry
 /// ([`pass_one`]); holding the slot for as long as the stop rests would use up a market's three
 /// slots and refuse the order that closes the position.
-pub(crate) fn held_entry_slots(state: &Path, safe: Address) -> Vec<u128> {
-    intents(state, safe)
-        .into_iter()
-        .filter(|i| i.state == "waiting" || i.state == "in_review")
-        .filter_map(|i| {
-            i.entry_cloid
-                .strip_prefix("0x")
-                .and_then(|h| u128::from_str_radix(h, 16).ok())
-        })
-        .collect()
+pub(crate) fn held_entry_slots(state: &Path, safe: Address) -> EntrySlots {
+    let mut slots = EntrySlots {
+        held: vec![],
+        complete: true,
+    };
+    let entries = match std::fs::read_dir(dir(state, safe).join("intents")) {
+        Ok(entries) => entries,
+        // No folder: no stop-loss was ever waiting.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return slots,
+        Err(_) => {
+            slots.complete = false;
+            return slots;
+        }
+    };
+    for entry in entries {
+        let Ok(path) = entry.map(|e| e.path()) else {
+            slots.complete = false;
+            continue;
+        };
+        if path.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            // Closed since the folder was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                slots.complete = false;
+                continue;
+            }
+        };
+        let Some(intent) = serde_json::from_slice::<Intent>(&bytes)
+            .ok()
+            .filter(|i| i.safe == safe)
+        else {
+            slots.complete = false;
+            continue;
+        };
+        if intent.state != "waiting" && intent.state != "in_review" {
+            continue;
+        }
+        match intent
+            .entry_cloid
+            .strip_prefix("0x")
+            .and_then(|h| u128::from_str_radix(h, 16).ok())
+        {
+            Some(cloid) => slots.held.push(cloid),
+            None => slots.complete = false,
+        }
+    }
+    slots
+}
+
+/// What [`held_entry_slots`] read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EntrySlots {
+    pub held: Vec<u128>,
+    /// Every record could be read. `false`: a slot missing from `held` may still be held.
+    pub complete: bool,
 }
 
 pub(crate) fn close_intent(state: &Path, intent: &Intent) {
@@ -1788,8 +1987,11 @@ pub(crate) const UNKNOWN_SEND_MAX_MS: u64 = 5 * 60 * 1000;
 /// bound above applies from the intent.
 fn never_arrived(intent: &Intent, now_ms: u64) -> bool {
     match (intent.sent_at_ms, intent.arrive_by_ms) {
-        (Some(sent), _) => {
+        // An entry that could still come when its time was over got a later bound
+        // ([`wait_for_late_entry`]): both must have passed.
+        (Some(sent), by) => {
             now_ms.saturating_sub(sent) > (super::perp_order::CORE_PROCESSING_DELAY_S as u64) * 1000
+                && by.is_none_or(|by| now_ms > by)
         }
         (None, Some(by)) => now_ms > by,
         (None, None) => now_ms.saturating_sub(intent.created_at_ms) > UNKNOWN_SEND_MAX_MS,
@@ -2900,12 +3102,20 @@ impl super::Service {
                 }
                 // Kept after a send with an unknown outcome: once its operation is proven never
                 // sent, it goes quietly (the agent had execute's error; nothing was promised).
-                let not_sent = {
+                // While that send can still arrive, its stop-loss waits for it.
+                let (not_sent, may_arrive) = {
                     let guard = match self.inner.indexer.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
-                    proven_not_sent(&intent, &guard)
+                    let key = intent
+                        .review_id
+                        .as_deref()
+                        .or(intent.idempotency_key.as_deref());
+                    (
+                        proven_not_sent(&intent, &guard),
+                        key.is_some_and(|k| may_still_arrive(&guard, k, now_fn())),
+                    )
                 };
                 if not_sent {
                     close_not_sent(&state, &intent);
@@ -2916,7 +3126,7 @@ impl super::Service {
                 // An entry held for review is not judged by the arrival clock: it waits for the
                 // review, then follows its send, or ends with a notice when the review sent nothing.
                 if intent.state == "in_review" {
-                    match self.review_next_for(&intent) {
+                    match review_or_its_send(self.review_next_for(&intent), may_arrive) {
                         ReviewNext::Waiting => {
                             settled_all = false;
                             done.push((intent, Step::Waiting("in_review")));
@@ -2935,14 +3145,7 @@ impl super::Service {
                             continue;
                         }
                         next @ (ReviewNext::Sent | ReviewNext::SentUnknown) => {
-                            let now = crate::reads::hypercore::now();
-                            intent.state = waiting();
-                            intent.review_id = None;
-                            if next == ReviewNext::Sent {
-                                intent.sent_at_ms = Some(now);
-                            } else {
-                                intent.arrive_by_ms = Some(now + UNKNOWN_SEND_MAX_MS);
-                            }
+                            follow_review_send(&mut intent, &next, now_fn());
                             if save_intent(&state, &intent).is_err() {
                                 settled_all = false;
                                 done.push((intent, Step::Unconfirmed));
@@ -2950,6 +3153,13 @@ impl super::Service {
                             }
                         }
                     }
+                }
+                if wait_for_late_entry(&mut intent, may_arrive, now_fn())
+                    && save_intent(&state, &intent).is_err()
+                {
+                    settled_all = false;
+                    done.push((intent, Step::Unconfirmed));
+                    continue;
                 }
                 // The send records the pass saves (#332) become this intent's, so the settle
                 // below never writes over them.
@@ -3093,8 +3303,27 @@ impl super::Service {
         intent: &Intent,
         executed: &Value,
     ) -> Value {
-        // Mined and failed, or never mined: nothing reached Hyperliquid.
-        if matches!(executed["status"].as_str(), Some("reverted" | "dropped")) {
+        // Mined and failed: nothing reached Hyperliquid.
+        if executed["status"].as_str() == Some("reverted") {
+            close_unless_guarding(state, intent).await;
+            return serde_json::json!({"state": "not_sent"});
+        }
+        // Not seen any more, which isn't proof: while its nonce is unused it can still arrive.
+        if executed["status"].as_str() == Some("dropped") {
+            let now = crate::reads::hypercore::now();
+            let may_arrive = {
+                let guard = match self.inner.indexer.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                intent
+                    .idempotency_key
+                    .as_deref()
+                    .is_some_and(|k| may_still_arrive(&guard, k, now))
+            };
+            if may_arrive {
+                return keep_after_unknown_send(state, intent, now).await;
+            }
             close_unless_guarding(state, intent).await;
             return serde_json::json!({"state": "not_sent"});
         }
@@ -3102,11 +3331,7 @@ impl super::Service {
         if executed["status"].as_str() == Some("pending_confirmation") {
             let review_id = executed["pending_id"].as_str().map(str::to_owned);
             let held = change_intent_now(state, intent, |i| {
-                if i.state == "waiting" {
-                    i.state = "in_review".into();
-                    i.review_id = review_id;
-                    i.reason = Some("in_review".into());
-                }
+                wait_for_review(i, review_id);
             })
             .await;
             return review_mark_answer(held, &intent.intent_id);
@@ -3258,9 +3483,14 @@ impl super::Service {
             // After a review sends an order, the passes that follow come quickly, until its fill
             // is seen and nothing waits; then the background pace again.
             let mut follow_up: Option<usize> = None;
+            let mut leftovers_due = tokio::time::Instant::now();
             loop {
                 let outcome = svc.perp_stops_once(kind).await;
                 tracing::debug!(outcome, "perp stop pass");
+                if outcome != "other_process_acts" && tokio::time::Instant::now() >= leftovers_due {
+                    svc.settle_checked_leftovers().await;
+                    leftovers_due = tokio::time::Instant::now() + LEFTOVERS_EVERY;
+                }
                 if outcome == "nothing_waiting" {
                     follow_up = None;
                 }
@@ -3296,6 +3526,9 @@ impl super::Service {
         });
     }
 }
+
+/// How often the stop watch looks again whether an order it warned about is gone.
+const LEFTOVERS_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The plain state of a stop-loss not yet on Hyperliquid, from its intent file and the local stop
 /// on Orbit's key (`key_stopped`): `in_review` (its order waits on a review), `waiting_for_fill`,

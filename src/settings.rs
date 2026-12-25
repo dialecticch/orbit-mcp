@@ -354,6 +354,10 @@ pub struct McpSection {
     /// Staleness stub input: JSON file {"<machine>": {"age_s": 7200}}.
     #[serde(default)]
     pub staleness_file: Option<PathBuf>,
+    /// Whether Orbit reads its public release list (once a day, after a failed read again after an hour at the earliest) to say that a newer version is
+    /// out. `false` stops that read, for the owner page and for the hourly check.
+    #[serde(default = "McpSection::default_version_check")]
+    pub version_check: bool,
 }
 
 impl Default for McpSection {
@@ -375,11 +379,15 @@ impl Default for McpSection {
             quote_ttl_s: Self::default_quote_ttl(),
             approval_requote_drop_bps: 0,
             staleness_file: None,
+            version_check: Self::default_version_check(),
         }
     }
 }
 
 impl McpSection {
+    fn default_version_check() -> bool {
+        true
+    }
     fn default_mode() -> Mode {
         Mode::ReadOnly
     }

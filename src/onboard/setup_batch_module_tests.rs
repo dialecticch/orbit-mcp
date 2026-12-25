@@ -276,6 +276,56 @@ fn an_unchecked_or_closed_provider_route_waits_or_refuses_and_never_creates() {
     assert_eq!(open.calls[0].to, mf::ORBIT_PROVIDER);
 }
 
+/// A module check the connection cut short, before anything is prepared, says that trying again can
+/// help, so the owner page goes on by itself. An answer the network gave never does.
+#[test]
+fn a_cut_module_read_says_retry_and_a_real_answer_does_not() {
+    use crate::chain::module_factory::CreationRoute;
+    use crate::indexer::event_sync::is_failed_connection;
+    let missing = [(Requirement::ModuleExists, CheckStatus::Missing)];
+    let unread = |why: &str| {
+        plan_with(
+            CreationRoute::Free,
+            &missing,
+            &ModulePrediction::Unreadable(why.into()),
+        )
+    };
+    let unasked = |why: &str| plan(CreationRoute::Unasked(why.into()), &missing);
+    let retryable = serde_json::json!({"code": "module_creation_unverified", "retry": true});
+    for cut in [
+        "could not read registry.moduleImplementation(): error sending request for url (http://127.0.0.1:1/)",
+        "could not read factory.registry(): HTTP error 429 with body: rate limited",
+        "could not read the module provider's predict(): request timed out",
+        "could not read registry.moduleImplementation(): error decoding response body",
+    ] {
+        for p in [unread(cut), unasked(cut)] {
+            assert!(p.calls.is_empty(), "{cut}: {:?}", p.calls);
+            assert_eq!(p.refusal_data(is_failed_connection), retryable, "{cut}");
+        }
+    }
+    for answer in [
+        "the module provider predicts 0x01 for this Safe, but Orbit predicts 0x02",
+        "could not read registry.moduleImplementation(): execution reverted",
+    ] {
+        assert_eq!(
+            unread(answer).refusal_data(is_failed_connection),
+            serde_json::json!({"code": "module_not_as_predicted"}),
+            "{answer}"
+        );
+        assert_eq!(
+            unasked(answer).refusal_data(is_failed_connection),
+            serde_json::json!({"code": "module_route_unchecked"}),
+            "{answer}"
+        );
+    }
+    // A closed route is an answer, whatever words are in it.
+    assert!(
+        plan(CreationRoute::Restricted, &missing).refusal_data(is_failed_connection)["retry"]
+            .is_null(),
+        "closed"
+    );
+}
+
 /// Without a live read (the compose paths) the batch never creates one.
 #[test]
 fn not_read_never_creates() {
@@ -322,7 +372,7 @@ fn generation_reads_the_prediction_and_never_delivers_an_unverified_creation() {
     assert!(read < plan);
     // The refusal's code comes from the plan, which names this one for a
     // module refusal (and `bridge_lanes_unverified` for unverified lanes).
-    assert!(SRC.contains("plan.refusal_data()"));
+    assert!(SRC.contains("plan.refusal_data("));
     assert!(include_str!("setup_batch.rs").contains("\"module_not_as_predicted\""));
     assert!(SRC.contains("\"module_creation_unverified\""));
     // Composition never reads a creating prediction (tools::tests guard

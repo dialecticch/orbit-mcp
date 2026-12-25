@@ -1,10 +1,10 @@
 // Stop for good (#143): removes Orbit's keys from a wallet, one network at a time. Orbit only
 // prepares the change; the owner approves it once in the Safe app and then checks here. Every
 // sentence and button label is the server's (src/owner/stop_for_good_route.rs).
-import {useEffect,useState} from 'react';
+import {useEffect,useRef,useState} from 'react';
 import {getStopForGood,postStopForGood,type StopForGoodView} from '../api';
 import {BatchActions} from './NeedsYouList';
-import {onchainFailure,PAGE_EXPIRED} from './OnchainPause';
+import {onchainFailure,PAGE_EXPIRED,PAUSE_UNCONFIRMED} from './OnchainPause';
 import {NetworkIcon} from '../blocks/tokenIcons';
 import {Do,Notice,Row,Topic,type RowMark} from './ui';
 
@@ -40,14 +40,21 @@ export function useStopForGood(read=getStopForGood,send=postStopForGood) {
   setOrder(r.networks.map(v=>v.safe));
   setRows(prev=>Object.fromEntries(r.networks.map(v=>[v.safe,{view:v,batch:v.state==='waiting'?prev?.[v.safe]?.batch??null:null,busy:false,failed:null,others:prev?.[v.safe]?.others??false}])));
  },e=>{if(alive)setReadFailed(onchainFailure(e)===PAGE_EXPIRED?PAGE_EXPIRED:STOP_UNREAD);});return()=>{alive=false;};},[read,tick]);
+ const presses=useRef<Record<string,number>>({});
  const patch=(safe:string,p:Partial<One>)=>setRows(r=>r&&r[safe]?{...r,[safe]:{...r[safe],...p}}:r);
  const run=(safe:string,action:'prepare'|'check')=>{
   const one=rows?.[safe];if(!one||one.busy)return;
+  const n=presses.current[safe]=(presses.current[safe]??0)+1;
   patch(safe,{busy:true,failed:null});
   Promise.resolve().then(()=>send(action,safe,action==='prepare'&&one.others)).then(view=>{
    const batch=view.batch??(view.state==='waiting'||view.state==='checking'?one.batch:null);
    patch(safe,{view,batch,busy:false});
-  },e=>patch(safe,{busy:false,failed:onchainFailure(e)}));
+  },e=>{
+   const failed=onchainFailure(e);patch(safe,{busy:false,failed});
+   if(failed!==PAUSE_UNCONFIRMED)return;
+   // No answer: what Orbit says now shows, and the buttons stay pressable all the while.
+   Promise.resolve().then(read).then(r=>{const v=r.networks.find(x=>x.safe===safe);if(!v||presses.current[safe]!==n)return;patch(safe,{view:v,batch:v.batch??one.batch,...(v.state!==one.view.state?{failed:null}:{})});}).catch(()=>{/* the words and the buttons stay */});
+  });
  };
  return {views:rows?order.map(s=>rows[s]).filter(Boolean):null,readFailed,
   onRetry:()=>setTick(t=>t+1),
@@ -92,14 +99,14 @@ export function StopForGoodBody({one,onPrepare,onCheck,onOthers,onRetry}:{one:On
 
 type Scope={safe:string;chainId:number|string};
 /** Settings topic: one row per shown wallet; the row opens the server's screen for that network. */
-export function StopForGoodTopic({shown,rowProps,read,send}:{shown:readonly Scope[];rowProps:(id:string)=>{id:string;open:boolean;onToggle:(id:string)=>void};read?:typeof getStopForGood;send?:typeof postStopForGood}) {
+export function StopForGoodTopic({shown,rowProps,name,read,send}:{shown:readonly Scope[];/** The row's name, where the network alone wouldn't tell two wallets apart. */name?:(safe:string)=>string|undefined;rowProps:(id:string)=>{id:string;open:boolean;onToggle:(id:string)=>void};read?:typeof getStopForGood;send?:typeof postStopForGood}) {
  const s=useStopForGood(read,send);
  const ones=(s.views??[]).filter(o=>shown.some(sc=>sc.safe===o.view.safe));
  if(!s.readFailed&&!ones.length)return null;
  return <Topic id="t-stop" title="Stop for good">
   {s.readFailed&&!s.views?<Row {...rowProps('stop-unread')} label="Stop for good" value="Couldn’t check" mark="todo"><p className="v-warnp">{s.readFailed}</p><Do><button type="button" className="v-btn" onClick={s.onRetry}>Try again</button></Do></Row>
   :ones.map(o=>{const sc=shown.find(x=>x.safe===o.view.safe)!;
-   return <Row key={o.view.safe} {...rowProps(`stop:${o.view.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={o.view.network_name}/>} label={o.view.network_name} mark={stopMark(o.view)}>
+   return <Row key={o.view.safe} {...rowProps(`stop:${o.view.safe}`)} icon={<NetworkIcon chain={sc.chainId} name={o.view.network_name}/>} label={name?.(o.view.safe)??o.view.network_name} mark={stopMark(o.view)}>
     <StopForGoodBody one={o} onPrepare={()=>s.onPrepare(o.view.safe)} onCheck={()=>s.onCheck(o.view.safe)} onOthers={on=>s.onOthers(o.view.safe,on)} onRetry={s.onRetry}/>
    </Row>;})}
  </Topic>;

@@ -617,6 +617,20 @@ where
                     return Err(StopKind::Failed);
                 }
             };
+            // One creation at a time: another one that may still arrive, or that has arrived, stops here.
+            #[cfg(feature = "write")]
+            if let Some((kind, words)) = super::creation_sent::stop_before_creating(
+                store,
+                req.chain_name,
+                req.chain_id,
+                reader,
+                &seed,
+            )
+            .await
+            {
+                lines.extend(words);
+                return Err(kind);
+            }
             match perform_safe_deployment(signer, reader, req.chain_name, &seed, &req.receipt_rpcs)
                 .await
             {
