@@ -60,11 +60,9 @@ pub enum CallSpec {
         /// decimals, 20 USDC is "20000000".
         #[serde(default)]
         params: ParamMap,
-        /// Usually leave this out. No Orbit tool builds a harvest swap order,
-        /// and a get_swap_quote `quote_id` is not accepted here. To turn the
-        /// harvested tokens into another token, harvest first, then swap with
-        /// get_swap_quote and `kind: "swap"`. Only a caller that already holds
-        /// a complete order (see its fields) passes one.
+        /// Leave this out: a harvest with swap orders is refused (dev-mode
+        /// only). To turn the harvested tokens into another token, harvest
+        /// first, then swap with get_swap_quote and `kind: "swap"`.
         #[serde(default)]
         swap_orders: Vec<SwapOrderArgs>,
     },
@@ -192,7 +190,7 @@ impl BridgeOrderArgs {
 
 /// A complete swap order, as the module executes it. Orbit builds one from a
 /// get_swap_quote `quote_id`; a raw one (a swap `order` without a quote, or a
-/// harvest `swap_orders` entry) is passed as is.
+/// harvest `swap_orders` entry) is dev-mode only.
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema, Clone)]
 #[schemars(deny_unknown_fields)]
 pub struct SwapOrderArgs {
@@ -807,14 +805,14 @@ mod tests {
         assert_eq!(decoded.order.bridgeId, 3);
     }
 
-    /// The schema says where a harvest's values come from, that a quote id is not a harvest swap order, and that tokens are addresses.
+    /// The schema says where a harvest's values come from, that it takes no swap orders, and that tokens are addresses.
     #[test]
     fn a_harvest_schema_says_where_its_values_come_from() {
         let schema = serde_json::to_string(&schemars::schema_for!(CallSpec)).unwrap();
         for needle in [
             "Qualified harvest action name",
-            "is not accepted here",
-            "No Orbit tool builds a harvest swap order",
+            "a harvest with swap orders is refused",
+            "first, then swap with get_swap_quote",
             "swappers]` mapping",
             "The token sold: a 0x address",
             "The token bought: a 0x address",

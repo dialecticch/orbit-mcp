@@ -2436,6 +2436,69 @@ fn across_off() -> Error {
     }
 }
 
+/// The typed code of [`harvest_swap_orders_refused`].
+pub(crate) const HARVEST_SWAP_ORDERS: &str = "harvest_swap_orders";
+
+/// A harvest with swap orders, in plain words, with the way that works.
+pub(crate) const HARVEST_SWAP_ORDERS_WORDS: &str = "A harvest takes no swap orders, so nothing \
+     was sent. Harvest first, then swap with get_swap_quote.";
+
+fn harvest_swap_orders_refused() -> Error {
+    Error::InputRefused {
+        code: HARVEST_SWAP_ORDERS,
+        message: HARVEST_SWAP_ORDERS_WORDS.into(),
+    }
+}
+
+/// The typed code of [`raw_swap_refused`].
+pub(crate) const RAW_SWAP_ORDER: &str = "raw_swap_order";
+
+/// A raw call to the module's own swap, in plain words, with the way that works.
+pub(crate) const RAW_SWAP_ORDER_WORDS: &str = "A swap needs a quote, so nothing was sent. Get one \
+     with get_swap_quote and pass its quote_id.";
+
+fn raw_swap_refused() -> Error {
+    Error::InputRefused {
+        code: RAW_SWAP_ORDER,
+        message: RAW_SWAP_ORDER_WORDS.into(),
+    }
+}
+
+/// Whether the call is a raw call to this Safe's module that starts its swap, whether or not the
+/// rest of its data decodes.
+fn raw_module_swap(cfg: &MachineConfig, call: &CallSpec) -> bool {
+    use alloy::sol_types::SolCall;
+    let CallSpec::Raw { to, data, .. } = call else {
+        return false;
+    };
+    let (Ok(to), Ok(data)) = (to.parse::<Address>(), crate::writes::build::parse_hex(data)) else {
+        return false;
+    };
+    to == cfg.module && data.starts_with(&IMakinaXModule::swapCall::SELECTOR)
+}
+
+/// Whether the call is a harvest that carries swap orders, written as a harvest or as a raw call to
+/// this Safe's module. It looks at the call alone: no action name, no package, nothing read. A raw
+/// harvest whose data doesn't decode counts as carrying them.
+fn harvest_with_swap_orders(cfg: &MachineConfig, call: &CallSpec) -> bool {
+    use alloy::sol_types::SolCall;
+    match call {
+        CallSpec::Harvest { swap_orders, .. } => !swap_orders.is_empty(),
+        CallSpec::Raw { to, data, .. } => {
+            // Read the way `writes::build` reads them; what it can't read is never built.
+            let (Ok(to), Ok(data)) = (to.parse::<Address>(), crate::writes::build::parse_hex(data))
+            else {
+                return false;
+            };
+            to == cfg.module
+                && data.starts_with(&IMakinaXModule::harvestCall::SELECTOR)
+                && !IMakinaXModule::harvestCall::abi_decode(&data)
+                    .is_ok_and(|c| c.swapOrders.is_empty())
+        }
+        _ => false,
+    }
+}
+
 /// Whether a raw call is the module's own bridge send through Across.
 fn raw_across_send(cfg: &MachineConfig, call: &CallSpec) -> bool {
     crate::setup::preflight::decode_bridge_order(cfg, call).is_some_and(|order| {
@@ -2645,8 +2708,9 @@ pub(crate) fn bridge_destination_refused(d: BridgeDestination, dest_chain: &str)
 /// configured swapperId → on-chain target verification (getSwapperTargets must match the quoted
 /// router) → materialized SwapOrderArgs. A quote that expired between simulation and execution
 /// is auto-re-quoted once with identical parameters, and the re-quote is recorded in the result.
-/// Raw orders without a quote_id are dev-mode only. A bridge is checked here, and a new Across
-/// send refused, written as a bridge or as a raw call. Other specs pass through untouched.
+/// Raw orders without a quote_id are dev-mode only, and so are a harvest's swap orders; the same
+/// holds for both written as a raw call. A bridge is checked here, and a new Across send refused,
+/// written as a bridge or as a raw call. Other specs pass through untouched.
 pub async fn resolve_call(
     ctx: &PipelineCtx,
     machine: &str,
@@ -2655,6 +2719,15 @@ pub async fn resolve_call(
 ) -> Result<ResolvedCall> {
     if raw_across_send(cfg, call) {
         return Err(across_off());
+    }
+    // Before anything is read: simulate, execute and an approved review all resolve here.
+    if !ctx.settings.mcp.dev_mode {
+        if harvest_with_swap_orders(cfg, call) {
+            return Err(harvest_swap_orders_refused());
+        }
+        if raw_module_swap(cfg, call) {
+            return Err(raw_swap_refused());
+        }
     }
     if let CallSpec::Bridge { order } = call {
         let kind = crate::bridges::BridgeKind::from_id(order.bridge_id).ok_or_else(|| {
@@ -8128,7 +8201,7 @@ async fn run_confirmed_inner(
                 if matches!(
                     err,
                     Error::InputRefused {
-                        code: BRIDGE_ACROSS_OFF,
+                        code: BRIDGE_ACROSS_OFF | HARVEST_SWAP_ORDERS | RAW_SWAP_ORDER,
                         ..
                     }
                 ) {
@@ -16865,6 +16938,10 @@ mod bridge_destination_tests;
 #[cfg(all(test, feature = "write"))]
 #[path = "across_off_tests.rs"]
 mod across_off_tests;
+
+#[cfg(all(test, feature = "write"))]
+#[path = "harvest_swap_orders_tests.rs"]
+mod harvest_swap_orders_tests;
 
 #[cfg(test)]
 #[path = "cadence_scope_tests.rs"]
