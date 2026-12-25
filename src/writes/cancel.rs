@@ -314,12 +314,7 @@ async fn mined_reply(
     let row = read_row(ctx, op_id)?;
     if is_open(&row.status) {
         let sending = crate::reliability::instead_of::names(
-            ctx.settings
-                .rpc_urls
-                .get(&probe.chain)
-                .and_then(|e| e.primary())
-                .map(str::to_owned)
-                .as_slice(),
+            ctx.providers.endpoints(&probe.chain).unwrap_or_default(),
         );
         let cancels = saved_cancels(&row.detail_json);
         let seen = cancel_follow::look(provider, &row, probe, &cancels, &sending).await;
@@ -361,34 +356,24 @@ async fn mined_reply(
     })
 }
 
-/// A transfer between networks is cancelled only where both the sending connection and Orbit's
-/// reference connection show no receipt for any version of it and its number unused.
+/// A transfer between networks is cancelled only where both the configured connections and one of
+/// Orbit's own show no receipt for any version of it, and its number is unused.
 async fn source_not_mined(
     provider: &impl Provider,
     op: &OperationRow,
     probe: &BroadcastProbe,
 ) -> Result<(), String> {
-    use crate::onboard::reference_rpc;
+    use crate::onboard::reference_rpc::{self, Unsent};
     let own = first_send::all_hashes(op);
     match first_send::mined_among(provider, &own).await {
         Ok(None) => {}
         Ok(Some(_)) => return Err(TRANSFER_MINED.into()),
         Err(()) => return Err(TRANSFER_UNCHECKED.into()),
     }
-    let reference = reference_rpc::reference_provider(&probe.chain)
-        .await
-        .ok_or(TRANSFER_UNCHECKED)?;
-    for hash in own {
-        match reference_rpc::receipt(&reference, hash).await {
-            Some(None) => {}
-            Some(Some(_)) => return Err(TRANSFER_MINED.into()),
-            None => return Err(TRANSFER_UNCHECKED.into()),
-        }
-    }
-    match reference_rpc::next_nonce(&reference, probe.from).await {
-        Some(count) if count <= probe.nonce => Ok(()),
-        Some(_) => Err(TRANSFER_MINED.into()),
-        None => Err(TRANSFER_UNCHECKED.into()),
+    match reference_rpc::unsent(&probe.chain, probe.from, probe.nonce, &own).await {
+        Unsent::Yes => Ok(()),
+        Unsent::No => Err(TRANSFER_MINED.into()),
+        Unsent::Unread => Err(TRANSFER_UNCHECKED.into()),
     }
 }
 
@@ -588,14 +573,21 @@ pub async fn cancel(
     if signing.get_chain_id().await.ok() != Some(chain_id) {
         return Err("The provider is on a different network. Nothing was sent.".into());
     }
+    // Receipts come from the configured connections together, as everywhere else: one of them alone
+    // may refuse to look up a transaction it doesn't have. Fees, the number and the send stay on the
+    // one above.
+    let reads = ctx
+        .providers
+        .get(&cfg.chain)
+        .map_err(|_| "Provider unavailable. Nothing was sent.")?;
     const UNREADABLE: &str =
         "Orbit could not check an earlier cancel right now. Nothing was sent; try again shortly.";
     // An earlier cancel may already have taken the slot.
-    if let Some(hash) = mined_cancel(&signing, ctx, op_id)
+    if let Some(hash) = mined_cancel(reads, ctx, op_id)
         .await
         .map_err(|_| UNREADABLE)?
     {
-        return mined_reply(ctx, &signing, op_id, &probe, hash).await;
+        return mined_reply(ctx, reads, op_id, &probe, hash).await;
     }
     let network = signing
         .estimate_eip1559_fees()
@@ -640,11 +632,11 @@ pub async fn cancel(
         return Err(RESOLVED_MEANWHILE.into());
     }
     approval.covers(&op, &probe)?;
-    if let Some(hash) = mined_cancel(&signing, ctx, op_id)
+    if let Some(hash) = mined_cancel(reads, ctx, op_id)
         .await
         .map_err(|_| UNREADABLE)?
     {
-        return mined_reply(ctx, &signing, op_id, &probe, hash).await;
+        return mined_reply(ctx, reads, op_id, &probe, hash).await;
     }
     // The chain's view of the slot.
     let latest = signing
@@ -656,14 +648,14 @@ pub async fn cancel(
         )?;
     if latest > probe.nonce {
         // One of our cancels may have mined between the check above and this read; then the slot is ours, not "used by another send".
-        if let Some(hash) = mined_cancel(&signing, ctx, op_id)
+        if let Some(hash) = mined_cancel(reads, ctx, op_id)
             .await
             .map_err(|_| UNREADABLE)?
         {
-            return mined_reply(ctx, &signing, op_id, &probe, hash).await;
+            return mined_reply(ctx, reads, op_id, &probe, hash).await;
         }
         // The send itself, where its hash is known: then there is nothing left to check by hand.
-        if original_mined(&signing, ctx, op_id).await {
+        if original_mined(reads, ctx, op_id).await {
             return Ok(reply(op_id, "original_went_through", ORIGINAL_WENT_THROUGH));
         }
         // Mined already, and none of our cancels: nothing to replace.
@@ -671,7 +663,7 @@ pub async fn cancel(
         return Ok(reply(op_id, "slot_used", SLOT_USED));
     }
     if op.kind == "bridge" {
-        source_not_mined(&signing, &op, &probe).await?;
+        source_not_mined(reads, &op, &probe).await?;
     }
     // Checked whatever this endpoint's mempool shows; mempools are per node, so a send waiting elsewhere is invisible to a pending count.
     if slot_held_by_another(ctx, &op, &probe)? {
@@ -756,9 +748,9 @@ pub async fn cancel(
             // One of our earlier cancels may be what used the slot, or may
             // have gone out after all.
             reply @ (Reply::SlotUsed | Reply::Unknown) => {
-                return match mined_cancel(&signing, ctx, op_id).await {
-                    Ok(Some(mined)) => mined_reply(ctx, &signing, op_id, &probe, mined).await,
-                    Ok(None) if original_mined(&signing, ctx, op_id).await => {
+                return match mined_cancel(reads, ctx, op_id).await {
+                    Ok(Some(mined)) => mined_reply(ctx, reads, op_id, &probe, mined).await,
+                    Ok(None) if original_mined(reads, ctx, op_id).await => {
                         fail("original_went_through", CANCEL_TOO_LATE)
                     }
                     Ok(None) if matches!(reply, Reply::SlotUsed) => fail("slot_used", SLOT_USED),
@@ -769,10 +761,10 @@ pub async fn cancel(
         }
     }
     for poll in 0..RECEIPT_POLLS {
-        if let Ok(Some(mined)) = mined_cancel(&signing, ctx, op_id).await {
-            return mined_reply(ctx, &signing, op_id, &probe, mined).await;
+        if let Ok(Some(mined)) = mined_cancel(reads, ctx, op_id).await {
+            return mined_reply(ctx, reads, op_id, &probe, mined).await;
         }
-        if original_mined(&signing, ctx, op_id).await {
+        if original_mined(reads, ctx, op_id).await {
             return fail("original_went_through", CANCEL_TOO_LATE);
         }
         if poll + 1 < RECEIPT_POLLS {
@@ -1241,6 +1233,12 @@ mod tests {
         ctx.settings
             .rpc_urls
             .insert("base".into(), crate::settings::Endpoints::One(url));
+        ctx.providers = {
+            use crate::chain::ProvidersExt as _;
+            crate::chain::Providers::from_settings(&ctx.settings)
+                .await
+                .unwrap()
+        };
         ctx.operator = Some(operator);
         ctx.wallet = Some(signer.into());
         // Journals the cancel reads live here, never in ~/.orbit.

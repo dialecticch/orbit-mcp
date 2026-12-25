@@ -1207,6 +1207,46 @@ pub async fn receipt(
     bounded(|| async { reference.get_transaction_receipt(hash).await.ok() }).await
 }
 
+/// How a send stands on Orbit's own connections ([`unsent`]).
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unsent {
+    /// No receipt for any of its hashes, and its number unused, both from one connection.
+    Yes,
+    /// One connection has a receipt for it, or its number is used there.
+    No,
+    /// No connection gave both answers.
+    Unread,
+}
+
+/// Whether a send at `nonce` is in no block, asked of Orbit's own connections in their order. The
+/// first that looks up every hash and gives the number decides, both from that same connection.
+/// One that doesn't answer a lookup says nothing about the hash, so the next is asked, but a used
+/// number there still counts. The number is read after the receipts: the send may be mined between.
+#[cfg_attr(not(feature = "write"), allow(dead_code))]
+pub(crate) async fn unsent(chain: &str, who: Address, nonce: u64, hashes: &[B256]) -> Unsent {
+    for url in endpoints(chain) {
+        let Some(p) = connect(&url) else { continue };
+        let mut answered = true;
+        for hash in hashes {
+            match receipt(&p, *hash).await {
+                Some(None) => {}
+                Some(Some(_)) => return Unsent::No,
+                None => {
+                    answered = false;
+                    break;
+                }
+            }
+        }
+        match next_nonce(&p, who).await {
+            Some(count) if count > nonce => return Unsent::No,
+            Some(_) if answered => return Unsent::Yes,
+            _ => {}
+        }
+    }
+    Unsent::Unread
+}
+
 /// Whether `reference` has a receipt for `hash`, bounded like every reference read. `None`
 /// when the read went unanswered: never read as "no receipt".
 pub async fn has_receipt(reference: &RootProvider, hash: B256) -> Option<bool> {
