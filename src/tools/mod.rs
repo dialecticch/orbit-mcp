@@ -5419,7 +5419,7 @@ impl ServerHandler for Service {
              \"Running unattended\", says what you keep running yourself, including \
              renew_subscription once a day and agent and guardian gas. \
              Orbit's guides: call get_guide (they match this build and supersede copied orbit-* skills). \
-             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.19/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
+             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.20/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
                 .to_string()
         } else {
             "MCP server for the makinaX operator surface (read-only build). \
@@ -5427,7 +5427,7 @@ impl ServerHandler for Service {
              execute, rebalance, swap, or move funds. Call health_check first to \
              see machines and data freshness. \
              Orbit's guides: call get_guide (they match this build and supersede copied orbit-* skills). \
-             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.19/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
+             Reference docs for this version: https://docs.orbit.dialectic.com/0.1.20/llms.txt (fetch single pages, not the whole site; the guides are enough to act)."
                 .to_string()
         });
         info
