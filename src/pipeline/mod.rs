@@ -2353,6 +2353,15 @@ pub fn breaker_with(
     let max_window_loss_raw = nav_raw.filter(|n| n.is_positive()).map(|nav| {
         nav.abs() * U256::from(params.max_window_loss_bps_of_nav) / U256::from(10_000u64)
     });
+    breaker::open_losses::judge(
+        &ctx.indexer,
+        machine,
+        &params,
+        cooldown_s,
+        max_window_loss_raw,
+        nav_raw.is_some(),
+        now,
+    )?;
     // A NAV that couldn't be read never auto-clears a trip.
     breaker::current_status_with(
         &ctx.indexer,
@@ -4581,6 +4590,12 @@ async fn policy_with(
     if before.is_none()
         && let Some(cfg) = ctx.settings.machines.get(machine)
     {
+        // A way out never waits for losses that are still open.
+        let way_out = manifest_direction(ctx, machine, gathered.position_id.as_deref(), call)
+            == Some(crate::instructions::direction::Direction::Decrease);
+        if !way_out {
+            breaker::open_losses::look(ctx, machine, cfg).await;
+        }
         breaker::remeasure_holds(ctx, machine, cfg).await;
     }
     if before.is_none() {

@@ -2854,6 +2854,52 @@ impl IndexerStore {
         Ok(())
     }
 
+    /// Puts `new` in the place of `old`, whose loss only the module had checked, with its time: a
+    /// loss measured late counts from when its action happened. `false`: the record isn't as it was
+    /// read, so nothing changes.
+    #[cfg(feature = "write")]
+    pub fn put_open_loss(&self, old: &BleedObsRow, new: &BleedObsRow) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE bleed_observations SET ts_unix = ?4, realized_loss_raw = ?5, max_allowed_loss_raw = ?6, detail_json = ?7 \
+             WHERE machine = ?1 AND ref_id = ?2 AND kind = 'checked_on_chain' AND detail_json = ?3 AND realized_loss_raw = ?8",
+            params![old.machine, old.ref_id, old.detail_json, new.ts_unix, new.realized_loss_raw, new.max_allowed_loss_raw, new.detail_json, old.realized_loss_raw],
+        );
+        changed.map(|n| n == 1).map_err(|e| {
+            Error::Internal(eyre::eyre!(
+                "{}",
+                crate::redact::scrub(&format!("put open loss: {e}"))
+            ))
+        })
+    }
+
+    /// Puts each second record in the place of the first, with its time, or none of them.
+    #[cfg(feature = "write")]
+    pub fn move_losses(&self, moved: &[(BleedObsRow, BleedObsRow)]) -> Result<()> {
+        let fail = |e: rusqlite::Error| {
+            Error::Internal(eyre::eyre!(
+                "{}",
+                crate::redact::scrub(&format!("move losses: {e}"))
+            ))
+        };
+        let tx = self.conn.unchecked_transaction().map_err(fail)?;
+        for (old, new) in moved {
+            tx.execute(
+                "UPDATE bleed_observations SET ts_unix = ?5, detail_json = ?6 \
+                 WHERE machine = ?1 AND ref_id = ?2 AND kind = ?3 AND detail_json = ?4",
+                params![
+                    old.machine,
+                    old.ref_id,
+                    old.kind,
+                    old.detail_json,
+                    new.ts_unix,
+                    new.detail_json
+                ],
+            )
+            .map_err(fail)?;
+        }
+        tx.commit().map_err(fail)
+    }
+
     /// Replace an UNMEASURED observation with its re-measurement (or a
     /// stricter unmeasured row), in ONE transaction: the unmeasured row with
     /// this `ref_id` is deleted and the replacement inserted, or neither

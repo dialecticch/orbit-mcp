@@ -2308,7 +2308,10 @@ pub(crate) fn loss_check_report(
                             let d: serde_json::Value =
                                 serde_json::from_str(&r.detail_json).unwrap_or_default();
                             if r.kind == crate::chain::block_tags::CHECKED_ON_CHAIN {
-                                n += 1;
+                                // What a connection has measured since isn't one any more.
+                                if d[crate::chain::block_tags::MEASURED_LATER] != true {
+                                    n += 1;
+                                }
                                 let read = |k: &str| {
                                     d[k].as_str()
                                         .and_then(|v| v.parse::<alloy::primitives::U256>().ok())

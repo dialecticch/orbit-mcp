@@ -20,11 +20,16 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
     rpc::types::Filter,
 };
+use orbit_mcp::chain::block_tags::Past;
 use orbit_mcp::watchdog_config::{MachineEntry, WatchdogConfig};
 use orbit_mcp::{
     chain::module::{IERC20, IMakinaXModule},
     policy::bleed::{self, BleedState, Observation},
 };
+
+#[path = "watchdog/measuring.rs"]
+mod measuring;
+use measuring::Measured;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct MachineState {
@@ -100,6 +105,12 @@ struct MachineState {
     /// window, and the last positions read. Empty on other networks.
     #[serde(default)]
     hl: orbit_mcp::watchdog_hyperliquid::Watch,
+    /// On record with the module's own check, until a connection can measure them ([`measuring`]).
+    /// An older protection ignores both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    open: Vec<measuring::Open>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    given_up: Option<measuring::GivenUp>,
 }
 
 /// where the connection stopped serving logs, and for how long.
@@ -257,6 +268,12 @@ struct PendingMeasure {
     /// The event says the module checked it on chain (`withAccountingChecks`).
     #[serde(default)]
     module_checked: bool,
+    /// No connection could show the state before it yet, and that can change.
+    #[serde(default)]
+    open: bool,
+    /// The position's value after an earlier action in the same block.
+    #[serde(default)]
+    earlier: Option<U256>,
 }
 
 /// What a waiting action needs when it is read again.
@@ -312,6 +329,8 @@ fn waiting(
         since_ms: Some(chrono::Utc::now().timestamp_millis()),
         retry,
         module_checked: false,
+        open: false,
+        earlier: None,
     }
 }
 
@@ -1405,37 +1424,6 @@ const HEAD_LAG_TOLERANCE: u32 = 5;
 /// seen instead. The same tolerance as a lagging backend: no new number.
 const REMEASURE_TRIES: u32 = HEAD_LAG_TOLERANCE;
 
-/// The state witness for `hash` in `block`: its sender's nonce at the block
-/// before it, on every endpoint, equals its nonce. A wrong answer, or no
-/// answer, means past-block state is not served for it. A node that does not
-/// serve the transaction (yet), or places it in another block, is not judged
-/// here: `read_before` reads it again later, or flags it.
-async fn state_witnessed<P: Provider<alloy::network::Ethereum>>(
-    provider: &P,
-    m: &MachineEntry,
-    st: &MachineState,
-    hash: alloy::primitives::B256,
-    block: u64,
-) -> bool {
-    use alloy::consensus::Transaction as _;
-    let tx = match provider.get_transaction_by_hash(hash).await {
-        Ok(Some(tx)) if tx.block_number == Some(block) => tx,
-        Ok(_) => return true,
-        Err(_) => return false,
-    };
-    let Some(before) = block.checked_sub(1) else {
-        return false;
-    };
-    orbit_mcp::chain::block_tags::state_witness(
-        &m.chain,
-        &st.rpc_endpoints,
-        tx.inner.signer(),
-        tx.nonce(),
-        before,
-    )
-    .await
-}
-
 /// The receipt-only check for an event the module checked on chain (shared
 /// with Orbit's check, `check_receipt_on_chain`). Only the direct, exact
 /// `managePosition` call of this position that succeeded gets its declared
@@ -1815,6 +1803,8 @@ async fn poll_machine(
                 earlier_skipped: Vec::new(),
                 read_to_head_unix: None,
                 hl: Default::default(),
+                open: Vec::new(),
+                given_up: None,
             },
         );
     }
@@ -1846,6 +1836,7 @@ async fn poll_machine(
             // The protective outcome is observed on-chain. A later explicit
             // owner unpause begins a new detection window, retaining baselines.
             st.observations.clear();
+            st.open.clear();
             st.hl.losses.clear();
         }
         st.pause_attempt = None;
@@ -2179,6 +2170,11 @@ async fn poll_machine(
             deferred.get_or_insert(e);
         }
     }
+    // A pause that is due doesn't wait for this.
+    let due = detection(st, chrono::Utc::now().timestamp(), &cfg.circuit_breaker).is_tripped();
+    if !due {
+        measuring::round(&provider, m, name, st, &cfg.circuit_breaker).await;
+    }
     // Only the one-block clamp (the logs backend one block behind) may end a
     // poll short of the head and still read as healthy. Any other stop leaves
     // unscanned blocks: what was read is kept and acted on below, but the
@@ -2204,7 +2200,7 @@ async fn poll_machine(
     let now = chrono::Utc::now().timestamp();
     // Drop observations older than the window (bounded memory).
     let window_s = cfg.circuit_breaker.window_s(st.cooldown_s) as i64;
-    st.observations.retain(|o| o.ts_unix > now - window_s - 60);
+    measuring::forget(st, now, window_s);
     let kept: std::collections::HashSet<String> =
         st.observations.iter().map(|o| o.ref_id.clone()).collect();
     st.priced_late.retain(|r| kept.contains(r));
@@ -2292,6 +2288,7 @@ async fn poll_machine(
                 st.pause_attempt = None;
                 st.pending_trip = None;
                 st.observations.retain(|o| o.ts_unix > at);
+                st.open.retain(|p| p.ts_unix > at);
                 st.hl.losses.clear();
             }
             Err(e) => {
@@ -2983,15 +2980,16 @@ async fn observe_logs<P: Provider<alloy::network::Ethereum>>(
             // runs, through the same code as Orbit's check: an undeclared outflow
             // counts in full toward a pause; an amount-less or unpriceable one is
             // unvalued. Caps unreadable, 100% or more, or no answer: the
-            // watchdog's own path below. Past-block state is trusted only with
-            // the state witness for this transaction; without it, not served.
-            if !st.no_history
-                && let Some(hash) = log.transaction_hash
-                && !state_witnessed(provider, m, st, hash, block_number).await
-            {
+            // watchdog's own path below. Only where no connection serves the state before
+            // the action, and asking again wouldn't change that.
+            let past = match log.transaction_hash {
+                Some(hash) => measuring::past_of(m, st, hash, block_number).await,
+                None => Past::Open,
+            };
+            if past == Past::None {
                 st.no_history = true;
             }
-            if st.no_history
+            if past == Past::None
                 && d.withAccountingChecks
                 && let Some(hash) = log.transaction_hash
             {
@@ -3141,22 +3139,37 @@ async fn observe_logs<P: Provider<alloy::network::Ethereum>>(
             // A second action on this position in this block starts from the
             // first one's event value: exact, and no market move between.
             let earlier = in_block.insert((block_number, position), value_new);
-            let before = match read_before(
-                provider,
-                m.module,
+            let mv = measuring::Move {
+                tx: &tx,
                 hash,
-                block_number,
+                block: block_number,
                 position,
+                value_new,
+                last_seen,
                 earlier,
-                st.no_history,
-            )
-            .await
-            {
-                Ok(before) => before,
-                // No answer: it waits on its own, never settled; the scan goes on.
-                Err(e) => {
-                    tracing::warn!(machine = %name, ref_id = %tx, reason = %orbit_mcp::redact::url(&e.to_string()), "a deposit or withdrawal got no answer; it will be read again");
-                    st.pending_measures.push(waiting(
+                stamp: observed_at,
+            };
+            let mut again = match measuring::measure(provider, m, name, st, &mv, &past).await? {
+                Measured::Done { flagged: shown } => {
+                    flagged += usize::from(shown);
+                    continue;
+                }
+                Measured::Prices(retry) => {
+                    flagged += 1;
+                    waiting(
+                        hash,
+                        position,
+                        block_number,
+                        observed_at,
+                        value_new,
+                        last_seen,
+                        retry,
+                    )
+                }
+                // It waits on its own, never settled against a stale value; the scan goes on.
+                Measured::Unanswered(why) => {
+                    tracing::warn!(machine = %name, ref_id = %tx, reason = %orbit_mcp::redact::url(&why), "a deposit or withdrawal got no answer; it will be read again");
+                    waiting(
                         hash,
                         position,
                         block_number,
@@ -3164,109 +3177,26 @@ async fn observe_logs<P: Provider<alloy::network::Ethereum>>(
                         value_new,
                         last_seen,
                         Retry::Measure,
-                    ));
-                    continue;
-                }
-            };
-            match before {
-                Before::Exact(value_prev, position_tokens, is_debt, issuers) => {
-                    st.position_debt.insert(pid.clone(), is_debt);
-                    match estimate_manage_priced(
-                        provider,
-                        m,
-                        st,
-                        &tx,
-                        &position_tokens,
-                        &issuers,
-                        observed_at,
-                        block_number,
-                        Valuing::Exact {
-                            prev: value_prev,
-                            new: value_new,
-                            is_debt,
-                        },
                     )
-                    .await
-                    {
-                        Ok((o, late)) => {
-                            tracing::info!(machine = %name, ref_id = %o.ref_id, kind = %o.kind, loss = %o.realized_loss_raw, allowed = %o.max_allowed_loss_raw, "manage observed");
-                            record(st, o, late);
-                        }
-                        // No answer: read it again on a later poll, without holding
-                        // up the scan (counted as waiting).
-                        Err(Unvalued::Unanswered(why)) => {
-                            tracing::warn!(machine = %name, ref_id = %tx, reason = %orbit_mcp::redact::url(&why), "a deposit or withdrawal could not be read yet; it will be read again");
-                            st.pending_measures.push(waiting(
-                                hash,
-                                position,
-                                block_number,
-                                observed_at,
-                                value_new,
-                                last_seen,
-                                Retry::Measure,
-                            ));
-                        }
-                        Err(Unvalued::Cannot(why)) => {
-                            tracing::error!(machine = %name, ref_id = %tx, reason = %orbit_mcp::redact::scrub(&why), "deposit or withdrawal could not be valued; recorded and moving on");
-                            flagged += 1;
-                            st.observations.push(unvalued(&tx, observed_at));
-                        }
-                    }
                 }
-                Before::Anomalous(reason) => {
-                    flagged += 1;
-                    let moved = vec![seen_move(st, &pid, last_seen, value_new)];
-                    if !record_conservative(
-                        provider,
-                        m,
-                        name,
-                        st,
-                        &tx,
-                        observed_at,
-                        block_number,
-                        ANOMALOUS,
-                        Valuing::Conservative(&moved),
-                        last_seen.is_some(),
-                        &[],
-                        &reason,
-                    )
-                    .await?
-                    {
-                        st.pending_measures.push(waiting(
+                Measured::Unserved(why) => {
+                    tracing::warn!(machine = %name, ref_id = %tx, position = %pid, reason = %orbit_mcp::redact::scrub(&why), "the value before this deposit or withdrawal is not served; it waits to be checked");
+                    PendingMeasure {
+                        module_checked: d.withAccountingChecks,
+                        ..waiting(
                             hash,
                             position,
                             block_number,
                             observed_at,
                             value_new,
                             last_seen,
-                            Retry::Conservative {
-                                kind: ANOMALOUS.into(),
-                                exempt: Vec::new(),
-                                reason,
-                                moves: moved,
-                            },
-                        ));
+                            Retry::Measure,
+                        )
                     }
                 }
-                // State the node does not serve: the module's on-chain check
-                // when the event says it ran (the shortcut, as on a node that
-                // ignores block tags); otherwise it waits, unmeasured, never
-                // settled against a stale value.
-                Before::Unreadable(reason) => {
-                    tracing::warn!(machine = %name, ref_id = %tx, position = %pid, reason = %orbit_mcp::redact::scrub(&reason), "the value before this deposit or withdrawal is not served; it waits to be checked");
-                    let mut pending = waiting(
-                        hash,
-                        position,
-                        block_number,
-                        observed_at,
-                        value_new,
-                        last_seen,
-                        Retry::Measure,
-                    );
-                    pending.module_checked = d.withAccountingChecks;
-                    st.pending_measures.push(pending);
-                }
-            }
+            };
+            again.earlier = earlier;
+            st.pending_measures.push(again);
         }
     }
     Ok(flagged)
@@ -3377,6 +3307,9 @@ async fn remeasure<P: Provider<alloy::network::Ethereum>>(
                             realized_loss_raw: checked.outside_loss,
                             max_allowed_loss_raw: checked.outside_loss,
                         });
+                        if p.open {
+                            measuring::keep_open(st, &p, now);
+                        }
                         Ok(true)
                     }
                     Err(N::Cannot(why)) => {
@@ -3398,102 +3331,36 @@ async fn remeasure<P: Provider<alloy::network::Ethereum>>(
                 }
             }
             Retry::Measure => {
-                if !st.no_history
-                    && !state_witnessed(provider, m, st, p.transaction_hash, p.block).await
-                {
-                    st.no_history = true;
-                }
-                match read_before(
-                    provider,
-                    m.module,
-                    p.transaction_hash,
-                    p.block,
-                    p.position_id,
-                    None,
-                    st.no_history,
-                )
-                .await
-                {
-                    // No answer: it waits, uses no try, and never settles. The trade
-                    // is deliberate: silence never pauses a Safe; it keeps the scope
-                    // unhealthy and, past the bound, alerts the owner on every poll
-                    // (see poll_all).
-                    Err(_) => Ok(false),
-                    Ok(Before::Exact(value_prev, position_tokens, is_debt, issuers)) => {
-                        st.position_debt.insert(p.position_id.to_string(), is_debt);
-                        match estimate_manage_priced(
-                            provider,
-                            m,
-                            st,
-                            &tx,
-                            &position_tokens,
-                            &issuers,
-                            now,
-                            p.block,
-                            Valuing::Exact {
-                                prev: value_prev,
-                                new: p.value_new,
-                                is_debt,
-                            },
-                        )
-                        .await
-                        {
-                            Ok((o, late)) => {
-                                tracing::info!(machine = %name, ref_id = %o.ref_id, kind = %o.kind, loss = %o.realized_loss_raw, allowed = %o.max_allowed_loss_raw, "manage observed (read again)");
-                                record(st, o, late);
-                                Ok(true)
-                            }
-                            Err(Unvalued::Unanswered(_)) => Ok(false),
-                            Err(Unvalued::Cannot(why)) => {
-                                tracing::error!(machine = %name, ref_id = %tx, reason = %orbit_mcp::redact::scrub(&why), "deposit or withdrawal could not be valued; recorded and moving on");
-                                flagged += 1;
-                                st.observations.push(unvalued(&tx, now));
-                                Ok(true)
-                            }
-                        }
+                let past = measuring::past_of(m, st, p.transaction_hash, p.block).await;
+                let mv = measuring::Move {
+                    tx: &tx,
+                    hash: p.transaction_hash,
+                    block: p.block,
+                    position: p.position_id,
+                    value_new: p.value_new,
+                    last_seen: p.last_seen,
+                    earlier: p.earlier,
+                    stamp: now,
+                };
+                match measuring::measure(provider, m, name, st, &mv, &past).await {
+                    Err(e) => Err(e),
+                    Ok(Measured::Done { flagged: shown }) => {
+                        flagged += usize::from(shown);
+                        Ok(true)
                     }
-                    Ok(Before::Anomalous(reason)) => {
+                    Ok(Measured::Prices(retry)) => {
                         flagged += 1;
-                        let moved = vec![seen_move(
-                            st,
-                            &p.position_id.to_string(),
-                            p.last_seen,
-                            p.value_new,
-                        )];
-                        let done = record_conservative(
-                            provider,
-                            m,
-                            name,
-                            st,
-                            &tx,
-                            now,
-                            p.block,
-                            ANOMALOUS,
-                            Valuing::Conservative(&moved),
-                            p.last_seen.is_some(),
-                            &[],
-                            &reason,
-                        )
-                        .await;
-                        if matches!(done, Ok(false)) {
-                            p.retry = Retry::Conservative {
-                                kind: ANOMALOUS.into(),
-                                exempt: Vec::new(),
-                                reason,
-                                moves: moved,
-                            };
-                        }
-                        done
+                        p.retry = retry;
+                        Ok(false)
                     }
-                    // State the node does not serve (pruned, tags ignored,
-                    // no witness): it waits, unmeasured, the scope unhealthy
-                    // and the owner alerted past the bound. Never settled
-                    // against the last value seen with today's prices: market
-                    // drift since then could hide a loss or invent one.
-                    // First read again (it may be served later, then measured
-                    // exactly); after REMEASURE_TRIES, the module's on-chain
-                    // check if the event says it ran, else it keeps waiting.
-                    Ok(Before::Unreadable(..)) => {
+                    // It waits and uses no try: every connection serves its state.
+                    Ok(Measured::Unanswered(_)) => Ok(false),
+                    // Never settled against the last value seen with today's prices: market
+                    // drift since then could hide a loss or invent one. After REMEASURE_TRIES,
+                    // the module's on-chain check if the event says it ran, else it keeps
+                    // waiting.
+                    Ok(Measured::Unserved(_)) => {
+                        p.open = past != Past::None;
                         p.tries = p.tries.saturating_add(1);
                         if p.tries >= REMEASURE_TRIES && p.module_checked {
                             p.retry = Retry::OnChain;
@@ -3645,6 +3512,7 @@ fn measure_notice(st: &MachineState, window_start: i64, bound_ms: i64) -> Option
             "{waiting} deposit or withdrawal action(s) are waiting to be checked again"
         ));
     }
+    parts.extend(measuring::notices(st));
     // An RPC that does not answer never counts toward a pause; past the bound
     // the owner is told plainly, and the scope stays unhealthy.
     let stuck = silent_past_bound(st, bound_ms);
@@ -4542,6 +4410,8 @@ mod checkpoint_tests {
             earlier_skipped: Vec::new(),
             read_to_head_unix: None,
             hl: Default::default(),
+            open: Vec::new(),
+            given_up: None,
             position_values: HashMap::from([("position".into(), U256::from(321))]),
             observations: vec![Observation {
                 ts_unix: 100,
@@ -8220,6 +8090,8 @@ mod manage_measurement_tests {
                 earlier_skipped: Vec::new(),
                 read_to_head_unix: None,
                 hl: Default::default(),
+                open: Vec::new(),
+                given_up: None,
             },
         )
         .unwrap();
@@ -10415,6 +10287,8 @@ mod manage_measurement_tests {
                 earlier_skipped: Vec::new(),
                 read_to_head_unix: None,
                 hl: Default::default(),
+                open: Vec::new(),
+                given_up: None,
             }
         }
 

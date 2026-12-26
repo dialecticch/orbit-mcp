@@ -36,6 +36,9 @@ pub struct BreakerStatus {
     pub unreadable_observations: Vec<String>,
 }
 
+#[path = "open_losses.rs"]
+pub(super) mod open_losses;
+
 impl BreakerStatus {
     /// True when the state below is derived from data we could not fully read.
     pub fn is_degraded(&self) -> bool {
@@ -602,14 +605,24 @@ struct Unmeasurable {
     /// an owner reset lifts it — never a later action, which would let the
     /// drop go uncounted.
     remeasure_only: bool,
+    /// No connection could show the state before it, or finish measuring it, and that can change.
+    open: bool,
 }
 
 impl Unmeasurable {
+    /// Waits to be measured; after a while the module's own check stands in ([`open_losses`]).
+    fn open(reason: impl std::fmt::Display) -> Self {
+        Self {
+            open: true,
+            ..Self::retryable(reason)
+        }
+    }
     fn retryable(reason: impl std::fmt::Display) -> Self {
         Self {
             reason: reason.to_string(),
             owner_reset_only: false,
             remeasure_only: false,
+            open: false,
         }
     }
     fn integrity(reason: impl std::fmt::Display) -> Self {
@@ -617,6 +630,7 @@ impl Unmeasurable {
             reason: reason.to_string(),
             owner_reset_only: true,
             remeasure_only: false,
+            open: false,
         }
     }
     fn uncounted_drop(reason: impl std::fmt::Display) -> Self {
@@ -624,6 +638,7 @@ impl Unmeasurable {
             reason: reason.to_string(),
             owner_reset_only: false,
             remeasure_only: true,
+            open: false,
         }
     }
 }
@@ -670,7 +685,7 @@ async fn record_manage(
         return insert_unmeasured(ctx, machine, now, &ref_id, &inputs, &why);
     }
     let sim_before = result.block.and_then(|b| sim_value_before(sim, b));
-    match measure_manage(ctx, cfg, &inputs, sim_before).await {
+    match measure_manage(ctx, cfg, &inputs, sim_before, None).await {
         Ok((loss, allowed, kind, detail)) => {
             insert_obs(ctx, machine, now, &ref_id, kind, loss, allowed, detail)
         }
@@ -788,50 +803,201 @@ async fn checked_on_chain<P: alloy::providers::Provider<alloy::network::Ethereum
     ))
 }
 
+/// The position's value after an earlier action of the same sender in the same block, if there is
+/// one: the action starts from there, not from the block before.
+async fn earlier_in_block<P: alloy::providers::Provider<alloy::network::Ethereum>>(
+    provider: &P,
+    module: alloy::primitives::Address,
+    position: U256,
+    tx: &alloy::rpc::types::Transaction,
+    tx_block: u64,
+) -> std::result::Result<Option<U256>, Unmeasurable> {
+    use alloy::consensus::Transaction as _;
+    use alloy::sol_types::SolEvent as _;
+    let unread = |e: &dyn std::fmt::Display| {
+        Unmeasurable::open(format!(
+            "the block's earlier actions could not be read: {e}"
+        ))
+    };
+    let before = alloy::eips::BlockId::number(tx_block.saturating_sub(1));
+    let count = provider
+        .get_transaction_count(tx.inner.signer())
+        .block_id(before);
+    if count.await.map_err(|e| unread(&e))? >= tx.inner.nonce() {
+        return Ok(None);
+    }
+    let own = tx
+        .transaction_index
+        .ok_or_else(|| unread(&"no place in the block"))?;
+    let filter = alloy::rpc::types::Filter::new()
+        .address(module)
+        .event_signature(IMakinaXModule::PositionManaged::SIGNATURE_HASH)
+        .topic3(alloy::primitives::B256::from(position))
+        .select(tx_block..=tx_block);
+    let logs = provider.get_logs(&filter).await.map_err(|e| unread(&e))?;
+    let earlier = logs
+        .iter()
+        .filter(|l| l.transaction_index.is_some_and(|i| i < own))
+        .filter_map(|l| {
+            Some((
+                l.log_index?,
+                l.log_decode::<IMakinaXModule::PositionManaged>().ok()?,
+            ))
+        })
+        .filter(|(_, event)| event.inner.data.withValuation)
+        .max_by_key(|(index, _)| *index);
+    Ok(earlier.map(|(_, event)| event.inner.data.value))
+}
+
+/// Where one action is measured.
+#[derive(Clone, Copy)]
+enum On<'a> {
+    /// Every connection of the list serves the state before it.
+    Listed,
+    /// This connection alone does. No number comes from another one.
+    Alone(&'a crate::chain::RootProvider),
+    /// None does: the module's own check, which ran inside the transaction, stands in.
+    Nowhere,
+}
+
+type Loss = std::result::Result<(U256, U256, &'static str, serde_json::Value), Unmeasurable>;
+
+/// Measures an action where it can be measured. What one connection doesn't answer says nothing
+/// about the others.
+///
+/// `turn`: a repeated look. Each one starts with another connection, so that one that takes all the
+/// time isn't always in front of the others.
 async fn measure_manage(
     ctx: &super::PipelineCtx,
     cfg: &crate::settings::MachineConfig,
     inputs: &ManageInputs,
     sim_before: Option<U256>,
-) -> std::result::Result<(U256, U256, &'static str, serde_json::Value), Unmeasurable> {
-    use crate::chain::position_value::{
-        ManageAccounting, balances_around, block_safe_transfers, manage_accounting,
-        manage_affected_tokens, other_tx_flows, position_value_before, price_at,
+    turn: Option<u32>,
+) -> Loss {
+    use crate::chain::block_tags::Past;
+    own_call(inputs)?;
+    let mut fit = match past_of(ctx, cfg, inputs).await {
+        Past::All if turn.is_some() => {
+            let all = ctx.settings.rpc_urls.get(&cfg.chain);
+            all.map(|e| e.list()).unwrap_or_default()
+        }
+        Past::All => {
+            return measure_manage_on(ctx, cfg, inputs, sim_before, On::Listed).await;
+        }
+        Past::None => {
+            return measure_manage_on(ctx, cfg, inputs, None, On::Nowhere).await;
+        }
+        Past::Open => {
+            return Err(Unmeasurable::open(
+                "no network connection could show the state before the transaction yet",
+            ));
+        }
+        Past::Some(fit) => fit,
     };
-    use alloy::providers::Provider as _;
+    let first = turn.map_or(0, |t| t as usize) % fit.len().max(1);
+    fit.rotate_left(first);
+    // One after the other, each for the whole measurement.
+    for endpoint in &fit {
+        let Ok(one) = crate::chain::block_tags::alone(endpoint) else {
+            continue;
+        };
+        let measuring = measure_manage_on(ctx, cfg, inputs, None, On::Alone(&one));
+        let time = crate::chain::block_tags::MEASURING;
+        let Ok(measured) = tokio::time::timeout(time, measuring).await else {
+            continue;
+        };
+        match measured {
+            Err(why) if !why.owner_reset_only && !why.remeasure_only => {
+                tracing::debug!(
+                    reason = why.reason,
+                    "one connection didn't finish the measurement"
+                );
+            }
+            done => return done,
+        }
+    }
+    Err(Unmeasurable::open(
+        "no network connection finished measuring it yet",
+    ))
+}
+
+/// What the wallet's connections say about the state before an action. Whatever is wrong with the
+/// inputs themselves is told by the measurement.
+async fn past_of(
+    ctx: &super::PipelineCtx,
+    cfg: &crate::settings::MachineConfig,
+    inputs: &ManageInputs,
+) -> crate::chain::block_tags::Past {
+    use crate::chain::block_tags::{Past, past_in, transaction_in};
+    use alloy::consensus::Transaction as _;
+    let hash = inputs.tx_hash.as_deref().and_then(|h| h.parse().ok());
+    let (Some(hash), Some(block)) = (hash, inputs.tx_block) else {
+        return Past::All;
+    };
+    let Some(before) = block.checked_sub(1) else {
+        return Past::None;
+    };
+    let endpoints = ctx.settings.rpc_urls.get(&cfg.chain);
+    let endpoints = endpoints.map(|e| e.list()).unwrap_or_default();
+    if endpoints.is_empty() {
+        return Past::None;
+    }
+    let Ok(Some(tx)) = transaction_in(&endpoints, hash).await else {
+        return Past::Open;
+    };
+    let (sender, nonce) = (tx.inner.signer(), tx.inner.nonce());
+    past_in(&cfg.chain, &endpoints, sender, nonce, before).await
+}
+
+type OwnCall = (Vec<u8>, crate::chain::module::IMakinaXModule::Instruction);
+
+/// The action's own call and what it is valued with. Nothing here asks the network, so a call that
+/// can't be measured anywhere is known as one before any connection is asked.
+///
+/// Exact form first, then identity: a value read with an accounting instruction for some other
+/// position says nothing about this one, and neither does the simulation of that same call, so there
+/// is no fallback here.
+fn own_call(inputs: &ManageInputs) -> std::result::Result<OwnCall, Unmeasurable> {
+    use crate::chain::position_value::{ManageAccounting, manage_accounting};
     let position_id = inputs.position_id.as_str();
     let calldata = alloy::primitives::hex::decode(&inputs.calldata).map_err(|e| {
         Unmeasurable::retryable(format!("the call's own data could not be read: {e}"))
     })?;
-    // Exact form first, then identity: a value read with an accounting
-    // instruction for some other position says nothing about this one — and
-    // neither does the simulation of that same call, so there is no fallback
-    // here.
     strictly_encoded(&calldata)?;
-    let acct = match manage_accounting(&calldata) {
-        Some(ManageAccounting::Matched(acct)) if acct.positionId.to_string() == position_id => acct,
-        Some(ManageAccounting::Matched(acct)) => {
-            return Err(Unmeasurable::integrity(format!(
-                "the call values position {}, not the managed position {position_id}",
-                acct.positionId
-            )));
+    match manage_accounting(&calldata) {
+        Some(ManageAccounting::Matched(acct)) if acct.positionId.to_string() == position_id => {
+            Ok((calldata, acct))
         }
-        Some(ManageAccounting::Mismatched { managed, accounted }) => {
-            return Err(Unmeasurable::integrity(format!(
-                "the call values position {accounted}, not the managed position {managed}"
-            )));
-        }
-        Some(ManageAccounting::Empty) => {
-            return Err(Unmeasurable::integrity(
-                "the call carries no valuation for the managed position",
-            ));
-        }
-        None => {
-            return Err(Unmeasurable::retryable(
-                "the call's own data is not a position change",
-            ));
-        }
+        Some(ManageAccounting::Matched(acct)) => Err(Unmeasurable::integrity(format!(
+            "the call values position {}, not the managed position {position_id}",
+            acct.positionId
+        ))),
+        Some(ManageAccounting::Mismatched { managed, accounted }) => Err(Unmeasurable::integrity(
+            format!("the call values position {accounted}, not the managed position {managed}"),
+        )),
+        Some(ManageAccounting::Empty) => Err(Unmeasurable::integrity(
+            "the call carries no valuation for the managed position",
+        )),
+        None => Err(Unmeasurable::retryable(
+            "the call's own data is not a position change",
+        )),
+    }
+}
+
+async fn measure_manage_on(
+    ctx: &super::PipelineCtx,
+    cfg: &crate::settings::MachineConfig,
+    inputs: &ManageInputs,
+    sim_before: Option<U256>,
+    on: On<'_>,
+) -> Loss {
+    use crate::chain::position_value::{
+        balances_around, block_safe_transfers, manage_affected_tokens, other_tx_flows,
+        position_value_before, price_at,
     };
+    use alloy::providers::Provider as _;
+    let position_id = inputs.position_id.as_str();
+    let (calldata, acct) = own_call(inputs)?;
     let value_new: U256 = inputs
         .value_new
         .parse()
@@ -849,23 +1015,16 @@ async fn measure_manage(
         .operator
         .parse()
         .map_err(|e| Unmeasurable::retryable(format!("the sending operator is unreadable: {e}")))?;
-    let provider = ctx
-        .providers
-        .get(&cfg.chain)
-        .map_err(Unmeasurable::retryable)?;
-    // An RPC whose past-block reads the loss check cannot trust (it ignores
-    // block tags, or is not known to serve them) never feeds it.
-    // There Orbit relies on the module's own check, which runs inside the
-    // transaction (`checked_on_chain`); without it, the hold.
-    let endpoints = ctx
-        .settings
-        .rpc_urls
-        .get(&cfg.chain)
-        .map(|e| e.list())
-        .unwrap_or_default();
-    if crate::chain::block_tags::history(&cfg.chain, &endpoints).await
-        != crate::chain::block_tags::History::Honours
-    {
+    let provider = match on {
+        On::Alone(provider) => provider,
+        On::Listed | On::Nowhere => ctx
+            .providers
+            .get(&cfg.chain)
+            .map_err(Unmeasurable::retryable)?,
+    };
+    // Without a connection that serves the state before it, Orbit relies on the module's own
+    // check, which runs inside the transaction (`checked_on_chain`); without it, the hold.
+    if matches!(on, On::Nowhere) {
         return checked_on_chain(provider, cfg, &calldata, tx_hash, acct.positionId, tx_block)
             .await;
     }
@@ -881,27 +1040,6 @@ async fn measure_manage(
     {
         use alloy::consensus::Transaction as _;
         executed_call_matches(tx.inner.to(), tx.inner.input(), cfg.module, &calldata)?;
-        // The number probe proves only the header. Every
-        // past-block state read below needs the state witness (the sender's
-        // nonce before its transaction, on every endpoint); otherwise they
-        // are not served, and the module's on-chain check stands instead.
-        let witnessed = match tx_block.checked_sub(1) {
-            Some(before) => {
-                crate::chain::block_tags::state_witness(
-                    &cfg.chain,
-                    &endpoints,
-                    tx.inner.signer(),
-                    tx.inner.nonce(),
-                    before,
-                )
-                .await
-            }
-            None => false,
-        };
-        if !witnessed {
-            return checked_on_chain(provider, cfg, &calldata, tx_hash, acct.positionId, tx_block)
-                .await;
-        }
     }
 
     // Everything below is read AS OF the transaction (values before it at
@@ -920,7 +1058,11 @@ async fn measure_manage(
     // The position's value immediately before THIS transaction — never the
     // last recorded event value, which carries every price move since and
     // would read as loss (or hide one).
-    let chain = position_value_before(provider, cfg.module, operator, &acct, tx_block).await;
+    let earlier = earlier_in_block(provider, cfg.module, acct.positionId, &tx, tx_block).await?;
+    let chain = match earlier {
+        Some(value) => Ok(value),
+        None => position_value_before(provider, cfg.module, operator, &acct, tx_block).await,
+    };
     if let Err(e) = &chain {
         tracing::warn!(position_id, error = %e, "pre-transaction position value unavailable from chain");
     }
@@ -1473,7 +1615,13 @@ async fn remeasure_holds_at(
         };
         // Recorded NOW, so a loss found late counts in the current window:
         // it may trip later, never not at all. The action's own time is kept.
-        let replacement = match measure_manage(ctx, cfg, &inputs, None).await {
+        let measured = match measure_manage(ctx, cfg, &inputs, None, None).await {
+            Err(why) if why.open && open_losses::waited(ctx, row, now) => {
+                open_losses::checked_instead(ctx, machine, cfg, &inputs, row, now).await
+            }
+            measured => measured,
+        };
+        let replacement = match measured {
             Ok((loss, allowed, kind, mut detail)) => {
                 detail["remeasured"] = serde_json::Value::Bool(true);
                 detail["tx_ts"] = serde_json::json!(row.ts_unix);
@@ -2591,12 +2739,13 @@ mod tests {
             calldata: format!("0x{}", alloy::primitives::hex::encode(&calldata)),
             operator: format!("{:#x}", alloy::primitives::Address::repeat_byte(7)),
         };
-        let why = measure_manage(&ctx, &cfg, &inputs, Some(U256::from(1000)))
+        let why = measure_manage(&ctx, &cfg, &inputs, Some(U256::from(1000)), None)
             .await
             .expect_err("never measured from today's state");
         // Held, with why (here the node does not serve the transaction).
         assert!(
-            why.reason.starts_with(crate::chain::block_tags::NO_HISTORY),
+            why.reason
+                .starts_with("no network connection could show the state before"),
             "{}",
             why.reason
         );
@@ -2931,7 +3080,7 @@ mod tests {
                     probe_limited: true,
                     ..CLEAN
                 },
-                "checked_on_chain",
+                "unmeasured",
             ),
             (
                 NodeShape {
