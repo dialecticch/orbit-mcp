@@ -10,6 +10,14 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.21 (2026-12-27)
+
+- Orbit measures more deposits and withdrawals when a network connection doesn't answer.
+
+### Check these before you update
+
+- After updating, ask your agent to restart protection once.
+
 ## 0.1.20 (2026-12-26)
 
 ### Check these before you update
