@@ -10,12 +10,13 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
-## 0.1.20 (unreleased)
+## 0.1.20 (2026-12-26)
 
 ### Check these before you update
 
 - `simulate_action` and `execute_action` refuse a field that this kind of `call` doesn't take, and say where it belongs. Before, Orbit ignored it: a `safe` written inside `call` left the action on the default Safe. `safe` goes next to `call`; if it stands in both places, take the inner one out. Names inside `mgmt_params`, `acct_params` and `params` are checked as before.
 - For agents: a `harvest` call no longer takes `swap_orders`. Harvest first, then swap with get_swap_quote.
+- If a transfer between networks hasn't gone through, you can now cancel it in more cases (`cancel_unresolved_send`). Your agent asks you before it cancels.
 - `cancel_unresolved_send` has a new required field `question`. A call without it is refused; see "Sending and trying again".
 - An order Orbit doesn't place because two connections disagree answers with the code `core_order_refused` instead of `invalid_params`; see "Hyperliquid".
 - `get_history` with `view="events"` and `get_market_context` with `detail=true` answer in pages; see "Actions and refusals".
