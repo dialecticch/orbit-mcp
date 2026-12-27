@@ -202,6 +202,9 @@ pub struct ActionFacts<'a> {
     /// at the pinned block. `None` = not a Core order, or the position could not be
     /// read (no evidence).
     pub core_open_position: Option<bool>,
+    /// The HyperCore order is a checked close (reduce-only and immediate) whose position couldn't be
+    /// read, or that two connections answer differently.
+    pub core_close_unread: bool,
     /// Age in seconds of the market data that governs this action's position (the
     /// same `FeedView::age_s` the staleness tier was computed from). `None` = no data
     /// has arrived. Read only to word a staleness refusal with the age and the limit.
@@ -576,6 +579,8 @@ fn deny(rule: &str, explanation: String, remediation: Option<&str>) -> Verdict {
 /// otherwise a falling accounting change or a positive inflow to the Safe. A no-op
 /// exit (reduce-only with nothing open, a zero redeem, a `cancel_approval`, a swap
 /// with no inflow) stays rate-limited.
+///
+/// The number of actions, Orbit's own pause and protection before the first action all ask this.
 fn cadence_exempt_exit(facts: &ActionFacts, is_exit: bool) -> bool {
     if !is_exit {
         return false;
@@ -585,7 +590,8 @@ fn cadence_exempt_exit(facts: &ActionFacts, is_exit: bool) -> bool {
         return open;
     }
     if facts.core_order_direction == Some(Direction::Decrease) {
-        return facts.core_open_position == Some(true);
+        // A close doesn't wait for a reading that fails: it can only close.
+        return facts.core_open_position == Some(true) || facts.core_close_unread;
     }
     let declared = match facts.call {
         CallSpec::Swap { .. } => facts.swap_into_accounting,
@@ -1904,6 +1910,7 @@ denied_position_ids = ["9"]
             starts_exit: false,
             collect_record_open: None,
             core_open_position: None,
+            core_close_unread: false,
             feed_age_s: None,
         }
     }

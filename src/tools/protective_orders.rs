@@ -22,6 +22,7 @@
 //!
 //! The open-orders read is a local bounded `frontendOpenOrders` query.
 use super::Service;
+use super::hl_pause::{self, Asks, Pause};
 use crate::hl_exchange::{
     self as hl, CancelProtective, ExchangeOutcome, PositionToGuard, ProtectiveAction,
     ProtectiveGrouping, ProtectiveOrder, WireDecimal,
@@ -264,6 +265,15 @@ pub(crate) struct Authority<'a> {
     pub now: &'a (dyn Fn() -> u64 + Send + Sync),
     /// The owner's stop-loss allowance for this Safe, if set.
     pub owner_stop_slippage_bps: Option<u32>,
+    /// While paused, a new order is placed and no older one is cancelled for it.
+    pub(super) pause: Asks<'a>,
+}
+
+/// Older orders of the same kinds that stay, and the pause they stay for.
+#[derive(Clone, Debug)]
+pub(super) struct Kept {
+    rows: Vec<OpenRow>,
+    pause: Pause,
 }
 
 /// What would be placed, in words and in orders.
@@ -276,6 +286,9 @@ pub(crate) struct Preview {
     /// Existing protective orders of the same kinds, cancelled once the new
     /// ones read back.
     pub replaces: Vec<OpenRow>,
+    /// Those that stay instead: `replaces` is empty then.
+    pub(super) kept: Option<Kept>,
+    slippage: Option<StopSlippage>,
     /// Every oid on the book when the preview was made.
     pub book_oids: std::collections::BTreeSet<u64>,
     pub in_words: String,
@@ -531,6 +544,7 @@ fn sentence(
 fn words(
     orders: &[ProtectiveOrder],
     replaces: &[OpenRow],
+    kept: Option<&Kept>,
     coin: &str,
     long: bool,
     slippage: Option<StopSlippage>,
@@ -547,6 +561,15 @@ fn words(
                 kind_name(kind),
                 px.dollars()
             ));
+        }
+    }
+    if let Some(Kept { rows, pause }) = kept {
+        let why = hl_pause::stays_because(*pause);
+        for old in rows {
+            if let (Some(kind), Some(px)) = (old.kind, &old.trigger_px) {
+                let (kind, at) = (kind_name(kind), px.dollars());
+                parts.push(format!("Your {kind} at {at} stays as well, because {why}."));
+            }
         }
     }
     parts.push("These orders can only close this position, never open or add to one.".into());
@@ -756,7 +779,24 @@ async fn preview_at<V: Venue>(
         .into_iter()
         .filter(|r| r.is_protective_on(&coin) && orders.iter().any(|o| Some(o.kind()) == r.kind))
         .collect();
-    let in_words = words(&orders, &replaces, &coin, long, slippage);
+    // Asked only where there is an older order. The id covers `replaces`, so a pause that starts or
+    // ends before the yes needs a new preview.
+    let pause = if replaces.is_empty() {
+        Pause::Off
+    } else {
+        auth.pause.either().await
+    };
+    let (replaces, kept) = match pause {
+        Pause::Off => (replaces, None),
+        pause => (
+            vec![],
+            Some(Kept {
+                rows: replaces,
+                pause,
+            }),
+        ),
+    };
+    let in_words = words(&orders, &replaces, kept.as_ref(), &coin, long, slippage);
     let packed = ProtectiveAction::Place {
         orders: orders.clone(),
         grouping,
@@ -779,6 +819,8 @@ async fn preview_at<V: Venue>(
         orders,
         grouping,
         replaces,
+        kept,
+        slippage,
         book_oids,
         in_words,
         id,
@@ -814,6 +856,8 @@ pub(crate) struct PlaceOutcome {
     /// Old orders the replacement could not confirm cancelled: they may
     /// still rest next to the new ones (both reduce-only).
     pub replace_left: Vec<u64>,
+    /// The pause they were left for, without a try to cancel them.
+    pub(super) left_for: Option<Pause>,
     pub nonce_ms: u64,
     pub connection_id: alloy::primitives::B256,
     pub response: Value,
@@ -908,6 +952,7 @@ pub(crate) async fn place<V: Venue>(
         reason: None,
         replaced: vec![],
         replace_left: vec![],
+        left_for: None,
         nonce_ms: signed.nonce_ms,
         connection_id: signed.connection_id,
         response: Value::Null,
@@ -990,14 +1035,26 @@ pub(crate) async fn place<V: Venue>(
         out.reason = out.legs.iter().find_map(|l| l.reason.clone());
     }
     // Only now, and only for the kinds that read back, the old ones go.
-    let old: Vec<u64> = out
-        .preview
-        .replaces
-        .iter()
-        .filter(|r| r.kind.is_some_and(|k| placed.contains(&k)))
-        .map(|r| r.oid)
-        .collect();
-    if !old.is_empty() {
+    let of_placed = |rows: &[OpenRow]| -> Vec<u64> {
+        rows.iter()
+            .filter(|r| r.kind.is_some_and(|k| placed.contains(&k)))
+            .map(|r| r.oid)
+            .collect()
+    };
+    if let Some(kept) = &out.preview.kept {
+        out.replace_left = of_placed(&kept.rows);
+        out.left_for = Some(kept.pause);
+    }
+    let old = of_placed(&out.preview.replaces);
+    // Paused since the preview was built again: they stay too, and the words no longer say that
+    // they go.
+    let pause = auth.pause.own();
+    if !old.is_empty() && pause != Pause::Off {
+        let p = &mut out.preview;
+        p.in_words = words(&p.orders, &[], None, &p.coin, long, p.slippage);
+        out.replace_left = old;
+        out.left_for = Some(pause);
+    } else if !old.is_empty() {
         let (coin, asset) = (out.preview.coin.clone(), out.preview.asset);
         match cancel_rows(venue, auth, &coin, asset, &old, signer, nonces).await {
             Ok(done) => out.replaced = done,
@@ -1295,6 +1352,7 @@ pub(crate) async fn cancel_after_close<V: Venue>(
         gates,
         now,
         owner_stop_slippage_bps: None,
+        pause: Asks::Nobody,
     };
     let lock = market_lock(account, coin);
     let _serial = lock.lock().await;
@@ -1462,10 +1520,17 @@ pub(crate) fn place_words(out: &PlaceOutcome) -> String {
     };
     let left = if out.replace_left.is_empty() {
         String::new()
+    } else if let Some(pause) = out.left_for {
+        format!(
+            " Your previous order stays as well, because {}. That order can only close this position.",
+            hl_pause::stays_because(pause)
+        )
     } else {
         " Your previous order could not be confirmed cancelled, so it may still be there too; it can only close this position.".into()
     };
     match out.state {
+        // The preview's words named them already.
+        "placed" if out.preview.kept.is_some() => format!("Done. {}", out.preview.in_words),
         "placed" => format!("Done. {}{left}", out.preview.in_words),
         "partly_placed" => format!(
             "{} Orbit did not try again.{left}",
@@ -2197,6 +2262,21 @@ impl Service {
         Ok(())
     }
 
+    /// [`Self::protective_gate`] for the agent's own cancelling, with the network's `pause` as read for
+    /// this call. Of two pauses, the network's is named: resuming Orbit's own wouldn't do. One that
+    /// can't be read holds nothing back.
+    fn cancel_gate(&self, machine: &str, safe: Address, pause: Pause) -> Result<(), Refusal> {
+        let gate = self.protective_gate(machine, safe, false);
+        let another = matches!(&gate, Err(r) if r.state != "paused");
+        if pause != Pause::OnNetwork || another {
+            return gate;
+        }
+        Err(refuse(
+            "paused_on_network",
+            "Nothing was cancelled: your agent's access to your wallet is paused on the network. Your orders stay as they are.",
+        ))
+    }
+
     /// The composed positions of the document that produced exactly the root `lib` holds; empty
     /// when there is none.
     pub(crate) fn composed_positions_for_root(
@@ -2434,7 +2514,7 @@ impl Service {
     }
 
     #[tool(
-        description = "WRITE. Protect an open Hyperliquid perp position of a HyperEVM Safe with a stop-loss and/or take-profit, placed by ORBIT's registered Hyperliquid signer (no wallet, no extra click). The orders are reduce-only: they can only close the position, never open or add to one. Side and size always come from the position as Hyperliquid reports it now, so the request names only the market and the prices. Any perp market the Safe's permissions let it trade can be protected. Call first without `preview_id` and show the user `in_words` verbatim; then call again with the same arguments and the returned `preview_id` to place exactly that. If anything changed in between, nothing is placed and you preview again. A trigger the price has already passed is refused (use close instead). A new stop-loss or take-profit replaces the old one on that market once the new one is confirmed on the exchange. Needs Hyperliquid package 0.1.6 or later. Pass safe, expected_safe, expected_chain_id, market, and stop_loss_price and/or take_profit_price. Optional stop_market_slippage_bps (stop-loss only): how far past its trigger price the stop-loss may sell at market, in basis points of the trigger price (100 = 1%); omitted, the owner's setting (set_stop_loss_slippage) applies, then the package's suggested market_slippage_bps (for a market the package lists) or its default for markets it doesn't list (for any other market the Safe's permissions let it trade); with none of them the stop-loss is a limit at its trigger price and may not fill in a fast move. A take-profit is always a limit at its price. Orbit picks no allowance itself."
+        description = "WRITE. Protect an open Hyperliquid perp position of a HyperEVM Safe with a stop-loss and/or take-profit, placed by ORBIT's registered Hyperliquid signer (no wallet, no extra click). The orders are reduce-only: they can only close the position, never open or add to one. Side and size always come from the position as Hyperliquid reports it now, so the request names only the market and the prices. Any perp market the Safe's permissions let it trade can be protected. Call first without `preview_id` and show the user `in_words` verbatim; then call again with the same arguments and the returned `preview_id` to place exactly that. If anything changed in between, nothing is placed and you preview again. A trigger the price has already passed is refused (use close instead). A new stop-loss or take-profit replaces the old one on that market once the new one is confirmed on the exchange. While your agent is paused, or if Orbit can't read whether it is, the old one stays as well. Needs Hyperliquid package 0.1.6 or later. Pass safe, expected_safe, expected_chain_id, market, and stop_loss_price and/or take_profit_price. Optional stop_market_slippage_bps (stop-loss only): how far past its trigger price the stop-loss may sell at market, in basis points of the trigger price (100 = 1%); omitted, the owner's setting (set_stop_loss_slippage) applies, then the package's suggested market_slippage_bps (for a market the package lists) or its default for markets it doesn't list (for any other market the Safe's permissions let it trade); with none of them the stop-loss is a limit at its trigger price and may not fill in a fast move. A take-profit is always a limit at its price. Orbit picks no allowance itself."
     )]
     pub(crate) async fn protect_position(
         &self,
@@ -2454,6 +2534,7 @@ impl Service {
                 Err(why) => return output(refusal_json(&refuse("setting_unreadable", why))),
             };
         let gate_fn = || self.protective_gate(&local.machine, local.cfg.safe, true);
+        let ctx = self.pipeline();
         let now_fn = crate::reads::hypercore::now;
         let auth = Authority {
             account: local.cfg.safe,
@@ -2465,6 +2546,7 @@ impl Service {
             gates: &gate_fn,
             now: &now_fn,
             owner_stop_slippage_bps,
+            pause: Asks::Wallet(&ctx, &local.cfg),
         };
         let req = Request {
             market: args.market.clone(),
@@ -2561,6 +2643,7 @@ impl Service {
             "market": format!("{}-PERP", out.preview.coin),
             "legs": out.legs.iter().map(|l| json!({"kind": l.kind.wire(), "trigger": l.trigger, "state": l.state, "oid": l.oid, "reason": l.reason})).collect::<Vec<_>>(),
             "replaced": out.replaced,
+            "replace_left": out.replace_left,
             "next": match out.state {
                 "placed" => "nothing more; the orders show with your open orders",
                 "partly_placed" => "do NOT place the pair again: the order in place stays; ask the user before placing only the missing one",
@@ -2587,6 +2670,8 @@ impl Service {
         let (machine, _) = self.resolve_machine(Some(args.safe.clone()))?;
         let cfg = self.machine_cfg(&machine)?;
         let state_dir = self.settings().state_dir();
+        // Read for the preview, and again for the yes.
+        let pause = hl_pause::on_the_network(&self.pipeline(), &cfg).await;
         let waiting = match coin_of(&args.market) {
             Some(coin) if args.which.covers(Some(ProtectiveKind::StopLoss)) => {
                 super::perp_stops::waiting_on_market(&state_dir, cfg.safe, &coin)
@@ -2601,7 +2686,7 @@ impl Service {
             Err(r) => return output(refusal_json(&r)),
         };
         let machine = local.as_ref().map_or(machine, |l| l.machine.clone());
-        let gate_fn = || self.protective_gate(&machine, cfg.safe, false);
+        let gate_fn = || self.cancel_gate(&machine, cfg.safe, pause);
         let now_fn = crate::reads::hypercore::now;
         let auth = Authority {
             account: cfg.safe,
@@ -2613,6 +2698,7 @@ impl Service {
             gates: &gate_fn,
             now: &now_fn,
             owner_stop_slippage_bps: None,
+            pause: Asks::Nobody,
         };
         let venue = HttpVenue { safe: cfg.safe };
         let coin = coin_of(&args.market).unwrap_or_default();

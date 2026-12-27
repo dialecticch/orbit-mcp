@@ -108,6 +108,8 @@ pub(crate) mod guide_tools;
 #[cfg(feature = "write")]
 mod hl_account_tools;
 #[cfg(feature = "write")]
+mod hl_pause;
+#[cfg(feature = "write")]
 mod hyperliquid_signer_tools;
 pub(crate) mod identity_compat;
 pub(crate) mod inputs;

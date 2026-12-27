@@ -102,6 +102,7 @@ fn action(id: &str, is_debt: bool, after: Option<U256>) -> GatheredFacts {
         core_exposure: None,
         core_order_direction: None,
         core_open_position: None,
+        core_close_unread: false,
         ccy_decimals: 6,
         acct_ccy: Address::ZERO,
         matrix: None,

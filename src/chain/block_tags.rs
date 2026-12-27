@@ -401,7 +401,7 @@ fn can_still_come(e: &alloy::transports::TransportError) -> bool {
 
 /// The node's own error in an answer with an HTTP error status, as PublicNode sends it for blocks it
 /// doesn't have.
-fn in_http_error(
+pub(crate) fn in_http_error(
     e: &alloy::transports::TransportError,
 ) -> Option<alloy::rpc::json_rpc::ErrorPayload> {
     use alloy::transports::{RpcError, TransportErrorKind};

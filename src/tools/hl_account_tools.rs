@@ -4,7 +4,7 @@
 //! Orbit stores presentations, never keys; the state it reports comes from
 //! Hyperliquid, never from a submission alone. The exchange leverage set here is
 //! a margin schedule, not the mandate cap.
-use super::Service;
+use super::{Service, hl_pause};
 use crate::hl_exchange::{self as hl, AccountAction};
 use alloy::primitives::Address;
 use rmcp::{
@@ -1204,7 +1204,16 @@ impl Service {
                 leverage: u32::try_from(r.leverage?).ok()?,
             })
         });
-        if crate::hl_agent::needs_a_human_click(&action, current_setting) {
+        let asks = crate::hl_agent::needs_a_human_click(&action, current_setting);
+        // Before the card, so nobody says yes to what a pause then holds back, and before a yes is
+        // spent. The one change that doesn't ask goes through while paused, whatever can be read.
+        if asks {
+            let pause = hl_pause::either(&self.pipeline(), &cfg).await;
+            if let Some(held) = hl_pause::refusal(pause) {
+                return output(held);
+            }
+        }
+        if asks {
             // The agreement is to this change, and it has to exist before it can be given.
             // Minting it here is the only way to get one.
             match args.confirmation_id.as_deref() {
@@ -1298,6 +1307,10 @@ impl Service {
                 "sentence": "Orbit stopped using its Hyperliquid key for this Safe while it was preparing this change, so it did not send it.",
                 "next": crate::hl_agent::RESUME_NEXT,
             }));
+        }
+        // Orbit's own pause again: the yes and the key can have taken a while.
+        if asks && let Some(held) = hl_pause::refusal(hl_pause::own(&self.pipeline())) {
+            return output(held);
         }
         let mut result = self
             .send_and_record(&machine, &cfg, &preimage, &signed.body, operator, None)
@@ -2534,9 +2547,10 @@ mod acceptance_stale_owner_set {
 
         let safe = Address::repeat_byte(0x11);
         let mut settings: crate::settings::Settings = toml::from_str(&format!(
-            "[mcp]\nposition_index_db = {:?}\naudit_log = {:?}\n[rpc_urls]\nhyperevm = \"http://127.0.0.1:1\"\n[safes.demo]\nchain = \"hyperevm\"\nsafe = \"{safe:#x}\"\nmodule = \"0x2222222222222222222222222222222222222222\"\noperator_address = \"{op:#x}\"\n",
+            "[mcp]\nposition_index_db = {:?}\naudit_log = {:?}\n[rpc_urls]\nhyperevm = {:?}\n[safes.demo]\nchain = \"hyperevm\"\nsafe = \"{safe:#x}\"\nmodule = \"0x2222222222222222222222222222222222222222\"\noperator_address = \"{op:#x}\"\n",
             dir.join("t.db"),
-            dir.join("audit.jsonl")
+            dir.join("audit.jsonl"),
+            nothing_paused().await,
         ))
         .unwrap();
         settings.state_dir = Some(dir.clone());
@@ -2587,6 +2601,33 @@ mod acceptance_stale_owner_set {
             e.message
         );
         unsafe { std::env::remove_var("ORBIT_HYPERLIQUID_INFO_URL") };
+    }
+
+    /// A connection that says "no" when it's asked whether the module is paused, and knows nothing else.
+    async fn nothing_paused() -> String {
+        use crate::chain::module::IMakinaXModule as M;
+        use alloy::sol_types::SolCall as _;
+        let handler = |axum::Json(req): axum::Json<Value>| async move {
+            let call = &req["params"][0];
+            let data = call["input"].as_str().or(call["data"].as_str());
+            let asked = [
+                M::pausedCall::SELECTOR,
+                M::suspendedByProviderCall::SELECTOR,
+            ]
+            .map(alloy::hex::encode_prefixed);
+            let mut said = json!({"jsonrpc": "2.0", "id": req["id"]});
+            if data.is_some_and(|d| asked.iter().any(|a| d.starts_with(a))) {
+                said["result"] = json!(format!("0x{:064x}", 0));
+            } else {
+                said["error"] = json!({"code": -32000, "message": "no"});
+            }
+            axum::Json(said)
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/", axum::routing::post(handler));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
     }
 
     /// Settings must recognise Orbit's own operator signer (listed, not a Safe
@@ -2771,9 +2812,10 @@ mod acceptance_stale_owner_set {
         let dir = dir.path().canonicalize().unwrap();
         let safe = Address::repeat_byte(0x11);
         let mut settings: crate::settings::Settings = toml::from_str(&format!(
-            "[mcp]\nposition_index_db = {:?}\naudit_log = {:?}\n[rpc_urls]\nhyperevm = \"http://127.0.0.1:1\"\n[safes.demo]\nchain = \"hyperevm\"\nsafe = \"{safe:#x}\"\nmodule = \"0x2222222222222222222222222222222222222222\"\noperator_address = \"{:#x}\"\n",
+            "[mcp]\nposition_index_db = {:?}\naudit_log = {:?}\n[rpc_urls]\nhyperevm = {:?}\n[safes.demo]\nchain = \"hyperevm\"\nsafe = \"{safe:#x}\"\nmodule = \"0x2222222222222222222222222222222222222222\"\noperator_address = \"{:#x}\"\n",
             dir.join("t.db"),
             dir.join("audit.jsonl"),
+            nothing_paused().await,
             operator()
         ))
         .unwrap();

@@ -305,6 +305,7 @@ fn authority<'a>(
         gates,
         now: &clock,
         owner_stop_slippage_bps: None,
+        pause: Asks::Nobody,
     }
 }
 

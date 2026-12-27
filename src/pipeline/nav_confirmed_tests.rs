@@ -299,6 +299,7 @@ fn verdict(
         starts_exit: false,
         collect_record_open: None,
         core_open_position: None,
+        core_close_unread: false,
         feed_age_s: None,
     };
     let counters = crate::policy::engine::Counters {

@@ -23,6 +23,7 @@
 //!
 //! No duplicates after a crash: the stop's client order id comes from the intent id, and every
 //! pass reads the open orders before placing. Success is the order read back, never an HTTP 200.
+use super::hl_pause::{Asks, Pause};
 use super::protective_orders::{
     Authority, OpenRow, Refusal, Venue, cancel_rows, dex_of_coin, registration, stop_slippage,
 };
@@ -2240,7 +2241,7 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         })
         .map(|r| r.oid)
         .collect();
-    if !stale.is_empty() {
+    if !stale.is_empty() && older_may_go(auth).await {
         let _ = cancel_rows(
             venue,
             auth,
@@ -2264,7 +2265,9 @@ pub(crate) async fn pass_one<V: Venue + FillReads>(
         close_is_buy,
     ) {
         let oid = row.oid;
-        if let Some(old) = ours_recorded(&book, intent, generation, &preview.coin, close_is_buy) {
+        if let Some(old) = ours_recorded(&book, intent, generation, &preview.coin, close_is_buy)
+            && older_may_go(auth).await
+        {
             let _ = cancel_rows(
                 venue,
                 auth,
@@ -2810,6 +2813,12 @@ fn ours_matching<'a>(book: &'a [OpenRow], cloid: u128, sent: &SentStop) -> Optio
     })
 }
 
+/// While paused, no older stop is cancelled for a newer one. It is of an earlier generation from
+/// then on, so the first pass after the pause sweeps it, and so does the cleanup after a close.
+async fn older_may_go(auth: &Authority<'_>) -> bool {
+    auth.pause.own() == Pause::Off && auth.pause.either().await == Pause::Off
+}
+
 /// The stop of the old size, once the new one is on the book.
 async fn retire_replaced<V: Venue>(
     venue: &V,
@@ -2819,7 +2828,9 @@ async fn retire_replaced<V: Venue>(
     signer: &(dyn alloy::signers::Signer + Send + Sync),
     nonces: &crate::hl_agent::Nonces,
 ) {
-    if let Some((old, _)) = replaces {
+    if let Some((old, _)) = replaces
+        && older_may_go(auth).await
+    {
         let _ = cancel_rows(
             venue,
             auth,
@@ -3047,6 +3058,7 @@ impl super::Service {
                 .ok()
                 .flatten();
         let gate_fn = || self.protective_gate(&local.machine, local.cfg.safe, true);
+        let ctx = self.pipeline();
         let now_fn = crate::reads::hypercore::now;
         let auth = Authority {
             account: local.cfg.safe,
@@ -3058,6 +3070,7 @@ impl super::Service {
             gates: &gate_fn,
             now: &now_fn,
             owner_stop_slippage_bps,
+            pause: Asks::Wallet(&ctx, &local.cfg),
         };
         let venue = super::protective_orders::HttpVenue {
             safe: local.cfg.safe,

@@ -1314,6 +1314,9 @@ pub struct Risk {
     /// order's side opposes it): the evidence a reduce-only order reduces something. `None` when not
     /// read (cancels, or a failed best-effort read on a close).
     pub open_position: Option<bool>,
+    /// A checked `close_position` whose position couldn't be read, or that two connections answer
+    /// differently: nobody can say whether it reduces something. It can't open anything.
+    pub close_unread: bool,
     /// The Hyperliquid account as the value limits count it, or why it could not be established;
     /// `None` for closes, cancels and reduce-only orders, which never reach a value limit.
     pub exposure: Option<std::result::Result<CoreExposure, ExposureGap>>,
@@ -1859,6 +1862,7 @@ async fn spot_sale_risk(
         gross_after: None,
         leverage: None,
         open_position: None,
+        close_unread: false,
         exposure: None,
     }))
 }
@@ -2191,6 +2195,7 @@ async fn spot_buy_risk(
         gross_after: None,
         leverage: None,
         open_position: None,
+        close_unread: false,
         exposure: Some(exposure),
     }))
 }
@@ -3117,6 +3122,7 @@ async fn gather_at(
             gross_after: None,
             leverage: None,
             open_position: None,
+            close_unread: false,
             exposure: None,
         }));
     }
@@ -3244,8 +3250,9 @@ async fn gather_at(
     if action.action == "close_position" {
         // Whether there is a position to close, as evidence for the cadence exemption only. Best
         // effort, on the same pinned block and the EVM position precompile (not the info API): a
-        // failed read leaves `None`, which only withholds the exemption and never blocks the close.
-        // Where the reference gives another position, both must be one this order reduces.
+        // failed read never holds the close back.
+        // Where the reference gives another position, both must say the same about this order: one
+        // of them may only be behind.
         let open_position = if order_dex == 0 {
             let input = Bytes::from((cfg.safe, order.asset).abi_encode());
             crate::reads::pinned_call::position_for_a_close(&pinned, input, number)
@@ -3256,7 +3263,9 @@ async fn gather_at(
                         let p = Position::abi_decode(raw).ok()?;
                         Some(order_reduces(p.szi, order.isBuy))
                     };
-                    Some(read(&ours)? && theirs.as_ref().map_or(Some(true), read)?)
+                    let ours = read(&ours)?;
+                    let theirs = theirs.as_ref().map_or(Some(ours), read)?;
+                    (ours == theirs).then_some(ours)
                 })
         } else {
             // A HIP-3 dex has no pinned position read; its own dex's position list, best effort.
@@ -3281,6 +3290,7 @@ async fn gather_at(
             gross_after: None,
             leverage: None,
             open_position,
+            close_unread: open_position.is_none(),
             exposure: None,
         }));
     }
@@ -3507,6 +3517,7 @@ async fn gather_at(
                 gross_after: None,
                 leverage: None,
                 open_position: Some(order_reduces(position.szi, order.isBuy)),
+                close_unread: false,
                 exposure: None,
             }));
         }
@@ -3636,6 +3647,7 @@ async fn gather_at(
         gross_after: gross,
         leverage,
         open_position: Some(order_reduces(position.szi, order.isBuy)),
+        close_unread: false,
         exposure,
     }))
 }
@@ -3747,6 +3759,7 @@ mod tests {
             gross_after: None,
             leverage: None,
             open_position: None,
+            close_unread: false,
             exposure: None,
         };
         assert_eq!(

@@ -210,6 +210,7 @@ async fn judge(
     let facts = GatheredFacts {
         core_order_direction: None,
         core_open_position: None,
+        core_close_unread: false,
         is_core_order: false,
         perp: None,
         notional_raw: Some(amount),

@@ -2030,6 +2030,12 @@ async fn poll_machine(
                 // connection's answer is never taken for the list's.
                 // Which of the confirming checks this is.
                 let phase = next_phase(st.unserved.as_ref(), st.cursor_block);
+                // Once all were made, only the line is looked for again, from where it was.
+                let known = st
+                    .unserved
+                    .as_ref()
+                    .filter(|u| u.cursor == st.cursor_block && skip_confirmed(u))
+                    .map(|u| u.first_served);
                 let outcome = first_served_everywhere(
                     &endpoints.list(),
                     &logs_provider,
@@ -2037,7 +2043,7 @@ async fn poll_machine(
                     m.module,
                     from,
                     latest,
-                    phase,
+                    (phase, known),
                     &mut calls,
                 )
                 .await;
@@ -2065,6 +2071,7 @@ async fn poll_machine(
                 };
                 let unserved =
                     count_unserved(st.unserved.as_ref(), st.cursor_block, first, blocker, phase);
+                let line = first;
                 let (first, polls) = (unserved.first_served, unserved.polls);
                 // Every probe phase checked under this count too.
                 let confirmed = skip_confirmed(&unserved);
@@ -2075,11 +2082,20 @@ async fn poll_machine(
                     saved.unserved = Some(unserved.clone());
                 }
                 st.unserved = Some(unserved);
-                if polls < UNSERVED_POLLS || (blocker.is_none() && !confirmed) {
+                // A stretch that ended a short while ago isn't left out lightly: its losses
+                // would still count, and the connection may give it a few minutes later.
+                let rounds = match blocker {
+                    None => rounds_for(block_time(&provider, first - 1).await),
+                    Some(_) => UNSERVED_POLLS,
+                };
+                if polls < rounds || (blocker.is_none() && !confirmed) {
                     deferred = Some(problem(
                         K::LogsNotKept,
                         match blocker {
-                            None => unserved_words(from, first, done),
+                            None => {
+                                let done = if confirmed { polls } else { done };
+                                unserved_words(from, first, rounds.saturating_sub(done))
+                            }
                             Some(_) => blocker_waiting_words(from, first),
                         },
                     ));
@@ -2098,6 +2114,15 @@ async fn poll_machine(
                 // the oldest block it serves, and say plainly what was not
                 // read. Coverage is not confirmed until that stretch has
                 // left the loss window (see `skipped_in_window`).
+                //
+                // The line moves on with the network. Reading from where it was in an
+                // earlier check would only be refused again, so it's this check's, and
+                // one narrow search further.
+                let first = if line > first {
+                    line.saturating_add(SCAN_FLOOR)
+                } else {
+                    first
+                };
                 let gap = orbit_mcp::watchdog_runtime::SkippedGap {
                     from_block: from,
                     to_block: first - 1,
@@ -2423,11 +2448,27 @@ async fn poll_machine(
 /// its head, so a passing fault never skips a block.
 const UNSERVED_POLLS: u32 = HEAD_LAG_TOLERANCE;
 
+/// The same for a stretch that ended less than [`RECENT_S`] ago, or whose time isn't known: about ten
+/// minutes.
+const PATIENT_POLLS: u32 = 40;
+const RECENT_S: i64 = 86_400;
+/// How far from where it was the line is looked for first, in blocks.
+const NEAR: u64 = 64;
+
+/// Checks before a stretch that `ended` then (unix) is left out.
+fn rounds_for(ended: Option<i64>) -> u32 {
+    let now = chrono::Utc::now().timestamp();
+    if ended.is_none_or(|at| at.saturating_add(RECENT_S) > now) {
+        PATIENT_POLLS
+    } else {
+        UNSERVED_POLLS
+    }
+}
+
 /// The plain words while the watchdog waits to be sure.
-fn unserved_words(from: u64, first: u64, polls: u32) -> String {
+fn unserved_words(from: u64, first: u64, left: u32) -> String {
     format!(
-        "This network's connection doesn't keep logs back to block {from}: the oldest it serves is block {first}. A connection that keeps older logs lets the watchdog read them. Otherwise, if this is still so after {} more check(s), the watchdog carries on from block {first} and reports blocks {from} to {} as not read.",
-        UNSERVED_POLLS.saturating_sub(polls),
+        "This network's connection doesn't keep logs back to block {from}: the oldest it serves is block {first}. A connection that keeps older logs lets the watchdog read them. Otherwise, if this is still so after {left} more check(s), the watchdog carries on from block {first} and reports blocks {from} to {} as not read.",
         first - 1
     )
 }
@@ -2643,12 +2684,12 @@ async fn first_served_everywhere(
     module: Address,
     from: u64,
     latest: u64,
-    phase: u32,
+    (phase, known): (u32, Option<u64>),
     calls: &mut usize,
 ) -> Everywhere {
     let each = orbit_mcp::indexer::sync_stuck::single_endpoint_providers(urls);
     if each.is_empty() {
-        return match first_served_block(single, module, from, latest, phase, calls).await {
+        return match first_served_block(single, module, from, latest, (phase, known), calls).await {
             FirstServed::At(first) => Everywhere::From(first, None),
             FirstServed::Unknown { slowed: true } => Everywhere::Slowed,
             FirstServed::Hole => Everywhere::Hole,
@@ -2664,7 +2705,7 @@ async fn first_served_everywhere(
     for (i, p) in each.into_iter().enumerate() {
         let outcome = match p.get_chain_id().await {
             Ok(id) if id == chain_id => {
-                first_served_block(&p, module, from, latest, phase, calls).await
+                first_served_block(&p, module, from, latest, (phase, known), calls).await
             }
             Ok(_) => {
                 blocker.get_or_insert((i + 1, Blocker::OtherNetwork));
@@ -2742,7 +2783,7 @@ async fn first_served_block<P: Provider<alloy::network::Ethereum>>(
     module: Address,
     from: u64,
     latest: u64,
-    phase: u32,
+    (phase, known): (u32, Option<u64>),
     calls: &mut usize,
 ) -> FirstServed {
     // Probe ranges of the floor's width, a floor clear of the head, so a
@@ -2779,6 +2820,18 @@ async fn first_served_block<P: Provider<alloy::network::Ethereum>>(
         }
         // `lo` is refused, `hi` is served.
         let (mut lo, mut hi) = (from, top);
+        if let Some(known) = known.filter(|k| *k > from + 1 && *k + NEAR < top) {
+            if probe(known).await? {
+                if !probe(known - 1).await? {
+                    return Ok(known);
+                }
+                hi = known - 1;
+            } else if probe(known + NEAR).await? {
+                (lo, hi) = (known, known + NEAR);
+            } else {
+                lo = known + NEAR;
+            }
+        }
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             if probe(mid).await? {
@@ -2790,6 +2843,9 @@ async fn first_served_block<P: Provider<alloy::network::Ethereum>>(
         // Asked twice, so one passing fault never moves the line.
         if probe(hi - 1).await? || !probe(hi).await? {
             return Err(FirstServed::Unknown { slowed: false });
+        }
+        if known.is_some() {
+            return Ok(hi);
         }
         // Everything below the line must be refused too: a served block there is
         // a gap, never history the connection dropped. Each of the checks that
@@ -6016,7 +6072,8 @@ mod checkpoint_tests {
             )
             .await
         };
-        for n in 1..UNSERVED_POLLS {
+        // This network doesn't say when a block was made, so the stretch can be a recent one.
+        for n in 1..PATIENT_POLLS {
             let e = poll(&mut states).await.expect_err("not read yet");
             assert_eq!(kind_of(&e), K::LogsNotKept, "{e}");
             let words = e.to_string();
@@ -6216,7 +6273,7 @@ mod checkpoint_tests {
         let p = orbit_mcp::chain::provider_from_endpoints(std::slice::from_ref(&endpoint), "t")
             .unwrap();
         let mut calls = 0;
-        let first = first_served_block(&p, Address::ZERO, 3001, 8000, 0, &mut calls).await;
+        let first = first_served_block(&p, Address::ZERO, 3001, 8000, (0, None), &mut calls).await;
         assert_eq!(
             first,
             FirstServed::Unknown { slowed: true },
@@ -6231,7 +6288,7 @@ mod checkpoint_tests {
         let p = orbit_mcp::chain::provider_from_endpoints(std::slice::from_ref(&endpoint), "t")
             .unwrap();
         let mut calls = 0;
-        let first = first_served_block(&p, Address::ZERO, 3001, 8000, 0, &mut calls).await;
+        let first = first_served_block(&p, Address::ZERO, 3001, 8000, (0, None), &mut calls).await;
         assert_eq!(first, FirstServed::At(7000));
     }
 
@@ -6341,7 +6398,7 @@ mod checkpoint_tests {
         let wallet = EthereumWallet::from(alloy::signers::local::PrivateKeySigner::random());
         let mut states = BTreeMap::new();
         let mut last = None;
-        for _ in 0..UNSERVED_POLLS {
+        for _ in 0..PATIENT_POLLS {
             last = Some(
                 poll_machine(
                     &cfg,
@@ -6718,15 +6775,16 @@ mod checkpoint_tests {
             .unwrap();
         for phase in 0..UNSERVED_POLLS {
             let mut calls = 0;
-            let first = first_served_block(&p, Address::ZERO, 3001, 8000, phase, &mut calls).await;
+            let first =
+                first_served_block(&p, Address::ZERO, 3001, 8000, (phase, None), &mut calls).await;
             assert_eq!(first, FirstServed::At(7000), "phase {phase}");
         }
     }
 
-    /// The skip line is the oldest served block seen over the
-    /// counted checks, never the latest one found.
+    /// The skip line is the last counted check's: an older one of an earlier check may
+    /// be gone by now.
     #[tokio::test]
-    async fn the_skip_line_is_the_oldest_seen_over_the_counted_checks() {
+    async fn the_skip_line_is_the_one_of_the_last_counted_check() {
         let dir = tempfile::tempdir().unwrap();
         let (scope, _, machine) = seeded(dir.path(), "mainnet", 1, 3000);
         let endpoint = serve(Mock {
@@ -6758,15 +6816,15 @@ mod checkpoint_tests {
             .as_mut()
             .unwrap()
             .first_served = 6500;
-        for _ in 1..UNSERVED_POLLS {
+        for _ in 1..PATIENT_POLLS {
             let _ = poll(&mut states).await;
         }
         let saved = load_checkpoint(dir.path(), &scope).unwrap().unwrap();
         let gap = saved.skipped.expect("skipped after the count");
         assert_eq!(
             (gap.from_block, gap.to_block),
-            (3001, 6499),
-            "the oldest line"
+            (3001, 7000 + SCAN_FLOOR - 1),
+            "this check's line, and one narrow search further"
         );
     }
 

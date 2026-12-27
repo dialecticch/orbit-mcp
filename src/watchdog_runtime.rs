@@ -57,6 +57,8 @@ pub struct UnhealthySince {
 }
 /// How long protection may run without one healthy check before the owner is asked to restart it.
 pub const STUCK_AFTER_S: i64 = 600;
+/// The same while it makes sure that no connection keeps the older logs. It then goes on by itself.
+const MAKES_SURE_S: i64 = 1_200;
 /// Since when each scope that isn't healthy now has been so, continuing `before`.
 fn unhealthy_since(
     before: Option<&Cycle>,
@@ -285,9 +287,13 @@ pub fn busy(e: &alloy::transports::TransportError) -> bool {
 }
 
 /// Whether a logs call was answered with a pruned-history refusal: the JSON-RPC -32602 "invalid block range" answer.
+/// It counts inside an HTTP 4xx answer too, except "too many requests".
 /// Any other error, no answer, and a rate limit say nothing about the history the connection keeps.
 pub fn logs_refused(e: &alloy::transports::TransportError) -> bool {
-    e.as_error_resp()
+    let within = crate::chain::block_tags::in_http_error(e);
+    within
+        .as_ref()
+        .or_else(|| e.as_error_resp())
         .is_some_and(|p| p.code == -32602 && !p.is_retry_err())
 }
 
@@ -567,7 +573,15 @@ impl Cycle {
                 .map_or(self.observed_unix, |u| u.since),
             None => return false,
         };
-        !busy && self.watching(scope) && now - since >= STUCK_AFTER_S
+        let makes_sure = self
+            .status_for(scope)
+            .is_some_and(|s| !s.ok && s.kind == K::LogsNotKept);
+        let after = if makes_sure {
+            MAKES_SURE_S
+        } else {
+            STUCK_AFTER_S
+        };
+        !busy && self.watching(scope) && now - since >= after
     }
     /// A live watchdog whose cycle covers `scope`: protection is still watching that Safe.
     pub fn watching(&self, scope: &Scope) -> bool {

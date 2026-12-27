@@ -767,6 +767,7 @@ impl Unpriced {
 ///    -32012, -32007, 5xx):
 ///    unanswered, even with a data payload (Infura's backoff). The node sets
 ///    the code; a contract cannot;
+///    unanswered too: a node that doesn't have that block yet (`NOT_YET`);
 /// 3. a node that cannot serve that block's state: a documented
 ///    pruned-history (code, message) pair, and no revert data: unserved;
 /// 4. everything else, including any revert, is answered: the action
@@ -806,7 +807,13 @@ pub fn call_failure(e: &alloy::contract::Error) -> CallFailure {
         (-32000, "required historical state unavailable"),
         (-32602, "archive requests require a personal token"),
     ];
+    // A node that doesn't have a block yet, never with revert data. The same call can have an answer a
+    // moment later, or from another connection.
+    const NOT_YET: (i64, &str) = (-32001, "block not found");
     let message = p.message.trim().to_lowercase();
+    if p.data.is_none() && p.code == NOT_YET.0 && message.starts_with(NOT_YET.1) {
+        return CallFailure::Unanswered;
+    }
     if p.data.is_none()
         && UNSERVED
             .iter()

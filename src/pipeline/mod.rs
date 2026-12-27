@@ -668,6 +668,8 @@ pub struct GatheredFacts {
     pub core_order_direction: Option<crate::policy::engine::Direction>,
     /// An open position on the Core order's market, read at the order's pinned block; `None` when not read.
     pub core_open_position: Option<bool>,
+    /// A checked close whose position nobody could read (`core_perp::Risk::close_unread`).
+    pub core_close_unread: bool,
     /// A HyperCore action is on this call (order, close or cancel).
     pub is_core_order: bool,
     /// Perp leverage inputs at the order's pinned block, or why not.
@@ -1068,6 +1070,7 @@ pub async fn gather_facts(
                     .then_some(crate::policy::engine::Direction::Neutral),
             );
     let core_open_position = core.as_ref().and_then(|risk| risk.open_position);
+    let core_close_unread = core.as_ref().is_some_and(|risk| risk.close_unread);
     let is_core_order = core.is_some();
     let perp = core.as_ref().and_then(|risk| risk.leverage.clone());
     // A perp increase counts the Hyperliquid account (read at the order's pinned block) into this
@@ -1144,6 +1147,7 @@ pub async fn gather_facts(
         breaker_cooldown_s: facts.cooldown_s(cfg.module),
         core_order_direction,
         core_open_position,
+        core_close_unread,
         is_core_order,
         perp,
         nav_unavailable_reason,
@@ -4676,6 +4680,7 @@ async fn policy_with(
         starts_exit: starts_declared_exit(ctx, machine, call),
         collect_record_open: declared_collect_record(ctx, machine, call),
         core_open_position: gathered.core_open_position,
+        core_close_unread: gathered.core_close_unread,
         feed_age_s: view.age_s,
     };
     // A draft: the engine is pure, so its output is not serializable until a stamp says what
@@ -7760,6 +7765,7 @@ async fn record_spend_if_deployment(
                     starts_exit: false,
                     collect_record_open: None, // classification only; no cadence decision here
                     core_open_position: gathered.core_open_position,
+                    core_close_unread: gathered.core_close_unread,
                     feed_age_s: None, // classification only; no staleness decision here
                 };
                 match crate::policy::engine::classify(&facts) {
@@ -14742,6 +14748,7 @@ rootfile = "local:{root}/tests/fixtures/base_rootfile.toml"
             core_exposure: None,
             core_order_direction: None,
             core_open_position: None,
+            core_close_unread: false,
             ccy_decimals: 6,
             acct_ccy: Address::ZERO,
             matrix: None,

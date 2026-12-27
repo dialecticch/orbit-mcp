@@ -827,6 +827,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
         breaker_cooldown_s: None,
         core_order_direction: Some(crate::policy::engine::Direction::Increase),
         core_open_position: Some(false),
+        core_close_unread: false,
         is_core_order: true,
         perp: Some(Ok(crate::policy::global_eval::PerpFacts {
             gross_after: usdc(100),
@@ -960,6 +961,7 @@ async fn another_governed_hyperevm_safe_is_counted_toward_concentration() {
         breaker_cooldown_s: None,
         core_order_direction: Some(crate::policy::engine::Direction::Increase),
         core_open_position: Some(false),
+        core_close_unread: false,
         is_core_order: true,
         perp: Some(Ok(crate::policy::global_eval::PerpFacts {
             gross_after: usdc(100),
@@ -1175,6 +1177,7 @@ async fn the_other_safes_count_carries_its_unconfirmed_mark_out() {
         breaker_cooldown_s: None,
         core_order_direction: Some(crate::policy::engine::Direction::Increase),
         core_open_position: Some(false),
+        core_close_unread: false,
         is_core_order: true,
         perp: Some(Ok(crate::policy::global_eval::PerpFacts {
             gross_after: usdc(100),
