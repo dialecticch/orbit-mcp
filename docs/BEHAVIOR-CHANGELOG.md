@@ -10,6 +10,23 @@ RC30 and then resumed at RC36; rc.31 through rc.35 are described in the release
 notes on their own tags, not here. Read an absence as "look at the tag", never
 as "nothing changed".
 
+## 0.1.22 (2026-12-28)
+
+### Check these before you update
+
+- After updating, ask your agent to restart protection once.
+
+### Hyperliquid
+
+- Closing a position on Hyperliquid also works when Orbit can't read the position right then.
+- While your agent is paused, in Orbit or on the network, it can't change leverage or margin on Hyperliquid. The one exception is the same or a lower leverage on cross margin. If Orbit can't read whether the agent is paused, the change waits too.
+- While paused, a new stop-loss or take-profit is still placed, but the older one stays as well. The first check after the pause cancels an older one that Orbit placed with an order; one you set yourself is replaced the next time you set it.
+- Cancelling a stop-loss or take-profit also waits while your agent's access is paused on the network.
+
+### Protection
+
+- Protection gets going again by itself after a longer break.
+
 ## 0.1.21 (2026-12-27)
 
 - Orbit measures more deposits and withdrawals when a network connection doesn't answer.
